@@ -38,7 +38,10 @@ use self::{
 use crate::{
     approvals::ExecutorApprovalService,
     bettercoding_skill::claude_plugin_args,
-    command::{CmdOverrides, CommandBuilder, CommandParts, apply_claude_overrides},
+    command::{
+        CmdOverrides, CommandBuilder, CommandParts, validate_claude_overrides,
+        with_parsed_overrides,
+    },
     env::ExecutionEnv,
     executors::{
         AppendPrompt, AvailabilityInfo, BaseCodingAgent, ExecutorError, SpawnedChild,
@@ -284,6 +287,7 @@ pub struct ClaudeCode {
 
 impl ClaudeCode {
     fn build_command_builder(&self) -> Result<CommandBuilder, ExecutorError> {
+        let extra = validate_claude_overrides(&self.cmd)?;
         // If base_command_override is provided and claude_code_router is also set, log a warning
         if self.cmd.base_command_override.is_some() && self.claude_code_router.is_some() {
             tracing::warn!(
@@ -335,7 +339,7 @@ impl ClaudeCode {
             "--replay-user-messages",
         ]);
 
-        Ok(apply_claude_overrides(builder, &self.cmd)?)
+        Ok(with_parsed_overrides(builder, &self.cmd, extra))
     }
 
     pub fn permission_mode(&self) -> PermissionMode {
@@ -685,6 +689,7 @@ mod cli_launch_tests {
             "-rfixture",
             "-prfixture",
             "--continue",
+            "--continue=true",
             "-c",
             "-pc",
             "--session-id 22222222-2222-4222-8222-222222222222",
@@ -722,7 +727,10 @@ mod cli_launch_tests {
 
         for profile in [
             serde_json::json!({ "base_command_override": "/bin/sh -c 'exec claude'" }),
+            serde_json::json!({ "base_command_override": "/bin/rbash -lc 'claude'" }),
             serde_json::json!({ "base_command_override": "env /bin/bash -lc 'exec claude'" }),
+            serde_json::json!({ "base_command_override": "env -i -u sh -C /work -- PATH=/bin /bin/bash -lc 'claude'" }),
+            serde_json::json!({ "base_command_override": "env -S 'sh -c claude'" }),
             serde_json::json!({
                 "base_command_override": "/bin/sh",
                 "additional_params": ["-c", "'exec claude'"],
@@ -754,6 +762,49 @@ mod cli_launch_tests {
     }
 
     #[test]
+    fn headless_profiles_accept_variadic_values_up_to_the_next_flag() {
+        for flag in [
+            "--add-dir",
+            "--allowedTools",
+            "--allowed-tools",
+            "--betas",
+            "--disallowedTools",
+            "--disallowed-tools",
+            "--file",
+            "--mcp-config",
+            "--tools",
+        ] {
+            for args in [
+                format!("{flag} /work/code '/work/notes (--resume)'"),
+                format!("{flag}=/work/code '/work/notes (--resume)'"),
+            ] {
+                let claude = claude_from(serde_json::json!({ "additional_params": [args] }));
+                assert!(claude.build_command_builder().is_ok(), "{args}");
+            }
+            let args = format!("{flag} /work/code '/work/notes (--resume)' --continue");
+            let claude = claude_from(serde_json::json!({ "additional_params": [args] }));
+            assert!(matches!(
+                claude.build_command_builder(),
+                Err(crate::executors::ExecutorError::CommandBuild(
+                    crate::command::CommandBuildError::ClaudeSessionSelector("--continue")
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn headless_profiles_accept_shell_names_outside_the_executable_position() {
+        for base in [
+            "env -u sh claude --append-system-prompt 'Explain --resume'",
+            "env --unset=sh -C /work -- SHELL=/bin/sh claude --append-system-prompt 'Explain --resume'",
+            "claude sh --append-system-prompt 'Explain --resume'",
+        ] {
+            let claude = claude_from(serde_json::json!({ "base_command_override": base }));
+            assert!(claude.build_command_builder().is_ok(), "{base}");
+        }
+    }
+
+    #[test]
     fn interactive_spec_keeps_resume_with_a_headless_selector_override() {
         let claude = claude_from(serde_json::json!({ "additional_params": ["--continue"] }));
         let spec = claude.interactive_cli_spec(Path::new("/tmp")).unwrap();
@@ -764,49 +815,58 @@ mod cli_launch_tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn headless_entry_points_refuse_the_profile_before_spawn() {
-        use std::{fs, os::unix::fs::PermissionsExt};
-
         use crate::{
             command::CommandBuildError,
             env::{ExecutionEnv, RepoContext},
             executors::ExecutorError,
         };
 
-        let fixture = tempfile::tempdir_in(workspace_utils::assets::asset_dir()).unwrap();
-        let helper = fixture.path().join("fake-claude");
-        fs::write(&helper, "#!/bin/sh\n: > spawned\n").unwrap();
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let claude = claude_from(serde_json::json!({
-            "base_command_override": helper,
-            "additional_params": ["--session-id=22222222-2222-4222-8222-222222222222"],
-            "disable_api_key": true,
-        }));
+        let fixture = match std::env::var_os("BC_SHORT_TMP") {
+            Some(dir) => tempfile::tempdir_in(dir),
+            None => tempfile::tempdir(),
+        }
+        .unwrap();
         let cwd = fixture.path();
+        let claude = claude_from(serde_json::json!({
+            "base_command_override": cwd.join("unused-claude"),
+            "additional_params": ["--session-id=22222222-2222-4222-8222-222222222222"],
+        }));
         let env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+        let assert_refused = |error| {
+            assert!(
+                matches!(
+                    error,
+                    Some(ExecutorError::CommandBuild(
+                        CommandBuildError::ClaudeSessionSelector("--session-id")
+                    ))
+                ),
+                "{error:?}"
+            );
+        };
 
-        for error in [
-            claude.spawn(cwd, "fixture", &env).await.err(),
-            claude.spawn_review(cwd, "fixture", None, &env).await.err(),
+        // Both builders must refuse the profile before returning a launch recipe.
+        assert_refused(claude.build_command_builder().err());
+        assert_refused(
+            claude
+                .build_slash_commands_discovery_command_builder()
+                .err(),
+        );
+        assert_refused(claude.spawn(cwd, "fixture", &env).await.err());
+        assert_refused(claude.spawn_review(cwd, "fixture", None, &env).await.err());
+        assert_refused(
             claude
                 .spawn_follow_up(cwd, "fixture", "fixture-id", None, &env)
                 .await
                 .err(),
+        );
+        assert_refused(
             claude
                 .discover_agents_and_slash_commands_initial(cwd)
                 .await
                 .err(),
-        ] {
-            assert!(matches!(
-                error,
-                Some(ExecutorError::CommandBuild(
-                    CommandBuildError::ClaudeSessionSelector("--session-id")
-                ))
-            ));
-        }
-        assert!(!cwd.join("spawned").exists());
+        );
     }
 
     #[test]

@@ -178,7 +178,7 @@ pub fn apply_overrides(
     Ok(with_parsed_overrides(builder, overrides, extra))
 }
 
-fn with_parsed_overrides(
+pub(crate) fn with_parsed_overrides(
     mut builder: CommandBuilder,
     overrides: &CmdOverrides,
     extra: Vec<String>,
@@ -192,31 +192,79 @@ fn with_parsed_overrides(
     builder
 }
 
-pub(crate) fn apply_claude_overrides(
-    builder: CommandBuilder,
+pub(crate) fn validate_claude_overrides(
     overrides: &CmdOverrides,
-) -> Result<CommandBuilder, CommandBuildError> {
+) -> Result<Vec<String>, CommandBuildError> {
     let extra = parse_additional_params(overrides)?;
     let mut shell = false;
     if let Some(base) = &overrides.base_command_override {
         let parts = split_command_line(base)?;
-        let (program, args) = parts.split_first().ok_or(CommandBuildError::EmptyCommand)?;
+        let (program, args) = profile_executable(&parts)?;
         if contains_claude_selector(program) {
             return Err(CommandBuildError::OpaqueClaudeCommand);
         }
         shell = is_shell(program);
-        validate_claude_args(args, &mut shell)?;
+        validate_claude_args(args, shell)?;
     }
     // BetterCoding inserts its own arguments between the base and extra arguments.
-    validate_claude_args(&extra, &mut shell)?;
-    Ok(with_parsed_overrides(builder, overrides, extra))
+    validate_claude_args(&extra, shell)?;
+    Ok(extra)
+}
+
+fn executable_name(program: &str) -> &str {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+fn profile_executable(mut parts: &[String]) -> Result<(&str, &[String]), CommandBuildError> {
+    while let Some((program, args)) = parts.split_first() {
+        if executable_name(program) != "env" {
+            return Ok((program, args));
+        }
+        let mut args = args;
+        while let Some((flag, rest)) = args.split_first() {
+            if flag == "--" {
+                args = rest;
+                break;
+            }
+            if let Some(option) = flag.strip_prefix("--") {
+                let (name, inline) = option
+                    .split_once('=')
+                    .map_or((option, false), |(name, _)| (name, true));
+                args = match name {
+                    "split-string" => return Err(CommandBuildError::OpaqueClaudeCommand),
+                    "chdir" | "unset" if !inline => rest.get(1..).unwrap_or_default(),
+                    _ => rest,
+                };
+            } else if let Some(options) = flag.strip_prefix('-') {
+                args = rest;
+                for (index, option) in options.char_indices() {
+                    match option {
+                        'S' => return Err(CommandBuildError::OpaqueClaudeCommand),
+                        'C' | 'u' => {
+                            if index + 1 == options.len() {
+                                args = rest.get(1..).unwrap_or_default();
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        let assignments = args.iter().take_while(|arg| arg.contains('=')).count();
+        parts = &args[assignments..];
+    }
+    Err(CommandBuildError::EmptyCommand)
 }
 
 fn is_shell(arg: &str) -> bool {
-    let name = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
     matches!(
-        name.strip_suffix(".exe").unwrap_or(name),
+        executable_name(arg),
         "sh" | "bash"
+            | "rbash"
             | "dash"
             | "ash"
             | "zsh"
@@ -265,31 +313,38 @@ fn contains_claude_selector(arg: &str) -> bool {
         })
 }
 
-// Required values can start with a dash. Optional values cannot consume a following flag.
-fn claude_option_requires_value(flag: &str) -> bool {
+fn claude_variadic_option(flag: &str) -> bool {
     matches!(
         flag,
         "--add-dir"
-            | "--agent"
-            | "--agents"
             | "--allowedTools"
             | "--allowed-tools"
+            | "--betas"
+            | "--disallowedTools"
+            | "--disallowed-tools"
+            | "--file"
+            | "--mcp-config"
+            | "--tools"
+    )
+}
+
+// A required value can start with a dash.
+fn claude_option_requires_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--agent"
+            | "--agents"
             | "--append-system-prompt"
             | "--append-system-prompt-file"
             | "--autocompact"
-            | "--betas"
             | "--debug-file"
-            | "--disallowedTools"
-            | "--disallowed-tools"
             | "--effort"
             | "--environment"
             | "--fallback-model"
-            | "--file"
             | "--input-format"
             | "--json-schema"
             | "--max-budget-usd"
             | "--max-turns"
-            | "--mcp-config"
             | "--model"
             | "--name"
             | "--output-format"
@@ -304,17 +359,16 @@ fn claude_option_requires_value(flag: &str) -> bool {
             | "--system-prompt"
             | "--system-prompt-file"
             | "--system-prompt-snapshot"
-            | "--tools"
     )
 }
 
-fn validate_claude_args(args: &[String], shell: &mut bool) -> Result<(), CommandBuildError> {
-    let mut args = args.iter();
+fn validate_claude_args(args: &[String], shell: bool) -> Result<(), CommandBuildError> {
+    let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
         let (flag, inline_value) = arg
             .split_once('=')
             .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
-        if *shell
+        if shell
             && (matches!(flag, "/c" | "/C" | "-Command" | "-command")
                 || flag.strip_prefix('-').is_some_and(|short| {
                     short.contains('c') && short.chars().all(|ch| ch.is_ascii_alphabetic())
@@ -323,11 +377,7 @@ fn validate_claude_args(args: &[String], shell: &mut bool) -> Result<(), Command
             return Err(CommandBuildError::OpaqueClaudeCommand);
         }
         if let Some(selector) = claude_long_selector(flag) {
-            // Claude's boolean continue flag has no equals form.
-            if selector != "--continue" || !inline_value {
-                return Err(CommandBuildError::ClaudeSessionSelector(selector));
-            }
-            continue;
+            return Err(CommandBuildError::ClaudeSessionSelector(selector));
         }
         if let Some(selector) = claude_short_selector(arg) {
             return Err(CommandBuildError::ClaudeSessionSelector(selector));
@@ -335,7 +385,11 @@ fn validate_claude_args(args: &[String], shell: &mut bool) -> Result<(), Command
         let short_name = flag
             .strip_prefix('-')
             .is_some_and(|short| short.trim_start_matches(['p', 'h', 'v']) == "n");
-        if !*shell && (short_name || claude_option_requires_value(flag)) {
+        if !shell && claude_variadic_option(flag) {
+            while args.next_if(|value| !value.starts_with('-')).is_some() {}
+            continue;
+        }
+        if !shell && (short_name || claude_option_requires_value(flag)) {
             if !inline_value {
                 args.next();
             }
@@ -344,7 +398,6 @@ fn validate_claude_args(args: &[String], shell: &mut bool) -> Result<(), Command
         if contains_claude_selector(arg) {
             return Err(CommandBuildError::OpaqueClaudeCommand);
         }
-        *shell |= is_shell(arg);
     }
     Ok(())
 }
