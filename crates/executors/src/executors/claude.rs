@@ -823,11 +823,7 @@ mod cli_launch_tests {
             executors::ExecutorError,
         };
 
-        let fixture = match std::env::var_os("BC_SHORT_TMP") {
-            Some(dir) => tempfile::tempdir_in(dir),
-            None => tempfile::tempdir(),
-        }
-        .unwrap();
+        let fixture = tempfile::tempdir().unwrap();
         let cwd = fixture.path();
         let claude = claude_from(serde_json::json!({
             "base_command_override": cwd.join("unused-claude"),
