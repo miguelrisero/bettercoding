@@ -304,6 +304,7 @@ async fn restart_agent(
     } else {
         None
     };
+    let mut resume_attempt = None;
     let result = terminal::with_cli_spawn_reservation(pool, reservation.as_ref(), async {
         if guarded
             && cli_context_from_pool(pool, workspace_id)
@@ -334,6 +335,7 @@ async fn restart_agent(
             .transpose()
             .map_err(|error| ApiError::BadGateway(error.to_string()))?
             .flatten();
+        resume_attempt = resume.clone();
         let bootstrap =
             cli_restart_bootstrap(&spec, context.resume_session_id.as_deref(), resume.as_ref());
         // Surface the tmux failure verbatim rather than letting `?` fold it into
@@ -378,6 +380,14 @@ async fn restart_agent(
         })))
     })
     .await;
+    if result.is_err()
+        && let Some(attempt) = &resume_attempt
+    {
+        attempt
+            .cancel_and_reap()
+            .await
+            .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+    }
     if let Some(reservation) = reservation
         && !WorkspaceSpawnReservation::release(pool, workspace_id, &reservation.fence).await?
         && result.is_ok()

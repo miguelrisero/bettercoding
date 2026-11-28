@@ -39,9 +39,10 @@ fn pane_identity_survives_side_tasks_respawn_recreation_and_explicit_switch() {
     const FIXTURE: &str = "BC_PANE_IDENTITY_TEST_FIXTURE";
     if let Some(root) = std::env::var_os(FIXTURE) {
         let root = Path::new(&root);
-        if std::env::var_os("CODEX_HOME").as_deref() == Some(root.join("outer-codex").as_os_str()) {
+        if std::env::var_os("BC_PANE_IDENTITY_TEST_INNER").is_none() {
             let status = Command::new(std::env::current_exe().unwrap())
                 .arg("--nocapture")
+                .env("BC_PANE_IDENTITY_TEST_INNER", "1")
                 .env("CODEX_HOME", root.join("codex"))
                 .status()
                 .unwrap();
@@ -52,6 +53,9 @@ fn pane_identity_survives_side_tasks_respawn_recreation_and_explicit_switch() {
             std::env::var_os("CODEX_HOME").as_deref(),
             Some(root.join("codex").as_os_str())
         );
+        for endpoint in ["BC_SHARED_API_BASE", "BC_SHARED_RELAY_API_BASE"] {
+            assert_eq!(std::env::var(endpoint).as_deref(), Ok("http://127.0.0.1:0"));
+        }
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -255,7 +259,14 @@ if [ -f .fork-launcher ] || [ -f .wrong-uuid ] || [ -f .wrong-parent ]; then
     if [ -f .wrong-uuid ] || [ -f .wrong-parent ]; then
         set -- --resume 00000000-0000-4000-8000-000000000000
     fi
-    "${0%/*}/native/claude" "$@" &
+    if [ -f .delay-native ]; then
+        until [ -f .allow-native ]; do /bin/sleep 0.05; done
+    fi
+    if [ -f .escape-session ]; then
+        /bin/sh -c 'printf "%s\n" "$$" > .escaped-pid; exec setsid "$@"' sh "${0%/*}/native/claude" "$@" &
+    else
+        "${0%/*}/native/claude" "$@" &
+    fi
     wait "$!"
     exit
 fi
@@ -265,6 +276,7 @@ for arg in "$@"; do native=$arg; done
 if [ -f "$0.require-transcript" ]; then
     [ "$(cat "$CLAUDE_CONFIG_DIR/projects/pane/$native.jsonl")" = 'fixture transcript' ]
     [ ! -e "$CLAUDE_CONFIG_DIR/projects/pane/$native.jsonl.zst" ]
+    printf 'fixture-ready\n'
 fi
 printf '%s\n' "$@" > "$0.args.tmp"
 mv "$0.args.tmp" "$0.args"
@@ -429,7 +441,13 @@ fi
     )
     .await;
     assert_eq!(fs::read(&transcript).unwrap(), b"fixture transcript\n");
-    assert!(detached.live_pid().is_some());
+    let detached_pid = detached.live_pid().unwrap();
+    let detached_args = fs::read(format!("/proc/{detached_pid}/cmdline")).unwrap();
+    assert!(
+        !detached_args
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == native_id.as_bytes())
+    );
     drop(detached);
     let reservation =
         WorkspaceSpawnReservation::acquire(pool, workspace.id, SpawnReservationHolder::Cli)
@@ -448,6 +466,7 @@ fi
     corrupt_resume_keeps_prompt(&app, pool, &socket.0, root, &dirs).await;
     fence_loss_and_renewal_cleanup(&app, pool, &socket.0, root, &dirs).await;
     launcher_exit_keeps_native_lock(&app, pool, root, &dirs).await;
+    failed_attempt_cleanup(&app, pool, &socket.0, root, &dirs).await;
     helper_exit_cleans_group(root).await;
     let response = app
         .clone()
@@ -827,6 +846,7 @@ fn helper(
 ) -> (Command, tempfile::TempDir) {
     use std::os::unix::process::CommandExt;
     let attempt = tempfile::tempdir_in(data).unwrap();
+    fs::File::create_new(attempt.path().join("gate")).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
     command
         .arg("claude-resume")
@@ -1344,7 +1364,6 @@ async fn fence_loss_and_renewal_cleanup(
                     .execute(pool)
                     .await
                     .unwrap();
-                release_gate(&gate).await;
             } else {
                 assert!(
                     value["message"]
@@ -1469,6 +1488,136 @@ async fn wait_process_exit(pid: u32) {
     })
     .await
     .unwrap();
+}
+
+async fn failed_attempt_cleanup(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    socket: &str,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+) {
+    use futures_util::StreamExt;
+    for mode in [
+        "delayed-attach",
+        "delayed-restart",
+        "escaped-native",
+        "stuck-helper",
+    ] {
+        let (workspace, cwd, native) = resume_workspace(pool, root, mode, dirs).await;
+        archive_fixture(&root.join("claude config"), &native, false);
+        fs::write(cwd.join(".fork-launcher"), "").unwrap();
+        let escaped = mode == "escaped-native";
+        if escaped {
+            fs::write(cwd.join(".escape-session"), "").unwrap();
+        } else {
+            fs::write(cwd.join(".delay-native"), "").unwrap();
+        }
+        let app = app.clone();
+        let socket = socket.to_owned();
+        let operation = tokio::spawn(async move {
+            if mode == "delayed-restart" {
+                let name = local_deployment::pty::cli_tmux_session_name(workspace);
+                assert!(
+                    Command::new("tmux")
+                        .args(["-L", &socket, "new-session", "-d", "-s", &name])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                let req = Request::post(format!("/api/workspaces/{workspace}/cli/restart"))
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.oneshot(req).await.unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
+                        .unwrap();
+                body.to_string()
+            } else {
+                let (address, listener) = listen_for_terminal(app).await;
+                let url =
+                    format!("ws://{address}/api/terminal/ws?workspace_id={workspace}&mode=cli");
+                let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+                let error = ws.next().await.unwrap().unwrap();
+                listener.abort();
+                let body: Value = serde_json::from_str(error.to_text().unwrap()).unwrap();
+                assert_eq!(body["type"], "error");
+                body["message"].as_str().unwrap().into()
+            }
+        });
+        let marker = cwd.join(".launcher-ready");
+        if !escaped {
+            wait_for_file(&marker).await;
+        }
+        let ids = fs::read_to_string(&marker).unwrap_or_default();
+        let mut ids = ids.split_whitespace().map(|id| id.parse::<u32>().unwrap());
+        let launcher = ids.next();
+        let helper = ids.next();
+        if mode == "stuck-helper" {
+            let pid = helper.unwrap();
+            let args = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+            assert!(
+                args.split(|byte| *byte == 0)
+                    .any(|arg| arg == native.as_bytes())
+            );
+            assert!(
+                fs::read_to_string(format!("/proc/{pid}/cwd/.launcher-ready"))
+                    .unwrap()
+                    .ends_with(&format!(" {pid}\n"))
+            );
+            assert!(
+                Command::new("/bin/kill")
+                    .args(["-STOP", &pid.to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let error = tokio::time::timeout(std::time::Duration::from_secs(40), operation)
+            .await
+            .unwrap()
+            .unwrap();
+        let native_marker = cwd.join(format!(".native-{native}.ready"));
+        if escaped {
+            assert!(
+                error.contains("native Claude left the helper session"),
+                "{error}"
+            );
+            let pid = fs::read_to_string(cwd.join(".escaped-pid")).unwrap();
+            assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
+        } else {
+            if mode == "stuck-helper" {
+                assert!(
+                    error.contains("the helper did not exit after cancellation"),
+                    "{error}"
+                );
+                wait_process_exit(helper.unwrap()).await;
+                let reservation = WorkspaceSpawnReservation::find(pool, workspace)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reservation.holder, SpawnReservationHolder::Cli);
+                assert!(reservation.expires_at > chrono::Utc::now());
+            } else {
+                assert!(
+                    error.contains("the launch did not confirm Claude in the pane"),
+                    "{error}"
+                );
+                assert!(
+                    WorkspaceSpawnReservation::find(pool, workspace)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            assert!(!Path::new(&format!("/proc/{}", launcher.unwrap())).exists());
+            fs::write(cwd.join(".allow-native"), "").unwrap();
+            assert!(!native_marker.exists());
+        }
+        local_deployment::pty::kill_cli_tmux_session(workspace, "test:failed_attempt_cleanup")
+            .await;
+    }
 }
 
 async fn helper_exit_cleans_group(root: &Path) {
@@ -1749,10 +1898,35 @@ async fn passive_launch_and_resume(
             archive_fixture(&config, native, false);
         }
         if operation == "attach" {
-            let (release, attached) =
-                delay_existing_attach(app.clone(), workspace, Uuid::new_v4()).await;
-            release.send(()).unwrap();
-            attached.await.unwrap();
+            use futures_util::StreamExt;
+            let (address, listener) = listen_for_terminal(app.clone()).await;
+            let url = format!("ws://{address}/api/terminal/ws?workspace_id={workspace}&mode=cli");
+            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut output = Vec::new();
+                loop {
+                    let frame = ws.next().await.unwrap().unwrap();
+                    if let Ok(text) = frame.to_text() {
+                        let frame: Value = serde_json::from_str(text).unwrap();
+                        assert_ne!(frame["type"], "error", "{frame}");
+                        if let Some(data) = frame["data"].as_str() {
+                            use base64::Engine;
+                            output.extend(
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(data)
+                                    .unwrap(),
+                            );
+                            if String::from_utf8_lossy(&output).contains("fixture-ready") {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            drop(ws);
+            listener.abort();
         } else {
             let response = app
                 .clone()
@@ -1763,10 +1937,15 @@ async fn passive_launch_and_resume(
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let response: Value =
-                serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
-                    .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 16384).await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{operation}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let response: Value = serde_json::from_slice(&body).unwrap();
             let field = if operation == "restart" {
                 "restarted"
             } else {

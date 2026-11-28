@@ -283,8 +283,9 @@ struct ClaudeResumeAttemptInner {
 
 impl Drop for ClaudeResumeAttemptInner {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.directory.join("result"));
-        let _ = std::fs::remove_file(self.directory.join("blocked"));
+        for name in ["result", "blocked", "started", "cancel", "gate"] {
+            let _ = std::fs::remove_file(self.directory.join(name));
+        }
         let _ = std::fs::remove_dir(&self.directory);
     }
 }
@@ -341,7 +342,7 @@ impl ClaudeResumeAttempt {
             builder.mode(0o700);
         }
         builder.create(&directory)?;
-        Ok(Self(Arc::new(ClaudeResumeAttemptInner {
+        let attempt = Self(Arc::new(ClaudeResumeAttemptInner {
             executable,
             database,
             decoder,
@@ -349,7 +350,9 @@ impl ClaudeResumeAttempt {
             directory,
             workspace_id: reservation.workspace_id,
             fence: reservation.fence.clone(),
-        })))
+        }));
+        std::fs::File::create_new(attempt.0.directory.join("gate"))?;
+        Ok(attempt)
     }
 
     fn command(&self, spec: &CliLaunchSpec) -> String {
@@ -432,6 +435,93 @@ impl ClaudeResumeAttempt {
         )))
     }
 
+    /// Cancel a failed attempt and verify helper exit before releasing its fence.
+    pub async fn cancel_and_reap(&self) -> Result<(), PtyError> {
+        #[cfg(target_os = "linux")]
+        {
+            let error = |reason| {
+                PtyError::CreateFailed(format!(
+                    "Claude resume blocked: {reason}; the writer reservation will expire. Use Restart to retry."
+                ))
+            };
+            std::fs::File::create(self.0.directory.join("cancel"))
+                .map_err(|_| error("could not cancel the helper"))?;
+            let read_receipt = || std::fs::read_to_string(self.0.directory.join("started"));
+            let started = match read_receipt() {
+                Ok(value) if value.ends_with('\n') => value,
+                _ => {
+                    // Synchronize with a helper that is just publishing its identity.
+                    let _gate = resume_start_gate(&self.0.directory, libc::LOCK_NB)
+                        .map_err(|_| error("could not close the launch gate"))?;
+                    match read_receipt() {
+                        Ok(value) => value,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                        Err(_) => return Err(error("could not read the helper identity")),
+                    }
+                }
+            };
+            let (pid, start) = started
+                .trim_end()
+                .split_once(' ')
+                .ok_or_else(|| error("invalid helper identity"))?;
+            let pid = pid.parse().map_err(|_| error("invalid helper PID"))?;
+            let fd = match open_pidfd(pid) {
+                Ok(fd) => fd,
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+                Err(_) => return Err(error("could not pin the helper PID")),
+            };
+            let Some(current) = process_start(pid) else {
+                return if pidfd_exited(&fd) {
+                    Ok(())
+                } else {
+                    Err(error("could not verify the helper PID"))
+                };
+            };
+            if current != start || pidfd_exited(&fd) {
+                return Ok(());
+            }
+            if !self.helper_matches(pid) && !pidfd_exited(&fd) {
+                return Err(error("could not verify the helper executable"));
+            }
+            let exited = || async {
+                while !pidfd_exited(&fd) {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            };
+            let grace = std::time::Duration::from_secs(2);
+            if tokio::time::timeout(grace, exited()).await.is_err() {
+                if !pidfd_exited(&fd) && process_start(pid).as_deref() == Some(start) {
+                    signal_resume_descendants(pid, libc::SIGTERM);
+                    pidfd_signal(&fd, libc::SIGTERM);
+                }
+                if tokio::time::timeout(grace, exited()).await.is_err()
+                    && !pidfd_exited(&fd)
+                    && process_start(pid).as_deref() == Some(start)
+                {
+                    signal_resume_descendants(pid, libc::SIGKILL);
+                    pidfd_signal(&fd, libc::SIGKILL);
+                }
+                return Err(error("the helper did not exit after cancellation"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn helper_matches(&self, pid: u32) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let result = self.0.directory.join("result");
+        process_argv(pid).is_some_and(|argv| {
+            argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
+                && argv.get(3) == Some(&self.0.native_id)
+                && argv.get(4).is_some_and(|arg| Path::new(arg) == result)
+                && argv.get(7) == Some(&self.0.fence)
+        }) && std::fs::metadata(&self.0.executable).is_ok_and(|exe| {
+            std::fs::metadata(format!("/proc/{pid}/exe"))
+                .is_ok_and(|info| (info.dev(), info.ino()) == (exe.dev(), exe.ino()))
+        })
+    }
+
     #[cfg(target_os = "linux")]
     async fn agent_running(
         &self,
@@ -440,8 +530,6 @@ impl ClaudeResumeAttempt {
         pane_id: &str,
         helper_pid: u32,
     ) -> bool {
-        use std::os::unix::fs::MetadataExt;
-
         let Ok(output) = run_cli_tmux(&[
             "-L",
             socket,
@@ -466,10 +554,6 @@ impl ClaudeResumeAttempt {
         let Some(listing) = process_listing().await else {
             return false;
         };
-        let result = self.0.directory.join("result");
-        let Ok(executable) = std::fs::metadata(&self.0.executable) else {
-            return false;
-        };
         let live_parent = |pid| {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .ok()
@@ -488,27 +572,30 @@ impl ClaudeResumeAttempt {
             }
             false
         };
-        if !ancestor(helper_pid, pane_pid)
-            || !process_argv(helper_pid).is_some_and(|argv| {
-                argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
-                    && argv.get(3) == Some(&self.0.native_id)
-                    && argv.get(4).is_some_and(|arg| Path::new(arg) == result)
-            })
-            || !std::fs::metadata(format!("/proc/{helper_pid}/exe"))
-                .is_ok_and(|info| (info.dev(), info.ino()) == (executable.dev(), executable.ino()))
-        {
+        let Some(helper_session) = process_session(helper_pid) else {
+            return false;
+        };
+        if !ancestor(helper_pid, pane_pid) || !self.helper_matches(helper_pid) {
             return false;
         }
+        let pinned: HashSet<u32> = std::fs::read_dir(format!("/proc/{helper_pid}/fdinfo"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let info = std::fs::read_to_string(entry.path()).ok()?;
+                info.lines()
+                    .find_map(|line| line.strip_prefix("Pid:\t")?.parse().ok())
+            })
+            .collect();
         pane_subtree_program_pids(&listing, helper_pid, "claude")
             .into_iter()
             .any(|child| {
                 child != helper_pid
                     && ancestor(child, helper_pid)
-                    && process_argv(child).is_some_and(|argv| {
-                        argv.windows(2)
-                            .last()
-                            .is_some_and(|pair| pair == ["--resume", &self.0.native_id])
-                    })
+                    && pinned.contains(&child)
+                    && process_session(child) == Some(helper_session)
+                    && is_native_claude(child, &self.0.native_id)
             })
     }
 
@@ -590,6 +677,21 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
         .ok_or_else(|| anyhow::anyhow!("HOME is missing"))?;
     let config = std::env::var_os("CLAUDE_CONFIG_DIR");
     let cwd = std::env::current_dir()?;
+    let attempt_dir = Path::new(result)
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing attempt directory"))?;
+    {
+        let _gate = resume_start_gate(attempt_dir, 0)?;
+        anyhow::ensure!(
+            !attempt_dir.join("cancel").exists(),
+            "the pane launch attempt was canceled"
+        );
+        let mut receipt = std::fs::File::create_new(attempt_dir.join("started"))?;
+        let pid = std::process::id();
+        let start = process_start(pid)
+            .ok_or_else(|| anyhow::anyhow!("could not read the helper start identity"))?;
+        writeln!(receipt, "{pid} {start}")?;
+    }
     let lock = ConversationLock::acquire(
         Path::new(&home),
         config.as_deref().map(Path::new),
@@ -619,13 +721,52 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
             _ => anyhow::bail!("multiple inventory paths for the conversation"),
         }
     })?;
+    // Adopt children that outlive a decoder or launcher, including detached children.
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     if let Some(lock) = &lock {
-        lock.prepare(hint.as_deref(), Path::new(decoder))?;
+        let done = AtomicBool::new(false);
+        let restored = thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut canceled_at = None;
+                while !done.load(Ordering::Acquire) {
+                    if attempt_dir.join("cancel").exists() {
+                        signal_resume_descendants(
+                            std::process::id(),
+                            if canceled_at
+                                .get_or_insert_with(Instant::now)
+                                .elapsed()
+                                .as_secs()
+                                < 2
+                            {
+                                libc::SIGTERM
+                            } else {
+                                libc::SIGKILL
+                            },
+                        );
+                    }
+                    thread::park_timeout(std::time::Duration::from_millis(25));
+                }
+            });
+            let restored = lock.prepare(hint.as_deref(), Path::new(decoder));
+            done.store(true, Ordering::Release);
+            watcher.thread().unpark();
+            restored
+        });
+        if attempt_dir.join("cancel").exists() {
+            reap_failed_resume();
+            anyhow::bail!("the pane launch attempt was canceled");
+        }
+        if let Err(error) = restored {
+            reap_failed_resume();
+            return Err(error.into());
+        }
     } else if hint.is_some() {
         anyhow::bail!("inventory conflicts with the absent Claude projects store");
     }
 
-    let status = supervise_claude_child(flags, native_id, |command| {
+    let status = supervise_claude_child(flags, native_id, attempt_dir, |command| {
         // The read-only check keeps the helper out of the writer queue for a lost fence.
         read_resume_database(database, true, |pool| async move {
             let mut connection = pool.acquire().await?;
@@ -642,7 +783,11 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
             // from the final check until the child has crossed exec.
             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
             let expiry = valid_resume_reservation(&mut tx, workspace_id, fence).await?;
-            anyhow::ensure!(Path::new(result).is_file(), "the pane launch attempt ended");
+            let _gate = resume_start_gate(attempt_dir, 0)?;
+            anyhow::ensure!(
+                Path::new(result).is_file() && !attempt_dir.join("cancel").exists(),
+                "the pane launch attempt ended"
+            );
             anyhow::ensure!(
                 chrono::Utc::now() < expiry,
                 "CLI writer reservation expired before Claude could start"
@@ -714,6 +859,7 @@ fn read_resume_database<T, F: std::future::Future<Output = anyhow::Result<T>>>(
 fn supervise_claude_child(
     flags: &[std::ffi::OsString],
     native_id: &str,
+    attempt_dir: &Path,
     spawn: impl FnOnce(&mut std::process::Command) -> anyhow::Result<std::process::Child>,
 ) -> anyhow::Result<std::process::ExitStatus> {
     use std::{
@@ -721,6 +867,8 @@ fn supervise_claude_child(
         os::unix::process::{CommandExt, ExitStatusExt},
         sync::atomic::AtomicU32,
     };
+
+    use anyhow::Context;
 
     static PENDING: AtomicU32 = AtomicU32::new(0);
     extern "C" fn relay(signal: libc::c_int) {
@@ -762,29 +910,47 @@ fn supervise_claude_child(
             ))
         });
     }
-    // A launcher can exit while the real Claude is still writing. Adopt its
-    // children so the native process stays attributable after reparenting.
-    check(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) })?;
     let mut child = spawn(&mut command)?;
-    check(unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) })?;
+    if let Err(error) =
+        check(unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) })
+    {
+        reap_failed_resume();
+        return Err(error.into());
+    }
 
     let mut native = HashMap::new();
     let mut native_status = None;
-    loop {
+    let result = (|| loop {
+        anyhow::ensure!(
+            !attempt_dir.join("cancel").exists(),
+            "the pane launch attempt was canceled"
+        );
         let launcher_status = child.try_wait()?;
-        for pid in claude_descendants(std::process::id(), native_id) {
-            if pid != child.id()
-                && !native.contains_key(&pid)
-                && let Some(fd) = claude_pidfd(pid, native_id)
-            {
-                native.insert(pid, fd);
+        for pid in descendant_pids(std::process::id())
+            .into_iter()
+            .filter(|pid| is_native_claude(*pid, native_id))
+        {
+            if let std::collections::hash_map::Entry::Vacant(entry) = native.entry(pid) {
+                let fd = match open_pidfd(pid) {
+                    Ok(fd) => fd,
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+                    Err(error) => return Err(error).context("could not pin native Claude"),
+                };
+                if pidfd_exited(&fd) || !is_native_claude(pid, native_id) {
+                    continue;
+                }
+                anyhow::ensure!(
+                    process_session(pid) == process_session(std::process::id()),
+                    "native Claude left the helper session"
+                );
+                entry.insert(fd);
             }
         }
         for signal in [libc::SIGHUP, libc::SIGTERM] {
             if PENDING.fetch_and(!(1 << signal), Ordering::Relaxed) & (1 << signal) == 0 {
                 continue;
             }
-            if launcher_status.is_none() {
+            if launcher_status.is_none() && !native.contains_key(&child.id()) {
                 // The unreaped direct child pins this PID.
                 unsafe { libc::kill(child.id() as i32, signal) };
             }
@@ -802,18 +968,14 @@ fn supervise_claude_child(
             }
         }
         native.retain(|pid, fd| {
-            use std::os::fd::AsRawFd;
-            let mut poll = libc::pollfd {
-                fd: fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut poll, 1, 0) } <= 0 {
+            if !pidfd_exited(fd) {
                 return true;
             }
             let mut status = 0;
             // An adopted Claude is ours to reap. The launcher reaps its own children.
-            if unsafe { libc::waitpid(*pid as i32, &mut status, libc::WNOHANG) } > 0 {
+            if *pid != child.id()
+                && unsafe { libc::waitpid(*pid as i32, &mut status, libc::WNOHANG) } > 0
+            {
                 native_status = Some(std::process::ExitStatus::from_raw(status));
             }
             false
@@ -824,11 +986,37 @@ fn supervise_claude_child(
             return Ok(native_status.unwrap_or(status));
         }
         thread::sleep(std::time::Duration::from_millis(25));
+    })();
+    if result.is_err() {
+        reap_failed_resume();
     }
+    result
 }
 
 #[cfg(target_os = "linux")]
-fn claude_descendants(root: u32, native_id: &str) -> Vec<u32> {
+fn resume_start_gate(directory: &Path, flags: i32) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(directory.join("gate"))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | flags) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn process_start(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.into())
+}
+
+#[cfg(target_os = "linux")]
+fn process_session(pid: u32) -> Option<i32> {
+    let session = unsafe { libc::getsid(pid as i32) };
+    (session > 0).then_some(session)
+}
+
+#[cfg(target_os = "linux")]
+fn descendant_pids(root: u32) -> Vec<u32> {
     let mut pending = vec![root];
     let mut visited = HashSet::new();
     let mut result = Vec::new();
@@ -836,10 +1024,8 @@ fn claude_descendants(root: u32, native_id: &str) -> Vec<u32> {
         if !visited.insert(pid) {
             continue;
         }
-        if pid != root && is_native_claude(pid, native_id) {
+        if pid != root {
             result.push(pid);
-            // Tools spawned by Claude do not need to be supervised.
-            continue;
         }
         if let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) {
             for task in threads.flatten() {
@@ -862,7 +1048,6 @@ fn is_native_claude(pid: u32, native_id: &str) -> bool {
         return false;
     };
     parse_proc_stat(&stat).is_some_and(|(_, comm)| comm == "claude")
-        && unsafe { libc::getsid(pid as i32) == libc::getsid(0) }
         && process_argv(pid).is_some_and(|argv| {
             argv.windows(2)
                 .last()
@@ -871,14 +1056,80 @@ fn is_native_claude(pid: u32, native_id: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn claude_pidfd(pid: u32, native_id: &str) -> Option<std::os::fd::OwnedFd> {
+fn open_pidfd(pid: u32) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
-    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
-    is_native_claude(pid, native_id).then_some(fd)
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_signal(fd: &std::os::fd::OwnedFd, signal: i32) {
+    use std::os::fd::AsRawFd;
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_exited(fd: &std::os::fd::OwnedFd) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    (unsafe { libc::poll(&mut poll, 1, 0) }) > 0 && poll.revents & libc::POLLIN != 0
+}
+
+#[cfg(target_os = "linux")]
+fn signal_resume_descendants(root: u32, signal: i32) {
+    for pid in descendant_pids(root).into_iter().rev() {
+        let Some(start) = process_start(pid) else {
+            continue;
+        };
+        if let Ok(fd) = open_pidfd(pid)
+            && process_start(pid).as_deref() == Some(&start)
+            && descendant_pids(root).contains(&pid)
+        {
+            pidfd_signal(&fd, signal);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reap_failed_resume() {
+    // Kill from the leaves up. The subreaper catches children that fork or detach.
+    let grace = Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        signal_resume_descendants(
+            std::process::id(),
+            if Instant::now() < grace {
+                libc::SIGTERM
+            } else {
+                libc::SIGKILL
+            },
+        );
+        loop {
+            let waited = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+            if waited > 0 {
+                continue;
+            }
+            if waited < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                return;
+            }
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 /// Shell prefix that unsets a parent Claude Code session's variables

@@ -861,6 +861,7 @@ async fn spawn_cli_terminal(
             )
         })?)
     };
+    let mut resume_attempt = None;
     let result = with_cli_spawn_reservation(pool, reservation.as_ref(), async {
         let attach = prepare_cli_attach(
             deployment,
@@ -871,6 +872,9 @@ async fn spawn_cli_terminal(
             reservation.as_ref(),
         )
         .await?;
+        if let PtyCommand::TmuxCli { claude_resume, .. } = &attach.command {
+            resume_attempt = claude_resume.clone();
+        }
         let attach_only = matches!(
             &attach.command,
             PtyCommand::TmuxCli {
@@ -930,6 +934,14 @@ async fn spawn_cli_terminal(
         Ok((spawned, launched))
     })
     .await;
+    if result.is_err()
+        && let Some(attempt) = &resume_attempt
+    {
+        attempt
+            .cancel_and_reap()
+            .await
+            .map_err(|error| ApiError::Conflict(error.to_string()))?;
+    }
     if let Some(reservation) = reservation {
         let error = match WorkspaceSpawnReservation::release(pool, workspace.id, &reservation.fence)
             .await
