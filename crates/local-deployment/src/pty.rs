@@ -610,7 +610,7 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
     let fence = fence
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("invalid workspace reservation fence"))?;
-    let hint = read_resume_database(database, |pool| async move {
+    let hint = read_resume_database(database, true, |pool| async move {
         let rows = db::models::cli_native_file::CliNativeFile::list_latest_by_sid(&pool, native_id)
             .await?;
         match rows.as_slice() {
@@ -625,26 +625,36 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
         anyhow::bail!("inventory conflicts with the absent Claude projects store");
     }
 
-    // Create the receipt only while the server still owns this attempt.
-    let mut receipt = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(result)?;
-    writeln!(receipt, "{}", std::process::id())?;
-    drop(receipt);
-    let expires_at = read_resume_database(database, |pool| async move {
-        use db::models::workspace_spawn_reservation::SpawnReservationHolder;
-        WorkspaceSpawnReservation::find(&pool, workspace_id)
-            .await?
-            .filter(|reservation| {
-                reservation.holder == SpawnReservationHolder::Cli
-                    && reservation.fence == fence
-                    && reservation.expires_at > chrono::Utc::now()
-            })
-            .map(|reservation| std::time::SystemTime::from(reservation.expires_at))
-            .ok_or_else(|| anyhow::anyhow!("CLI writer reservation expired or changed owner"))
+    let status = supervise_claude_child(flags, native_id, |command| {
+        // The read-only check keeps the helper out of the writer queue for a lost fence.
+        read_resume_database(database, true, |pool| async move {
+            let mut connection = pool.acquire().await?;
+            valid_resume_reservation(&mut connection, workspace_id, fence).await
+        })?;
+        let mut receipt = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(result)?;
+        writeln!(receipt, "{}", std::process::id())?;
+        drop(receipt);
+        read_resume_database(database, false, |pool| async move {
+            // Release and takeover also write this database. Keep the writer lock
+            // from the final check until the child has crossed exec.
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+            let expiry = valid_resume_reservation(&mut tx, workspace_id, fence).await?;
+            anyhow::ensure!(Path::new(result).is_file(), "the pane launch attempt ended");
+            anyhow::ensure!(
+                chrono::Utc::now() < expiry,
+                "CLI writer reservation expired before Claude could start"
+            );
+            let child = command.spawn()?;
+            if let Err(error) = tx.commit().await {
+                // This transaction has no writes; the verified child still needs supervision.
+                tracing::warn!(%error, "could not close the Claude spawn transaction cleanly");
+            }
+            Ok(child)
+        })
     })?;
-    let status = wait_for_claude_child(flags, native_id, expires_at)?;
     drop(lock);
     Ok(status
         .code()
@@ -652,8 +662,27 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
 }
 
 #[cfg(target_os = "linux")]
+async fn valid_resume_reservation(
+    connection: &mut sqlx::SqliteConnection,
+    workspace_id: Uuid,
+    fence: &str,
+) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    sqlx::query_scalar(
+        "SELECT expires_at FROM workspace_spawn_reservations \
+         WHERE workspace_id = ? AND holder = 'cli' AND fence = ? \
+         AND julianday(expires_at) > julianday('now')",
+    )
+    .bind(workspace_id)
+    .bind(fence)
+    .fetch_optional(connection)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("CLI writer reservation expired or changed owner"))
+}
+
+#[cfg(target_os = "linux")]
 fn read_resume_database<T, F: std::future::Future<Output = anyhow::Result<T>>>(
     database: &Path,
+    read_only: bool,
     read: impl FnOnce(sqlx::SqlitePool) -> F,
 ) -> anyhow::Result<T> {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -671,7 +700,8 @@ fn read_resume_database<T, F: std::future::Future<Output = anyhow::Result<T>>>(
             .connect_with(
                 SqliteConnectOptions::new()
                     .filename(database)
-                    .read_only(true),
+                    .busy_timeout(std::time::Duration::from_secs(30))
+                    .read_only(read_only),
             )
             .await?;
         let result = read(pool.clone()).await;
@@ -681,18 +711,21 @@ fn read_resume_database<T, F: std::future::Future<Output = anyhow::Result<T>>>(
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_claude_child(
+fn supervise_claude_child(
     flags: &[std::ffi::OsString],
     native_id: &str,
-    expires_at: SystemTime,
-) -> std::io::Result<std::process::ExitStatus> {
-    use std::{io, os::unix::process::CommandExt, sync::atomic::AtomicI32};
+    spawn: impl FnOnce(&mut std::process::Command) -> anyhow::Result<std::process::Child>,
+) -> anyhow::Result<std::process::ExitStatus> {
+    use std::{
+        io,
+        os::unix::process::{CommandExt, ExitStatusExt},
+        sync::atomic::AtomicU32,
+    };
 
-    static CHILD: AtomicI32 = AtomicI32::new(0);
+    static PENDING: AtomicU32 = AtomicU32::new(0);
     extern "C" fn relay(signal: libc::c_int) {
-        let child = CHILD.load(Ordering::Relaxed);
-        if child > 0 && matches!(signal, libc::SIGHUP | libc::SIGTERM) {
-            unsafe { libc::kill(child, signal) };
+        if matches!(signal, libc::SIGHUP | libc::SIGTERM) {
+            PENDING.fetch_or(1 << signal, Ordering::Relaxed);
         }
     }
     fn check(result: libc::c_int) -> io::Result<()> {
@@ -729,37 +762,123 @@ fn wait_for_claude_child(
             ))
         });
     }
-    if SystemTime::now() >= expires_at {
-        return Err(io::Error::other(
-            "CLI writer reservation expired before Claude could start",
-        ));
-    }
-    let mut child = command.spawn()?;
-    CHILD.store(child.id() as i32, Ordering::Relaxed);
-    // Unblock only the signals this helper handles.
+    // A launcher can exit while the real Claude is still writing. Adopt its
+    // children so the native process stays attributable after reparenting.
+    check(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) })?;
+    let mut child = spawn(&mut command)?;
     check(unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) })?;
-    // Leave the child's PID reserved until forwarding is disabled.
-    let mut status = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-    let waited = loop {
-        let waited = check(unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child.id(),
-                &mut status,
-                libc::WEXITED | libc::WNOWAIT,
-            )
+
+    let mut native = HashMap::new();
+    let mut native_status = None;
+    loop {
+        let launcher_status = child.try_wait()?;
+        for pid in claude_descendants(std::process::id(), native_id) {
+            if pid != child.id()
+                && !native.contains_key(&pid)
+                && let Some(fd) = claude_pidfd(pid, native_id)
+            {
+                native.insert(pid, fd);
+            }
+        }
+        for signal in [libc::SIGHUP, libc::SIGTERM] {
+            if PENDING.fetch_and(!(1 << signal), Ordering::Relaxed) & (1 << signal) == 0 {
+                continue;
+            }
+            if launcher_status.is_none() {
+                // The unreaped direct child pins this PID.
+                unsafe { libc::kill(child.id() as i32, signal) };
+            }
+            for fd in native.values() {
+                use std::os::fd::AsRawFd;
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        signal,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+            }
+        }
+        native.retain(|pid, fd| {
+            use std::os::fd::AsRawFd;
+            let mut poll = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut poll, 1, 0) } <= 0 {
+                return true;
+            }
+            let mut status = 0;
+            // An adopted Claude is ours to reap. The launcher reaps its own children.
+            if unsafe { libc::waitpid(*pid as i32, &mut status, libc::WNOHANG) } > 0 {
+                native_status = Some(std::process::ExitStatus::from_raw(status));
+            }
+            false
         });
-        if waited
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        if let Some(status) = launcher_status
+            && native.is_empty()
         {
+            return Ok(native_status.unwrap_or(status));
+        }
+        thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn claude_descendants(root: u32, native_id: &str) -> Vec<u32> {
+    let mut pending = vec![root];
+    let mut visited = HashSet::new();
+    let mut result = Vec::new();
+    while let Some(pid) = pending.pop() {
+        if !visited.insert(pid) {
             continue;
         }
-        break waited;
+        if pid != root && is_native_claude(pid, native_id) {
+            result.push(pid);
+            // Tools spawned by Claude do not need to be supervised.
+            continue;
+        }
+        if let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+            for task in threads.flatten() {
+                if let Ok(children) = std::fs::read_to_string(task.path().join("children")) {
+                    pending.extend(
+                        children
+                            .split_whitespace()
+                            .filter_map(|pid| pid.parse::<u32>().ok()),
+                    );
+                }
+            }
+        }
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn is_native_claude(pid: u32, native_id: &str) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
     };
-    CHILD.store(0, Ordering::Relaxed);
-    waited?;
-    child.wait()
+    parse_proc_stat(&stat).is_some_and(|(_, comm)| comm == "claude")
+        && unsafe { libc::getsid(pid as i32) == libc::getsid(0) }
+        && process_argv(pid).is_some_and(|argv| {
+            argv.windows(2)
+                .last()
+                .is_some_and(|pair| pair == ["--resume", native_id])
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn claude_pidfd(pid: u32, native_id: &str) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+    is_native_claude(pid, native_id).then_some(fd)
 }
 
 /// Shell prefix that unsets a parent Claude Code session's variables
@@ -3923,6 +4042,10 @@ impl PtyService {
     }
 
     pub async fn close_session(&self, session_id: Uuid) -> Result<(), PtyError> {
+        self.close_session_now(session_id)
+    }
+
+    pub fn close_session_now(&self, session_id: Uuid) -> Result<(), PtyError> {
         // Dropping the removed session runs the full teardown — VEOF disarm
         // then child kill — in `Drop for PtySession`. Bound OUTSIDE the lock
         // scope so the teardown syscalls never run under the global registry

@@ -1351,6 +1351,15 @@ struct SpawnedTerminal {
     session_id: Uuid,
     output_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     tripwire_session: String,
+    cleanup: TerminalCleanup,
+}
+
+struct TerminalCleanup(local_deployment::pty::PtyService, Uuid);
+
+impl Drop for TerminalCleanup {
+    fn drop(&mut self) {
+        let _ = self.0.close_session_now(self.1);
+    }
 }
 
 /// Spawn the PTY for an attach, register a fresh CLI launch, and start
@@ -1400,6 +1409,7 @@ async fn spawn_terminal(
         }
     };
 
+    let cleanup = TerminalCleanup(deployment.pty().clone(), session_id);
     if let Some((workspace_id, attempt)) = resume
         && let Err(error) = attempt.wait(workspace_id, None).await
     {
@@ -1506,6 +1516,7 @@ async fn spawn_terminal(
         session_id,
         output_rx,
         tripwire_session,
+        cleanup,
     })
 }
 
@@ -1518,6 +1529,7 @@ async fn handle_terminal_ws(
         session_id,
         output_rx,
         tripwire_session,
+        cleanup: _cleanup,
     } = spawned;
 
     // FIX 4 input tripwire — bounds and rationale live on `AttachInputTripwire`.
