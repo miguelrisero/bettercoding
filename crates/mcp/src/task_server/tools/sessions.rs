@@ -551,6 +551,7 @@ mod tests {
                 base_url: format!("http://{}", listener.local_addr().unwrap()),
                 tool_router: ToolRouter::default(),
                 context: None,
+                workspace_directory: None,
                 mode: McpMode::Orchestrator,
             };
             let requests = Arc::new(Mutex::new(Vec::new()));

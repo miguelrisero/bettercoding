@@ -1,10 +1,194 @@
-use db::models::workspace_input::{CreateInput, InputReceipt, InputStatusWrite, PublishInput};
-use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
-use serde::Deserialize;
-use serde_json::Value;
+use std::{path::Path, sync::Arc};
+
+use db::models::workspace_input::{
+    CreateInput, InputContent, InputReceipt, InputStatusWrite, MAX_HTML_BYTES, PublishInput,
+};
+use rmcp::{
+    handler::server::{common::schema_for_type, wrapper::Parameters},
+    model::JsonObject,
+    schemars, tool, tool_router,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{McpServer, ToolCallResult, ToolError};
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HtmlFile {
+    /// Absolute NFC path inside the caller's workspace, with no symlinks.
+    path: String,
+    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+    sha256: String,
+    #[schemars(range(min = 1, max = MAX_HTML_BYTES))]
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct HtmlIntegrity {
+    html_sha256: String,
+    html_bytes: usize,
+}
+
+impl HtmlIntegrity {
+    fn new(html: &[u8]) -> Self {
+        Self {
+            html_sha256: format!("{:x}", Sha256::digest(html)),
+            html_bytes: html.len(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct HtmlReceipt {
+    #[serde(flatten)]
+    receipt: InputReceipt,
+    #[serde(flatten)]
+    integrity: HtmlIntegrity,
+}
+
+fn input_write_schema<T: schemars::JsonSchema + 'static>() -> Arc<JsonObject> {
+    let mut schema = Arc::unwrap_or_clone(schema_for_type::<T>());
+    let content = schema
+        .get_mut("$defs")
+        .and_then(|defs| defs.get_mut("InputContent"))
+        .and_then(Value::as_object_mut)
+        .expect("InputContent schema definition");
+    let mut html_file = Arc::unwrap_or_clone(schema_for_type::<HtmlFile>());
+    html_file.remove("$schema");
+    content
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .expect("InputContent schema properties")
+        .insert("html_file".into(), Value::Object(html_file));
+    content.insert("required".into(), json!(["title", "contract"]));
+    content.insert(
+        "oneOf".into(),
+        json!([{"required": ["html"]}, {"required": ["html_file"]}]),
+    );
+    Arc::new(schema)
+}
+
+fn parse_input_write<T: DeserializeOwned>(
+    mut args: JsonObject,
+) -> Result<(T, Option<HtmlFile>), ToolError> {
+    let content = args
+        .get_mut("content")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| ToolError::message("INPUT_CONTENT_REQUIRED"))?;
+    let file = match (content.contains_key("html"), content.remove("html_file")) {
+        (true, None) => None,
+        (false, Some(file)) => {
+            let file = serde_json::from_value(file)
+                .map_err(|_| ToolError::message("HTML_FILE_INVALID"))?;
+            content.insert("html".into(), Value::String(String::new()));
+            Some(file)
+        }
+        _ => return Err(ToolError::message("INPUT_HTML_SOURCE")),
+    };
+    let input = serde_json::from_value(Value::Object(args))
+        .map_err(|_| ToolError::message("INPUT_WRITE_INVALID"))?;
+    Ok((input, file))
+}
+
+fn read_html_file(
+    source: HtmlFile,
+    workspace: &Path,
+) -> Result<(String, HtmlIntegrity), ToolError> {
+    let path = Path::new(&source.path);
+    if !source.path.starts_with('/')
+        || !path.is_absolute()
+        || source.path.contains('\0')
+        || !unicode_normalization::is_nfc(&source.path)
+        || source.path[1..]
+            .split('/')
+            .any(|s| matches!(s, "" | "." | ".."))
+    {
+        return Err(ToolError::message("HTML_FILE_PATH_FORMAT"));
+    }
+    if !path.starts_with(workspace) || path == workspace {
+        return Err(ToolError::message("HTML_FILE_OUTSIDE_WORKSPACE"));
+    }
+    if !(1..=MAX_HTML_BYTES as u64).contains(&source.bytes) {
+        return Err(ToolError::message("HTML_FILE_SIZE_RANGE"));
+    }
+    if source.sha256.len() != 64
+        || !source
+            .sha256
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(ToolError::message("HTML_FILE_DIGEST_FORMAT"));
+    }
+
+    read_checked_html_file(source)
+}
+
+#[cfg(unix)]
+fn read_checked_html_file(source: HtmlFile) -> Result<(String, HtmlIntegrity), ToolError> {
+    use std::{fs::File, io::Read, os::unix::fs::MetadataExt};
+
+    use rustix::{
+        fs::{Mode, OFlags, open, openat},
+        process::geteuid,
+    };
+
+    // Open each component relative to its parent descriptor to prevent symlink races.
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let path_component_error = |_| ToolError::message("HTML_FILE_PATH_COMPONENT");
+    let mut dir = open("/", dir_flags, Mode::empty()).map_err(path_component_error)?;
+    let mut components = source.path[1..].split('/');
+    let name = components.next_back().expect("validated file name");
+    for component in components {
+        dir = openat(&dir, component, dir_flags, Mode::empty()).map_err(path_component_error)?;
+    }
+    let fd = openat(
+        &dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| ToolError::message("HTML_FILE_OPEN"))?;
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|_| ToolError::message("HTML_FILE_STAT"))?;
+    if !meta.is_file() {
+        return Err(ToolError::message("HTML_FILE_NOT_REGULAR"));
+    }
+    if meta.nlink() != 1 {
+        return Err(ToolError::message("HTML_FILE_LINK_COUNT"));
+    }
+    if meta.uid() != geteuid().as_raw() {
+        return Err(ToolError::message("HTML_FILE_OWNER"));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(ToolError::message("HTML_FILE_WRITABLE"));
+    }
+    if meta.len() != source.bytes {
+        return Err(ToolError::message("HTML_FILE_SIZE_MISMATCH"));
+    }
+    let mut data = Vec::with_capacity(source.bytes as usize);
+    file.take(source.bytes + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| ToolError::message("HTML_FILE_READ"))?;
+    if data.len() as u64 != source.bytes {
+        return Err(ToolError::message("HTML_FILE_SIZE_MISMATCH"));
+    }
+    let integrity = HtmlIntegrity::new(&data);
+    if integrity.html_sha256 != source.sha256 {
+        return Err(ToolError::message("HTML_FILE_DIGEST_MISMATCH"));
+    }
+    let html = String::from_utf8(data).map_err(|_| ToolError::message("HTML_FILE_UTF8"))?;
+    Ok((html, integrity))
+}
+
+#[cfg(not(unix))]
+fn read_checked_html_file(_: HtmlFile) -> Result<(String, HtmlIntegrity), ToolError> {
+    Err(ToolError::message("HTML_FILE_UNSUPPORTED_PLATFORM"))
+}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +253,42 @@ impl McpServer {
         self.orchestrator_session_id()
             .map_or_else(|| "global_mcp".into(), |id| id.to_string())
     }
-    async fn input_write_response(&self, request: reqwest::RequestBuilder) -> ToolCallResult {
+    fn input_write_scope(
+        &self,
+        workspace: Option<Uuid>,
+        file: Option<&HtmlFile>,
+    ) -> Result<Uuid, ToolError> {
+        if file.is_some() && self.scoped_workspace_id().is_none() {
+            return Err(ToolError::message("HTML_FILE_NO_WORKSPACE_CONTEXT"));
+        }
+        self.input_scope(workspace)
+    }
+
+    async fn input_html(
+        &self,
+        content: &mut InputContent,
+        file: Option<HtmlFile>,
+    ) -> Result<HtmlIntegrity, ToolError> {
+        let Some(file) = file else {
+            return Ok(HtmlIntegrity::new(content.html.as_bytes()));
+        };
+        let workspace = self
+            .workspace_directory
+            .clone()
+            .ok_or_else(|| ToolError::message("HTML_FILE_NO_WORKSPACE_DIRECTORY"))?;
+        let (html, integrity) =
+            tokio::task::spawn_blocking(move || read_html_file(file, &workspace))
+                .await
+                .map_err(|_| ToolError::message("HTML_FILE_READ"))??;
+        content.html = html;
+        Ok(integrity)
+    }
+
+    async fn input_write_response(
+        &self,
+        request: reqwest::RequestBuilder,
+        integrity: Option<HtmlIntegrity>,
+    ) -> ToolCallResult {
         let response = self
             .send_json::<InputReceipt>(
                 request.header("x-bc-input-requester", self.input_requester()),
@@ -78,7 +297,10 @@ impl McpServer {
         match response {
             Ok(mut receipt) => {
                 receipt.owner_url = self.url(&receipt.owner_url);
-                Self::success(&receipt)
+                match integrity {
+                    Some(integrity) => Self::success(&HtmlReceipt { receipt, integrity }),
+                    None => Self::success(&receipt),
+                }
             }
             Err(e) => Ok(Self::tool_error(e)),
         }
@@ -88,26 +310,45 @@ impl McpServer {
 #[tool_router(router = inputs_tools_router, vis = "pub")]
 impl McpServer {
     #[tool(
-        description = "Create one independently answerable workspace Input with self-contained HTML and a fixed answer contract. expected_sequence must be 0. Returns input_id, version, sequence, status, owner_url and event. Answers come only from the owner's UI. Application-enforced history includes a per-event hash chain; same-user processes can edit SQLite directly. Use bc.input.init and bc.input.propose protocol version 1 for page proposals; the owner must submit in trusted chrome. Optional priority P0 through P4; when omitted, a leading \"P<n> · \" in the title sets it, else P2. Optional show_at is a timezone-bearing RFC3339 timestamp; null means immediate. Future open Inputs stay hidden until due. Never collect secrets."
+        input_schema = input_write_schema::<CreateRequest>(),
+        description = "Create one independently answerable workspace Input with self-contained HTML and a fixed answer contract. Supply exactly one of content.html (inline) or content.html_file (path, sha256 and bytes). Files must be inside the caller's workspace. expected_sequence must be 0. Returns input_id, version, sequence, status, owner_url, event, html_sha256 and html_bytes. Answers come only from the owner's UI. Application-enforced history includes a per-event hash chain; same-user processes can edit SQLite directly. Use bc.input.init and bc.input.propose protocol version 1 for page proposals; the owner must submit in trusted chrome. Optional priority P0 through P4; when omitted, a leading \"P<n> · \" in the title sets it, else P2. Optional show_at is a timezone-bearing RFC3339 timestamp; null means immediate. Future open Inputs stay hidden until due. Never collect secrets."
     )]
-    async fn create_input(&self, Parameters(request): Parameters<CreateRequest>) -> ToolCallResult {
-        let workspace = match self.input_scope(request.workspace_id) {
+    async fn create_input(&self, args: JsonObject) -> ToolCallResult {
+        let (mut request, file) = match parse_input_write::<CreateRequest>(args) {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(Self::tool_error(e)),
+        };
+        let workspace = match self.input_write_scope(request.workspace_id, file.as_ref()) {
             Ok(id) => id,
+            Err(e) => return Ok(Self::tool_error(e)),
+        };
+        let integrity = match self.input_html(&mut request.input.content, file).await {
+            Ok(integrity) => integrity,
             Err(e) => return Ok(Self::tool_error(e)),
         };
         self.input_write_response(
             self.client
                 .post(self.url(&format!("/api/workspaces/{workspace}/inputs/agent")))
                 .json(&request.input),
+            Some(integrity),
         )
         .await
     }
     #[tool(
-        description = "Publish an immutable Input version. Requires requester ownership, request_id and expected_sequence. request_answer=true returns an answered Input to open. Optional priority P0 through P4; when omitted, a leading \"P<n> · \" in the title sets it, else the current value stays. Optional show_at: omit to preserve, null to clear, or supply timezone-bearing RFC3339. Closed or cancelled Inputs cannot be reopened. Use it to adapt an Input in place after an owner follow-up: request_answer=false keeps an open Input open, every follow-up stays in the thread, and awaiting_agent clears. An owner follow-up advances the sequence, so a stale expected_sequence fails until you read it."
+        input_schema = input_write_schema::<UpdateRequest>(),
+        description = "Publish an immutable Input version. Supply exactly one of content.html (inline) or content.html_file (path, sha256 and bytes). Files must be inside the caller's workspace. The receipt includes html_sha256 and html_bytes. Requires requester ownership, request_id and expected_sequence. request_answer=true returns an answered Input to open. Optional priority P0 through P4; when omitted, a leading \"P<n> · \" in the title sets it, else the current value stays. Optional show_at: omit to preserve, null to clear, or supply timezone-bearing RFC3339. Closed or cancelled Inputs cannot be reopened. Use it to adapt an Input in place after an owner follow-up: request_answer=false keeps an open Input open, every follow-up stays in the thread, and awaiting_agent clears. An owner follow-up advances the sequence, so a stale expected_sequence fails until you read it."
     )]
-    async fn update_input(&self, Parameters(request): Parameters<UpdateRequest>) -> ToolCallResult {
-        let workspace = match self.input_scope(request.workspace_id) {
+    async fn update_input(&self, args: JsonObject) -> ToolCallResult {
+        let (mut request, file) = match parse_input_write::<UpdateRequest>(args) {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(Self::tool_error(e)),
+        };
+        let workspace = match self.input_write_scope(request.workspace_id, file.as_ref()) {
             Ok(id) => id,
+            Err(e) => return Ok(Self::tool_error(e)),
+        };
+        let integrity = match self.input_html(&mut request.input.content, file).await {
+            Ok(integrity) => integrity,
             Err(e) => return Ok(Self::tool_error(e)),
         };
         self.input_write_response(
@@ -117,6 +358,7 @@ impl McpServer {
                     request.input_id
                 )))
                 .json(&request.input),
+            Some(integrity),
         )
         .await
     }
@@ -222,6 +464,7 @@ impl McpServer {
                     request.input_id
                 )))
                 .json(&request.input),
+            None,
         )
         .await
     }
@@ -230,6 +473,324 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod file_inputs {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+            path::{Path, PathBuf},
+            sync::{Arc, Mutex},
+        };
+
+        use axum::{Json, Router, extract::Request, http::StatusCode};
+        use rmcp::{
+            ServerHandler,
+            model::{CallToolRequestParams, CallToolResult, NumberOrString},
+            service::{RequestContext, serve_directly},
+        };
+        use serde_json::json;
+
+        use super::*;
+
+        const HTML: &str = "<p>Café</p>\r\n";
+        const HTML_SHA256: &str =
+            "947ac0dd0552fc56953447ef8c357e09cfff0aef5a353e60a5b2bcf73b3a7c4d";
+        const HTML_BYTES: u64 = 14;
+
+        struct Fixture {
+            _dir: tempfile::TempDir,
+            workspace: PathBuf,
+            file: PathBuf,
+            workspace_id: Uuid,
+            input_id: Uuid,
+            server: McpServer,
+            calls: Arc<Mutex<Vec<(String, Value)>>>,
+            backend: tokio::task::JoinHandle<()>,
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                self.backend.abort();
+            }
+        }
+
+        impl Fixture {
+            async fn new() -> Self {
+                super::super::super::tests::install_rustls_provider();
+                let scratch = std::env::var_os("BC_INPUT_TEST_TMP")
+                    .map_or_else(std::env::temp_dir, PathBuf::from);
+                let dir = tempfile::tempdir_in(scratch).unwrap();
+                let workspace = dir.path().canonicalize().unwrap().join("workspace");
+                fs::create_dir_all(workspace.join("reports")).unwrap();
+                let file = workspace.join("reports/report.html");
+                fs::write(&file, HTML).unwrap();
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+                let workspace_id = Uuid::new_v4();
+                let input_id = Uuid::new_v4();
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let observed = calls.clone();
+                let root = workspace.clone();
+                let router = Router::new().fallback(move |request: Request| {
+                    let observed = observed.clone();
+                    let root = root.clone();
+                    async move {
+                        let path = request.uri().path().to_string();
+                        let bytes = axum::body::to_bytes(request.into_body(), 4096).await.unwrap();
+                        let body = if bytes.is_empty() {
+                            Value::Null
+                        } else {
+                            serde_json::from_slice(&bytes).unwrap()
+                        };
+                        observed.lock().unwrap().push((path.clone(), body));
+                        let data = match path.as_str() {
+                            "/api/containers/attempt-context" => json!({
+                                "workspace": {
+                                    "id": workspace_id, "task_id": null, "container_ref": root,
+                                    "branch": "main", "setup_completed_at": null,
+                                    "created_at": "2026-11-02T00:00:00Z",
+                                    "updated_at": "2026-11-02T00:00:00Z", "archived": false,
+                                    "archived_at": null, "pinned": false, "name": null,
+                                    "worktree_deleted": false
+                                },
+                                "workspace_repos": [], "orchestrator_session_id": null
+                            }),
+                            _ if path.ends_with("/agent") || path.ends_with("/agent/versions") => json!({
+                                "input_id": input_id, "version": 1, "sequence": 1, "status": "open",
+                                "owner_url": "/owner/input",
+                                "event": {
+                                    "cursor": 1, "id": "event", "workspace_id": workspace_id,
+                                    "input_id": input_id, "sequence": 1, "actor_kind": "agent",
+                                    "actor": "agent", "event_type": "version_published", "version": 1,
+                                    "payload": {}, "request_id": "r", "request_hash": "hash",
+                                    "created_at": "2026-11-02T00:00:00Z", "prev_hash": "", "hash": "hash"
+                                }
+                            }),
+                            _ => return (StatusCode::NOT_FOUND, Json(json!({"success": false}))),
+                        };
+                        (StatusCode::OK, Json(json!({"success": true, "data": data})))
+                    }
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base_url = format!("http://{}", listener.local_addr().unwrap());
+                let backend =
+                    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+                let mut server = McpServer::new_orchestrator(&base_url);
+                server.client = reqwest::Client::builder().no_proxy().build().unwrap();
+                let server = server.init().await.unwrap();
+                calls.lock().unwrap().clear();
+                Self {
+                    _dir: dir,
+                    workspace,
+                    file,
+                    workspace_id,
+                    input_id,
+                    server,
+                    calls,
+                    backend,
+                }
+            }
+
+            fn args(&self, content: Value, update: bool) -> Value {
+                let mut args = json!({
+                    "workspace_id": self.workspace_id, "expected_sequence": 0,
+                    "request_id": "r", "content": content,
+                });
+                if update {
+                    args["input_id"] = json!(self.input_id);
+                    args["request_answer"] = json!(false);
+                } else {
+                    args["external_key"] = json!("k");
+                }
+                args
+            }
+
+            async fn call(&self, tool: &'static str, args: Value) -> CallToolResult {
+                let (network, _client) = tokio::io::duplex(4096);
+                let service = serve_directly::<rmcp::RoleServer, _, _, _, _>(
+                    self.server.clone(),
+                    network,
+                    None,
+                );
+                let context =
+                    RequestContext::new(NumberOrString::Number(1), service.peer().clone());
+                service
+                    .service()
+                    .call_tool(
+                        CallToolRequestParams::new(tool)
+                            .with_arguments(args.as_object().unwrap().clone()),
+                        context,
+                    )
+                    .await
+                    .unwrap()
+            }
+
+            async fn assert_refusal(&self, content: Option<Value>, code: &str) {
+                for (tool, update) in [("create_input", false), ("update_input", true)] {
+                    let mut args = self.args(content.clone().unwrap_or(Value::Null), update);
+                    if content.is_none() {
+                        args.as_object_mut().unwrap().remove("content");
+                    }
+                    let result = self.call(tool, args).await;
+                    assert_eq!(result.is_error, Some(true), "{tool}: {code}");
+                    let body = text_receipt(result);
+                    assert_eq!(body["success"], false, "{tool}: {code}");
+                    assert_eq!(body["error"], code, "{tool}");
+                    assert!(body.get("html_sha256").is_none());
+                    assert!(body.get("html_bytes").is_none());
+                    assert!(self.calls.lock().unwrap().is_empty(), "{tool}: {code}");
+                }
+            }
+        }
+
+        fn content() -> Value {
+            json!({"title": "Result", "contract": {"choices": [], "allow_no_answer_yet": false}})
+        }
+
+        fn file_content(path: impl AsRef<Path>) -> Value {
+            let mut content = content();
+            content["html_file"] =
+                json!({"path": path.as_ref(), "sha256": HTML_SHA256, "bytes": HTML_BYTES});
+            content
+        }
+
+        fn text_receipt(result: CallToolResult) -> Value {
+            assert_eq!(result.content.len(), 1);
+            assert!(result.structured_content.is_none());
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
+        }
+
+        async fn assert_success(f: &Fixture, content: Value) {
+            for (tool, update) in [("create_input", false), ("update_input", true)] {
+                let result = f.call(tool, f.args(content.clone(), update)).await;
+                assert_eq!(result.is_error, Some(false), "{tool}: {result:?}");
+                let receipt = text_receipt(result);
+                assert_eq!(receipt["html_sha256"], HTML_SHA256);
+                assert_eq!(receipt["html_bytes"], HTML_BYTES);
+                assert_eq!(receipt["input_id"], f.input_id.to_string());
+                assert_eq!(receipt["owner_url"], f.server.url("/owner/input"));
+                assert!(receipt.get("success").is_none());
+                let suffix = if update {
+                    format!("/{}/agent/versions", f.input_id)
+                } else {
+                    "/agent".into()
+                };
+                let calls = std::mem::take(&mut *f.calls.lock().unwrap());
+                assert_eq!(calls.len(), 1);
+                assert_eq!(
+                    calls[0].0,
+                    format!("/api/workspaces/{}/inputs{suffix}", f.workspace_id)
+                );
+                let sent = &calls[0].1["content"];
+                assert_eq!(sent["html"].as_str().unwrap().as_bytes(), HTML.as_bytes());
+                assert!(sent.get("html_file").is_none());
+            }
+        }
+
+        #[tokio::test]
+        async fn file_writes_send_exact_bytes_and_return_receipts() {
+            let f = Fixture::new().await;
+            assert_success(&f, file_content(&f.file)).await;
+        }
+
+        #[tokio::test]
+        async fn inline_writes_return_receipts() {
+            let f = Fixture::new().await;
+            let mut content = content();
+            content["html"] = json!(HTML);
+            assert_success(&f, content).await;
+        }
+
+        #[tokio::test]
+        async fn file_writes_refuse_invalid_integrity_and_metadata() {
+            let f = Fixture::new().await;
+            for (field, value, reason) in [
+                ("sha256", json!("0".repeat(64)), "HTML_FILE_DIGEST_MISMATCH"),
+                (
+                    "sha256",
+                    json!(HTML_SHA256.to_uppercase()),
+                    "HTML_FILE_DIGEST_FORMAT",
+                ),
+                ("bytes", json!(HTML_BYTES - 1), "HTML_FILE_SIZE_MISMATCH"),
+                ("bytes", json!(0), "HTML_FILE_SIZE_RANGE"),
+                ("bytes", json!(2_097_153), "HTML_FILE_SIZE_RANGE"),
+            ] {
+                let mut content = file_content(&f.file);
+                content["html_file"][field] = value;
+                f.assert_refusal(Some(content), reason).await;
+            }
+            let extra_link = f.workspace.join("extra-link.html");
+            fs::hard_link(&f.file, &extra_link).unwrap();
+            f.assert_refusal(Some(file_content(&f.file)), "HTML_FILE_LINK_COUNT")
+                .await;
+            fs::remove_file(extra_link).unwrap();
+            for mode in [0o620, 0o602] {
+                fs::set_permissions(&f.file, fs::Permissions::from_mode(mode)).unwrap();
+                f.assert_refusal(Some(file_content(&f.file)), "HTML_FILE_WRITABLE")
+                    .await;
+            }
+            fs::set_permissions(&f.file, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&f.file, [0xff]).unwrap();
+            let mut content = file_content(&f.file);
+            content["html_file"]["bytes"] = json!(1);
+            content["html_file"]["sha256"] =
+                json!("a8100ae6aa1940d0b663bb31cd466142ebbdbd5187131b92d93818987832eb89");
+            f.assert_refusal(Some(content), "HTML_FILE_UTF8").await;
+        }
+
+        #[tokio::test]
+        async fn file_writes_refuse_unsafe_paths_and_missing_workspace_context() {
+            let mut f = Fixture::new().await;
+            let workspace = f.workspace.to_str().unwrap();
+            for path in [
+                "reports/report.html".to_string(),
+                format!("{workspace}/reports/../reports/report.html"),
+                format!("{workspace}/reports/./report.html"),
+                format!("{workspace}//reports/report.html"),
+                format!("{workspace}/reports/cafe\u{301}.html"),
+            ] {
+                f.assert_refusal(Some(file_content(path)), "HTML_FILE_PATH_FORMAT")
+                    .await;
+            }
+            symlink(f.file.parent().unwrap(), f.workspace.join("alias")).unwrap();
+            f.assert_refusal(
+                Some(file_content(f.workspace.join("alias/report.html"))),
+                "HTML_FILE_PATH_COMPONENT",
+            )
+            .await;
+            symlink(&f.file, f.workspace.join("alias.html")).unwrap();
+            f.assert_refusal(
+                Some(file_content(f.workspace.join("alias.html"))),
+                "HTML_FILE_OPEN",
+            )
+            .await;
+            let outside = f.workspace.with_file_name("workspace-outside");
+            fs::create_dir(&outside).unwrap();
+            let outside = outside.join("report.html");
+            fs::write(&outside, HTML).unwrap();
+            f.assert_refusal(Some(file_content(outside)), "HTML_FILE_OUTSIDE_WORKSPACE")
+                .await;
+            f.server.context = None;
+            f.assert_refusal(
+                Some(file_content(&f.file)),
+                "HTML_FILE_NO_WORKSPACE_CONTEXT",
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn input_writes_require_content_and_exactly_one_html_source() {
+            let f = Fixture::new().await;
+            for html in [json!(HTML), json!(""), Value::Null] {
+                let mut content = file_content(&f.file);
+                content["html"] = html;
+                f.assert_refusal(Some(content), "INPUT_HTML_SOURCE").await;
+            }
+            f.assert_refusal(Some(content()), "INPUT_HTML_SOURCE").await;
+            f.assert_refusal(None, "INPUT_CONTENT_REQUIRED").await;
+        }
+    }
+
     #[test]
     fn input_tools_exclude_answers_and_require_workspace_scope() {
         super::super::tests::install_rustls_provider();
@@ -289,6 +850,38 @@ mod tests {
                     .unwrap()
                     .iter()
                     .any(|v| v == "show_at")
+            );
+        }
+    }
+
+    #[test]
+    fn input_write_schemas_require_one_html_source() {
+        for tool in McpServer::inputs_tools_router()
+            .list_all()
+            .into_iter()
+            .filter(|tool| matches!(tool.name.as_ref(), "create_input" | "update_input"))
+        {
+            let schema = &tool.input_schema;
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("content"))
+            );
+            assert_eq!(
+                schema["properties"]["content"]["$ref"],
+                "#/$defs/InputContent"
+            );
+            let content = &schema["$defs"]["InputContent"];
+            assert_eq!(content["required"], json!(["title", "contract"]));
+            assert_eq!(
+                content["oneOf"],
+                json!([{"required": ["html"]}, {"required": ["html_file"]}])
+            );
+            assert_eq!(content["properties"]["html"]["type"], "string");
+            assert_eq!(
+                content["properties"]["html_file"]["required"],
+                json!(["path", "sha256", "bytes"])
             );
         }
     }
