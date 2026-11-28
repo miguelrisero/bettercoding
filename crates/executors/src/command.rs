@@ -196,18 +196,16 @@ pub(crate) fn validate_claude_overrides(
     overrides: &CmdOverrides,
 ) -> Result<Vec<String>, CommandBuildError> {
     let extra = parse_additional_params(overrides)?;
-    let mut shell = false;
     if let Some(base) = &overrides.base_command_override {
         let parts = split_command_line(base)?;
         let (program, args) = profile_executable(&parts)?;
-        if contains_claude_selector(program) {
+        if is_shell(program) || contains_claude_selector(program) {
             return Err(CommandBuildError::OpaqueClaudeCommand);
         }
-        shell = is_shell(program);
-        validate_claude_args(args, shell)?;
+        validate_claude_args(args)?;
     }
     // BetterCoding inserts its own arguments between the base and extra arguments.
-    validate_claude_args(&extra, shell)?;
+    validate_claude_args(&extra)?;
     Ok(extra)
 }
 
@@ -367,41 +365,31 @@ fn claude_option_requires_value(flag: &str) -> bool {
     )
 }
 
-fn validate_claude_args(args: &[String], shell: bool) -> Result<(), CommandBuildError> {
+fn validate_claude_args(args: &[String]) -> Result<(), CommandBuildError> {
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
         let (flag, inline_value) = arg
             .split_once('=')
             .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
-        if shell
-            && (matches!(flag, "/c" | "/C" | "-Command" | "-command")
-                || flag.strip_prefix('-').is_some_and(|short| {
-                    short.contains('c') && short.chars().all(|ch| ch.is_ascii_alphabetic())
-                }))
-        {
-            return Err(CommandBuildError::OpaqueClaudeCommand);
-        }
         if let Some(selector) = claude_long_selector(flag) {
             return Err(CommandBuildError::ClaudeSessionSelector(selector));
         }
         if let Some(selector) = claude_short_selector(arg) {
             return Err(CommandBuildError::ClaudeSessionSelector(selector));
         }
-        if !shell {
-            match claude_short_option(arg) {
-                Some("n") => {
-                    args.next();
-                    continue;
-                }
-                Some(short) if short.starts_with(['n', 'd', 'w']) => continue,
-                _ => {}
+        match claude_short_option(arg) {
+            Some("n") => {
+                args.next();
+                continue;
             }
+            Some(short) if short.starts_with(['n', 'd', 'w']) => continue,
+            _ => {}
         }
-        if !shell && claude_variadic_option(flag) {
+        if claude_variadic_option(flag) {
             while args.next_if(|value| !value.starts_with('-')).is_some() {}
             continue;
         }
-        if !shell && claude_option_requires_value(flag) {
+        if claude_option_requires_value(flag) {
             if !inline_value {
                 args.next();
             }

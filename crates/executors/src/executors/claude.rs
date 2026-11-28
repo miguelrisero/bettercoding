@@ -722,29 +722,48 @@ mod cli_launch_tests {
     }
 
     #[test]
-    fn headless_profiles_reject_shell_command_strings() {
+    fn headless_profiles_reject_opaque_commands() {
         use crate::{command::CommandBuildError, executors::ExecutorError};
 
-        for profile in [
-            serde_json::json!({ "base_command_override": "/bin/sh -c 'exec claude'" }),
-            serde_json::json!({ "base_command_override": "/bin/rbash -lc 'claude'" }),
-            serde_json::json!({ "base_command_override": "busybox sh -lc 'claude'" }),
-            serde_json::json!({ "base_command_override": "env /bin/busybox ash -lc 'claude'" }),
-            serde_json::json!({ "base_command_override": "env /bin/bash -lc 'exec claude'" }),
-            serde_json::json!({ "base_command_override": "env -i -u sh -C /work -- PATH=/bin /bin/bash -lc 'claude'" }),
-            serde_json::json!({ "base_command_override": "env -S 'sh -c claude'" }),
-            serde_json::json!({
-                "base_command_override": "/bin/sh",
-                "additional_params": ["-c", "'exec claude'"],
-            }),
+        let assert_opaque = |profile: serde_json::Value| {
+            let result = claude_from(profile.clone()).build_command_builder();
+            assert!(
+                matches!(
+                    result,
+                    Err(ExecutorError::CommandBuild(
+                        CommandBuildError::OpaqueClaudeCommand
+                    ))
+                ),
+                "{profile}: {result:?}",
+            );
+        };
+        for shell in [
+            "/bin/sh",
+            "bash",
+            "/bin/rbash",
+            "fish",
+            "busybox sh",
+            "env bash",
         ] {
-            assert!(matches!(
-                claude_from(profile).build_command_builder(),
-                Err(ExecutorError::CommandBuild(
-                    CommandBuildError::OpaqueClaudeCommand
-                ))
-            ));
+            for args in ["", " -c 'exec claude'"] {
+                assert_opaque(
+                    serde_json::json!({ "base_command_override": format!("{shell}{args}") }),
+                );
+            }
         }
+        for base in [
+            "fish -lc'exec claude'",
+            "busybox sh -lc 'claude'",
+            "env /bin/busybox ash -lc 'claude'",
+            "env -i -u sh -C /work -- PATH=/bin /bin/bash -lc 'claude'",
+            "env -S 'sh -c claude'",
+        ] {
+            assert_opaque(serde_json::json!({ "base_command_override": base }));
+        }
+        assert_opaque(serde_json::json!({
+            "base_command_override": "/bin/sh",
+            "additional_params": ["-c", "'exec claude'"],
+        }));
     }
 
     #[test]
@@ -815,6 +834,8 @@ mod cli_launch_tests {
     #[test]
     fn headless_profiles_accept_shell_names_outside_the_executable_position() {
         for base in [
+            "/fixture/claude-wrapper",
+            "env FOO=1 claude",
             "env -u sh claude --append-system-prompt 'Explain --resume'",
             "env --unset=sh -C /work -- SHELL=/bin/sh claude --append-system-prompt 'Explain --resume'",
             "claude sh --append-system-prompt 'Explain --resume'",
