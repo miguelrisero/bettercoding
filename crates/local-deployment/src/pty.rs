@@ -283,11 +283,30 @@ struct ClaudeResumeAttemptInner {
 
 impl Drop for ClaudeResumeAttemptInner {
     fn drop(&mut self) {
-        for name in ["result", "blocked", "started", "cancel", "gate"] {
-            let _ = std::fs::remove_file(self.directory.join(name));
+        if !self.directory.join("issued").exists() {
+            remove_resume_receipts(&self.directory);
+        } else {
+            let _ = std::fs::File::create(self.directory.join("abandoned"));
+            if self.directory.join("finished").exists() {
+                remove_resume_receipts(&self.directory);
+            }
         }
-        let _ = std::fs::remove_dir(&self.directory);
     }
+}
+
+fn remove_resume_receipts(directory: &Path) {
+    for name in [
+        "gate",
+        "issued",
+        "result",
+        "blocked",
+        "confirmed",
+        "finished",
+        "abandoned",
+    ] {
+        let _ = std::fs::remove_file(directory.join(name));
+    }
+    let _ = std::fs::remove_dir(directory);
 }
 
 impl ClaudeResumeAttempt {
@@ -360,6 +379,7 @@ impl ClaudeResumeAttempt {
         let result = inner.directory.join("result");
         let exe = inner.executable.to_str().unwrap();
         let workspace_id = inner.workspace_id.to_string();
+        let _ = std::fs::File::create_new(inner.directory.join("issued"));
         let args = [
             exe,
             CLAUDE_RESUME_COMMAND,
@@ -372,13 +392,15 @@ impl ClaudeResumeAttempt {
         ];
         let command = args
             .into_iter()
+            .chain([cli_tmux_socket()])
+            .map(shell_single_quote)
+            .chain([r#""${TMUX_PANE:-}""#.into()])
             .chain(
                 spec.session_args
                     .iter()
                     .chain(&spec.base_args)
-                    .map(String::as_str),
+                    .map(|arg| shell_single_quote(arg)),
             )
-            .map(shell_single_quote)
             .collect::<Vec<_>>()
             .join(" ");
         let missing =
@@ -404,7 +426,7 @@ impl ClaudeResumeAttempt {
                     return Err(PtyError::CreateFailed(reason.into()));
                 }
                 let receipt =
-                    std::fs::read_to_string(self.0.directory.join("result")).unwrap_or_default();
+                    std::fs::read_to_string(self.0.directory.join("confirmed")).unwrap_or_default();
                 if let Some(helper_pid) =
                     receipt.strip_suffix('\n').and_then(|pid| pid.parse().ok())
                 {
@@ -431,80 +453,8 @@ impl ClaudeResumeAttempt {
         })
         .await;
         result.unwrap_or_else(|_| Err(PtyError::CreateFailed(
-            "Claude resume blocked: the launch did not confirm Claude in the pane. Use Restart to retry.".into(),
+            "Claude resume pending: the launch has yet to confirm. Reopen the terminal to check its status.".into(),
         )))
-    }
-
-    /// Cancel a failed attempt and verify helper exit before releasing its fence.
-    pub async fn cancel_and_reap(&self) -> Result<(), PtyError> {
-        #[cfg(target_os = "linux")]
-        {
-            let error = |reason| {
-                PtyError::CreateFailed(format!(
-                    "Claude resume blocked: {reason}; the writer reservation will expire. Use Restart to retry."
-                ))
-            };
-            std::fs::File::create(self.0.directory.join("cancel"))
-                .map_err(|_| error("could not cancel the helper"))?;
-            let read_receipt = || std::fs::read_to_string(self.0.directory.join("started"));
-            let started = match read_receipt() {
-                Ok(value) if value.ends_with('\n') => value,
-                _ => {
-                    // Synchronize with a helper that is just publishing its identity.
-                    let _gate = resume_start_gate(&self.0.directory, libc::LOCK_NB)
-                        .map_err(|_| error("could not close the launch gate"))?;
-                    match read_receipt() {
-                        Ok(value) => value,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                        Err(_) => return Err(error("could not read the helper identity")),
-                    }
-                }
-            };
-            let (pid, start) = started
-                .trim_end()
-                .split_once(' ')
-                .ok_or_else(|| error("invalid helper identity"))?;
-            let pid = pid.parse().map_err(|_| error("invalid helper PID"))?;
-            let fd = match open_pidfd(pid) {
-                Ok(fd) => fd,
-                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
-                Err(_) => return Err(error("could not pin the helper PID")),
-            };
-            let Some(current) = process_start(pid) else {
-                return if pidfd_exited(&fd) {
-                    Ok(())
-                } else {
-                    Err(error("could not verify the helper PID"))
-                };
-            };
-            if current != start || pidfd_exited(&fd) {
-                return Ok(());
-            }
-            if !self.helper_matches(pid) && !pidfd_exited(&fd) {
-                return Err(error("could not verify the helper executable"));
-            }
-            let exited = || async {
-                while !pidfd_exited(&fd) {
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                }
-            };
-            let grace = std::time::Duration::from_secs(2);
-            if tokio::time::timeout(grace, exited()).await.is_err() {
-                if !pidfd_exited(&fd) && process_start(pid).as_deref() == Some(start) {
-                    signal_resume_descendants(pid, libc::SIGTERM);
-                    pidfd_signal(&fd, libc::SIGTERM);
-                }
-                if tokio::time::timeout(grace, exited()).await.is_err()
-                    && !pidfd_exited(&fd)
-                    && process_start(pid).as_deref() == Some(start)
-                {
-                    signal_resume_descendants(pid, libc::SIGKILL);
-                    pidfd_signal(&fd, libc::SIGKILL);
-                }
-                return Err(error("the helper did not exit after cancellation"));
-            }
-        }
-        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -578,16 +528,7 @@ impl ClaudeResumeAttempt {
         if !ancestor(helper_pid, pane_pid) || !self.helper_matches(helper_pid) {
             return false;
         }
-        let pinned: HashSet<u32> = std::fs::read_dir(format!("/proc/{helper_pid}/fdinfo"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let info = std::fs::read_to_string(entry.path()).ok()?;
-                info.lines()
-                    .find_map(|line| line.strip_prefix("Pid:\t")?.parse().ok())
-            })
-            .collect();
+        let pinned = helper_pinned_pids(helper_pid);
         pane_subtree_program_pids(&listing, helper_pid, "claude")
             .into_iter()
             .any(|child| {
@@ -609,6 +550,74 @@ impl ClaudeResumeAttempt {
     ) -> bool {
         false
     }
+}
+
+#[cfg(target_os = "linux")]
+fn helper_pinned_pids(helper_pid: u32) -> HashSet<u32> {
+    std::fs::read_dir(format!("/proc/{helper_pid}/fdinfo"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            std::fs::read_to_string(entry.path())
+                .ok()?
+                .lines()
+                .find_map(|line| line.strip_prefix("Pid:\t")?.parse().ok())
+        })
+        .collect()
+}
+
+/// Recover a dropped launch's binding only from a matching pinned Claude in this pane.
+pub async fn confirmed_claude_pane(workspace: Uuid, native_id: &str, pty: &PtyService) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(target) = locate_cli_tmux_target(workspace).await else {
+            return false;
+        };
+        let Some((root, _)) = pane_process_listing(&target).await else {
+            return false;
+        };
+        let Ok(pane) = cli_workspace_pane_id(workspace).await else {
+            return false;
+        };
+        let Ok(executable) = pty
+            .resume_executable
+            .get()
+            .cloned()
+            .map_or_else(std::env::current_exe, Ok)
+            .and_then(std::fs::metadata)
+        else {
+            return false;
+        };
+        let workspace_id = workspace.to_string();
+        let helper_matches = |pid| {
+            process_argv(pid).is_some_and(|argv| {
+                argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
+                    && argv.get(3).is_some_and(|arg| arg == native_id)
+                    && argv.get(6) == Some(&workspace_id)
+                    && argv.get(8).is_some_and(|arg| arg == cli_tmux_socket())
+                    && argv.get(9) == Some(&pane)
+            }) && std::fs::metadata(format!("/proc/{pid}/exe"))
+                .is_ok_and(|info| (info.dev(), info.ino()) == (executable.dev(), executable.ino()))
+        };
+        for helper in descendant_pids(root)
+            .into_iter()
+            .filter(|pid| helper_matches(*pid))
+        {
+            let descendants = descendant_pids(helper);
+            if helper_pinned_pids(helper).into_iter().any(|pid| {
+                descendants.contains(&pid)
+                    && process_session(pid) == process_session(helper)
+                    && is_native_claude(pid, native_id)
+            }) {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (workspace, native_id, pty);
+    false
 }
 
 impl crate::LocalDeployment {
@@ -641,6 +650,9 @@ fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
                         .open(result.with_file_name("blocked"))
                 {
                     let _ = writeln!(file, "{message}");
+                    if let Some(directory) = result.parent() {
+                        finish_resume_receipts(directory);
+                    }
                 }
             }
         }
@@ -663,147 +675,249 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
         decoder,
         workspace_id,
         fence,
+        socket,
+        pane,
         flags @ ..,
     ] = args
     else {
-        anyhow::bail!("invalid helper arguments");
+        anyhow::bail!("missing helper arguments, including the tmux socket or --diagnostic");
     };
+    let socket = socket
+        .to_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing tmux socket"))?;
+    let pane = pane
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid tmux pane"))?;
+    let diagnostic = socket == "--diagnostic" && pane.is_empty();
+    anyhow::ensure!(
+        diagnostic
+            || (socket != "--diagnostic"
+                && pane
+                    .strip_prefix('%')
+                    .is_some_and(|id| id.parse::<u32>().is_ok())),
+        "missing exact tmux pane"
+    );
     let native_id = native_id
         .to_str()
         .filter(|value| Uuid::parse_str(value).is_ok_and(|id| id.to_string() == *value))
         .ok_or_else(|| anyhow::anyhow!("conversation ID must be a canonical lowercase UUID"))?;
-    let home = std::env::var_os("HOME")
-        .filter(|path| !path.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("HOME is missing"))?;
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR");
-    let cwd = std::env::current_dir()?;
-    let attempt_dir = Path::new(result)
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing attempt directory"))?;
-    {
-        let _gate = resume_start_gate(attempt_dir, 0)?;
-        anyhow::ensure!(
-            !attempt_dir.join("cancel").exists(),
-            "the pane launch attempt was canceled"
-        );
-        let mut receipt = std::fs::File::create_new(attempt_dir.join("started"))?;
-        let pid = std::process::id();
-        let start = process_start(pid)
-            .ok_or_else(|| anyhow::anyhow!("could not read the helper start identity"))?;
-        writeln!(receipt, "{pid} {start}")?;
-    }
-    let lock = ConversationLock::acquire(
-        Path::new(&home),
-        config.as_deref().map(Path::new),
-        &cwd,
-        native_id,
-        unsafe { libc::geteuid() },
-    );
-    let lock = match lock {
-        Ok(lock) => Some(lock),
-        Err(RestoreError::NoStore) => None,
-        Err(error) => return Err(error.into()),
-    };
     let database = Path::new(database);
-    let workspace_id = workspace_id
+    let workspace = workspace_id
         .to_str()
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or_else(|| anyhow::anyhow!("invalid workspace reservation ID"))?;
     let fence = fence
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("invalid workspace reservation fence"))?;
-    let hint = read_resume_database(database, true, |pool| async move {
-        let rows = db::models::cli_native_file::CliNativeFile::list_latest_by_sid(&pool, native_id)
-            .await?;
-        match rows.as_slice() {
-            [] => Ok(None),
-            [row] => Ok(Some(Path::new(&row.dir_path).join(&row.file_name))),
-            _ => anyhow::bail!("multiple inventory paths for the conversation"),
-        }
-    })?;
-    // Adopt children that outlive a decoder or launcher, including detached children.
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    if let Some(lock) = &lock {
-        let done = AtomicBool::new(false);
-        let restored = thread::scope(|scope| {
-            let watcher = scope.spawn(|| {
-                let mut canceled_at = None;
-                while !done.load(Ordering::Acquire) {
-                    if attempt_dir.join("cancel").exists() {
-                        signal_resume_descendants(
-                            std::process::id(),
-                            if canceled_at
-                                .get_or_insert_with(Instant::now)
-                                .elapsed()
-                                .as_secs()
-                                < 2
-                            {
-                                libc::SIGTERM
-                            } else {
-                                libc::SIGKILL
-                            },
-                        );
-                    }
-                    thread::park_timeout(std::time::Duration::from_millis(25));
-                }
-            });
-            let restored = lock.prepare(hint.as_deref(), Path::new(decoder));
-            done.store(true, Ordering::Release);
-            watcher.thread().unpark();
-            restored
-        });
-        if attempt_dir.join("cancel").exists() {
-            reap_failed_resume();
-            anyhow::bail!("the pane launch attempt was canceled");
-        }
-        if let Err(error) = restored {
-            reap_failed_resume();
-            return Err(error.into());
-        }
-    } else if hint.is_some() {
-        anyhow::bail!("inventory conflicts with the absent Claude projects store");
-    }
-
-    let status = supervise_claude_child(flags, native_id, attempt_dir, |command| {
-        // The read-only check keeps the helper out of the writer queue for a lost fence.
-        read_resume_database(database, true, |pool| async move {
-            let mut connection = pool.acquire().await?;
-            valid_resume_reservation(&mut connection, workspace_id, fence).await
-        })?;
-        let mut receipt = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(result)?;
-        writeln!(receipt, "{}", std::process::id())?;
-        drop(receipt);
+    let release = || {
         read_resume_database(database, false, |pool| async move {
-            // Release and takeover also write this database. Keep the writer lock
-            // from the final check until the child has crossed exec.
-            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-            let expiry = valid_resume_reservation(&mut tx, workspace_id, fence).await?;
-            let _gate = resume_start_gate(attempt_dir, 0)?;
+            let result = sqlx::query("DELETE FROM workspace_spawn_reservations WHERE workspace_id = ? AND holder = 'cli' AND fence = ?")
+            .bind(workspace).bind(fence).execute(&pool).await?;
             anyhow::ensure!(
-                Path::new(result).is_file() && !attempt_dir.join("cancel").exists(),
-                "the pane launch attempt ended"
+                result.rows_affected() == 1,
+                "CLI writer reservation expired or changed owner"
             );
-            anyhow::ensure!(
-                chrono::Utc::now() < expiry,
-                "CLI writer reservation expired before Claude could start"
-            );
-            let child = command.spawn()?;
-            if let Err(error) = tx.commit().await {
-                // This transaction has no writes; the verified child still needs supervision.
-                tracing::warn!(%error, "could not close the Claude spawn transaction cleanly");
-            }
-            Ok(child)
+            Ok(())
         })
-    })?;
-    drop(lock);
+    };
+    let done = &AtomicBool::new(false);
+    let lost = &AtomicBool::new(false);
+    let mut confirmed = false;
+    let run = thread::scope(|scope| {
+        let renew = scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                let result = read_resume_database(database, false, |pool| async move {
+                    let renewed = sqlx::query("UPDATE workspace_spawn_reservations SET expires_at = datetime('now', ?) \
+                         WHERE workspace_id = ? AND holder = 'cli' AND fence = ? AND julianday(expires_at) > julianday('now')")
+                        .bind(format!("+{} seconds", WorkspaceSpawnReservation::DEFAULT_TTL.num_seconds()))
+                        .bind(workspace).bind(fence).execute(&pool).await?;
+                    anyhow::ensure!(renewed.rows_affected() == 1, "CLI writer reservation expired or changed owner");
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    if !done.load(Ordering::Acquire) {
+                        lost.store(true, Ordering::Release);
+                        tracing::warn!(%error, "Claude helper lost its writer reservation");
+                    }
+                    break;
+                }
+                thread::park_timeout(std::time::Duration::from_secs(5));
+            }
+        });
+        let launch = (|| {
+            let home = std::env::var_os("HOME")
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("HOME is missing"))?;
+            let config = std::env::var_os("CLAUDE_CONFIG_DIR");
+            let cwd = std::env::current_dir()?;
+            let attempt_dir = Path::new(result)
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing attempt directory"))?;
+            read_resume_database(database, true, |pool| async move {
+                let mut connection = pool.acquire().await?;
+                valid_resume_reservation(&mut connection, workspace, fence).await
+            })?;
+            let lock = ConversationLock::acquire(
+                Path::new(&home),
+                config.as_deref().map(Path::new),
+                &cwd,
+                native_id,
+                unsafe { libc::geteuid() },
+            );
+            let lock = match lock {
+                Ok(lock) => Some(lock),
+                Err(RestoreError::NoStore) => None,
+                Err(error) => return Err(error.into()),
+            };
+            let activity = (|| {
+                let hint = read_resume_database(database, true, |pool| async move {
+                    let rows = db::models::cli_native_file::CliNativeFile::list_latest_by_sid(
+                        &pool, native_id,
+                    )
+                    .await?;
+                    match rows.as_slice() {
+                        [] => Ok(None),
+                        [row] => Ok(Some(Path::new(&row.dir_path).join(&row.file_name))),
+                        _ => anyhow::bail!("multiple inventory paths for the conversation"),
+                    }
+                })?;
+                // Adopt children that outlive a decoder or launcher, including detached children.
+                if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                if let Some(lock) = &lock {
+                    lock.prepare(hint.as_deref(), Path::new(decoder))?;
+                } else if hint.is_some() {
+                    anyhow::bail!("inventory conflicts with the absent Claude projects store");
+                }
+
+                supervise_claude_child(
+                    flags,
+                    native_id,
+                    |command| {
+                        // The read-only check keeps the helper out of the writer queue for a lost fence.
+                        read_resume_database(database, true, |pool| async move {
+                            let mut connection = pool.acquire().await?;
+                            valid_resume_reservation(&mut connection, workspace, fence).await
+                        })?;
+                        let mut receipt = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(result)?;
+                        writeln!(receipt, "{}", std::process::id())?;
+                        drop(receipt);
+                        let _gate = resume_start_gate(attempt_dir, 0)?;
+                        read_resume_database(database, false, |pool| async move {
+                            // Release and takeover also write this database. Keep the writer lock
+                            // from the final check until the child has crossed exec.
+                            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                            let expiry =
+                                valid_resume_reservation(&mut tx, workspace, fence).await?;
+                            anyhow::ensure!(
+                                !lost.load(Ordering::Acquire),
+                                "CLI writer reservation expired or changed owner"
+                            );
+                            anyhow::ensure!(
+                                chrono::Utc::now() < expiry,
+                                "CLI writer reservation expired before Claude could start"
+                            );
+                            let child = command.spawn()?;
+                            if let Err(error) = tx.commit().await {
+                                // This transaction has no writes; the verified child still needs supervision.
+                                tracing::warn!(%error, "could not close the Claude spawn transaction cleanly");
+                            }
+                            Ok(child)
+                        })
+                    },
+                    |ready| {
+                        if confirmed {
+                            return Ok(());
+                        }
+                        anyhow::ensure!(
+                            !lost.load(Ordering::Acquire),
+                            "CLI writer reservation expired or changed owner"
+                        );
+                        if ready && !diagnostic && helper_in_pane(socket, pane, workspace)? {
+                            done.store(true, Ordering::Release);
+                            renew.thread().unpark();
+                            release()?;
+                            confirmed = true;
+                            writeln!(
+                                std::fs::File::create_new(attempt_dir.join("confirmed"))?,
+                                "{}",
+                                std::process::id()
+                            )?;
+                            finish_resume_receipts(attempt_dir);
+                        }
+                        Ok(())
+                    },
+                )
+            })();
+            if activity.is_err() || !confirmed {
+                reap_failed_resume();
+            }
+            drop(lock);
+            activity
+        })();
+        done.store(true, Ordering::Release);
+        renew.thread().unpark();
+        launch
+    });
+    if !confirmed && let Err(error) = release() {
+        tracing::warn!(%error, "could not release the Claude helper reservation");
+    }
+    let status = run?;
+    anyhow::ensure!(
+        confirmed || diagnostic,
+        "the helper exited before confirming Claude in the pane"
+    );
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+#[cfg(target_os = "linux")]
+fn helper_in_pane(socket: &str, pane: &str, workspace: Uuid) -> anyhow::Result<bool> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let output = runtime
+        .block_on(run_cli_tmux(&[
+            "-L",
+            socket,
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{session_name}\t#{pane_id}\t#{pane_pid}",
+        ]))
+        .map_err(|_| anyhow::anyhow!("could not verify the Claude helper pane"))?;
+    let output = String::from_utf8_lossy(&output.stdout);
+    let mut fields = output.trim_end().split('\t');
+    let session = cli_tmux_session_name(workspace);
+    anyhow::ensure!(
+        fields.next() == Some(session.as_str()) && fields.next() == Some(pane),
+        "Claude helper is outside the attempt pane"
+    );
+    let root = fields
+        .next()
+        .and_then(|word| word.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("could not read the attempt pane process"))?;
+    let helper = std::process::id();
+    anyhow::ensure!(
+        root == helper || descendant_pids(root).contains(&helper),
+        "Claude helper is outside the attempt pane"
+    );
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn finish_resume_receipts(directory: &Path) {
+    let _ = std::fs::File::create(directory.join("finished"));
+    if directory.join("abandoned").exists() {
+        remove_resume_receipts(directory);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -859,8 +973,8 @@ fn read_resume_database<T, F: std::future::Future<Output = anyhow::Result<T>>>(
 fn supervise_claude_child(
     flags: &[std::ffi::OsString],
     native_id: &str,
-    attempt_dir: &Path,
     spawn: impl FnOnce(&mut std::process::Command) -> anyhow::Result<std::process::Child>,
+    mut confirm: impl FnMut(bool) -> anyhow::Result<()>,
 ) -> anyhow::Result<std::process::ExitStatus> {
     use std::{
         io,
@@ -921,10 +1035,6 @@ fn supervise_claude_child(
     let mut native = HashMap::new();
     let mut native_status = None;
     let result = (|| loop {
-        anyhow::ensure!(
-            !attempt_dir.join("cancel").exists(),
-            "the pane launch attempt was canceled"
-        );
         let launcher_status = child.try_wait()?;
         for pid in descendant_pids(std::process::id())
             .into_iter()
@@ -980,6 +1090,7 @@ fn supervise_claude_child(
             }
             false
         });
+        confirm(!native.is_empty())?;
         if let Some(status) = launcher_status
             && native.is_empty()
         {

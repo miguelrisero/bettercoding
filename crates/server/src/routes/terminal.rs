@@ -36,7 +36,7 @@ use local_deployment::pty::{
     CLI_AGENT_PROGRAMS, CLI_PROMPT_PARKED_NOTICE, ClaudeResumeAttempt, CliPromptDelivery,
     CliPromptRouting, CliSendResult, PtyCommand, capture_cli_pane, cli_pane_agent_running_at,
     cli_prompt_file_exists, cli_tmux_available, cli_tmux_session_exists_checked,
-    cli_tmux_session_name, cli_tmux_target_exists, kill_cli_tmux_session, locate_cli_tmux_target,
+    cli_tmux_session_name, cli_tmux_target_exists, confirmed_claude_pane, locate_cli_tmux_target,
     remove_cli_prompt_file, remove_cli_resume_ready_file, route_followup_prompt,
     route_initial_prompt, send_cli_keys_to_live_agent,
 };
@@ -784,44 +784,6 @@ pub(super) fn claude_resume_attempt(
     )
 }
 
-/// Renew the matching CLI reservation without reviving an expired fence.
-pub(super) async fn with_cli_spawn_reservation<T>(
-    pool: &SqlitePool,
-    reservation: Option<&WorkspaceSpawnReservation>,
-    operation: impl std::future::Future<Output = Result<T, ApiError>>,
-) -> Result<T, ApiError> {
-    let Some(reservation) = reservation else {
-        return operation.await;
-    };
-    let mut renew = tokio::time::interval(std::time::Duration::from_secs(5));
-    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tokio::pin!(operation);
-    loop {
-        tokio::select! {
-            biased;
-            _ = renew.tick() => {
-                let renewed = sqlx::query(
-                    "UPDATE workspace_spawn_reservations SET expires_at = datetime('now', ?) \
-                     WHERE workspace_id = ? AND holder = 'cli' AND fence = ? \
-                     AND julianday(expires_at) > julianday('now')",
-                )
-                .bind(format!("+{} seconds", WorkspaceSpawnReservation::DEFAULT_TTL.num_seconds()))
-                .bind(reservation.workspace_id)
-                .bind(&reservation.fence)
-                .execute(pool)
-                .await?;
-                if renewed.rows_affected() == 0 {
-                    // Let the helper report the lost fence and let the operation close its PTY.
-                    return operation.await.and_then(|_| Err(ApiError::Conflict(
-                        "CLI writer reservation expired or changed owner".into(),
-                    )));
-                }
-            }
-            result = &mut operation => return result,
-        }
-    }
-}
-
 /// Resolve a CLI attach: the session, directory and agent launch, whether this
 /// attach launches a fresh pane, and the parked prompt it carries. Shared by
 /// the terminal WebSocket and the headless launch.
@@ -832,8 +794,9 @@ async fn spawn_cli_terminal(
     requested_session_id: Option<Uuid>,
     connect_hidden: bool,
     dimensions: (u16, u16),
-    background: bool,
+    socket: Option<&mut MaybeSignedWebSocket>,
 ) -> Result<(SpawnedTerminal, bool), ApiError> {
+    let background = socket.is_none();
     let _guard = super::cli_agent::cli_lifecycle_lock(workspace.id)
         .lock_owned()
         .await;
@@ -861,8 +824,8 @@ async fn spawn_cli_terminal(
             )
         })?)
     };
-    let mut resume_attempt = None;
-    let result = with_cli_spawn_reservation(pool, reservation.as_ref(), async {
+    let mut helper_owns_reservation = false;
+    let result = async {
         let attach = prepare_cli_attach(
             deployment,
             workspace,
@@ -873,7 +836,7 @@ async fn spawn_cli_terminal(
         )
         .await?;
         if let PtyCommand::TmuxCli { claude_resume, .. } = &attach.command {
-            resume_attempt = claude_resume.clone();
+            helper_owns_reservation = claude_resume.is_some();
         }
         let attach_only = matches!(
             &attach.command,
@@ -912,6 +875,7 @@ async fn spawn_cli_terminal(
             attach.command,
             attach.prompt_delivery,
             attach.registration,
+            socket,
         )
         .await
         .map_err(ApiError::Conflict)?;
@@ -932,17 +896,9 @@ async fn spawn_cli_terminal(
             ));
         }
         Ok((spawned, launched))
-    })
-    .await;
-    if result.is_err()
-        && let Some(attempt) = &resume_attempt
-    {
-        attempt
-            .cancel_and_reap()
-            .await
-            .map_err(|error| ApiError::Conflict(error.to_string()))?;
     }
-    if let Some(reservation) = reservation {
+    .await;
+    if let Some(reservation) = reservation.filter(|_| !helper_owns_reservation) {
         let error = match WorkspaceSpawnReservation::release(pool, workspace.id, &reservation.fence)
             .await
         {
@@ -1210,13 +1166,33 @@ async fn prepare_cli_attach(
         }
     }
 
-    let claude_resume = match reservation.filter(|_| cli_launch_registration.is_some()) {
-        Some(reservation) => {
-            claude_resume_attempt(deployment, &spec, resume_session_id.as_deref(), reservation)
-                .map_err(|error| ApiError::Conflict(error.to_string()))?
-        }
-        None => None,
-    };
+    if attach_only
+        && !executor_active
+        && spec.program == "claude"
+        && let Some(session) = &session
+        && let Some(native_id) = &resume_session_id
+        && CliPaneBinding::find_active_for_workspace(pool, workspace.id)
+            .await?
+            .is_none()
+        && confirmed_claude_pane(workspace.id, native_id, deployment.pty()).await
+    {
+        cli_launch_registration = Some(CliLaunchRegistration {
+            workspace_id: workspace.id,
+            session_id: session.id,
+            claude_session_id: Some(native_id.clone()),
+            bound_via: CliPaneBoundVia::CliResume,
+            cwd: dir.to_string_lossy().into_owned(),
+        });
+    }
+
+    let claude_resume =
+        match reservation.filter(|_| !attach_only && cli_launch_registration.is_some()) {
+            Some(reservation) => {
+                claude_resume_attempt(deployment, &spec, resume_session_id.as_deref(), reservation)
+                    .map_err(|error| ApiError::Conflict(error.to_string()))?
+            }
+            None => None,
+        };
     Ok(CliAttach {
         working_dir: dir,
         command: PtyCommand::TmuxCli {
@@ -1299,11 +1275,17 @@ async fn terminal_ws(
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let spawned = match shell_dir {
-            Some(dir) => {
-                spawn_terminal(&deployment, dir, dimensions, PtyCommand::Shell, None, None)
-                    .await
-                    .map_err(ApiError::Conflict)
-            }
+            Some(dir) => spawn_terminal(
+                &deployment,
+                dir,
+                dimensions,
+                PtyCommand::Shell,
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_err(ApiError::Conflict),
             None => spawn_cli_terminal(
                 &deployment,
                 &attempt,
@@ -1311,7 +1293,7 @@ async fn terminal_ws(
                 query.session_id,
                 query.hidden,
                 dimensions,
-                false,
+                Some(&mut socket),
             )
             .await
             .map(|(spawned, _)| spawned),
@@ -1375,8 +1357,7 @@ impl Drop for TerminalCleanup {
 }
 
 /// Spawn the PTY for an attach, register a fresh CLI launch, and start
-/// delivering the parked prompt it carries. `Err` is the message for the
-/// client; nothing is left behind on that path.
+/// delivering the parked prompt it carries. Errors close the local PTY client.
 async fn spawn_terminal(
     deployment: &DeploymentImpl,
     working_dir: PathBuf,
@@ -1384,6 +1365,7 @@ async fn spawn_terminal(
     command: PtyCommand,
     prompt_delivery: Option<PromptDelivery>,
     cli_launch_registration: Option<CliLaunchRegistration>,
+    socket: Option<&mut MaybeSignedWebSocket>,
 ) -> Result<SpawnedTerminal, String> {
     let (cols, rows) = dimensions;
     // FIX 4 tripwire label: the pty session name, captured before `command` is
@@ -1422,11 +1404,28 @@ async fn spawn_terminal(
     };
 
     let cleanup = TerminalCleanup(deployment.pty().clone(), session_id);
-    if let Some((workspace_id, attempt)) = resume
-        && let Err(error) = attempt.wait(workspace_id, None).await
-    {
-        let _ = deployment.pty().close_session(session_id).await;
-        return Err(error.to_string());
+    if let Some((workspace_id, attempt)) = resume {
+        let wait = attempt.wait(workspace_id, None);
+        let result = if let Some(socket) = socket {
+            use futures_util::StreamExt;
+            // Only this wait can end on disconnect: the helper owns the fence.
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut wait => break result,
+                    frame = socket.next() => match frame {
+                        None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {
+                            return Err("Claude resume pending: the terminal disconnected".into());
+                        }
+                        _ => {},
+                    },
+                }
+            }
+        } else {
+            wait.await
+        };
+        result.map_err(|error| error.to_string())?;
     }
 
     if let Some(registration) = cli_launch_registration {
@@ -1438,11 +1437,6 @@ async fn spawn_terminal(
             Err(error) => Err(ApiError::Pty(error)),
         };
         if let Err(error) = registered {
-            kill_cli_tmux_session(
-                registration.workspace_id,
-                "spawn_terminal:registration_failed",
-            )
-            .await;
             if let Some(delivery) = &prompt_delivery {
                 remove_cli_prompt_file(delivery.workspace_id);
             }
@@ -2074,7 +2068,7 @@ async fn launch_cli_agent(
         None,
         false,
         (HEADLESS_COLS, HEADLESS_ROWS),
-        true,
+        None,
     )
     .await?;
     let _ = deployment.pty().close_session(spawned.session_id).await;

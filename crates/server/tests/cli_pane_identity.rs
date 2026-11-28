@@ -454,8 +454,15 @@ fi
             .await
             .unwrap()
             .unwrap();
-    resume_signals_keep_lock_and_reach_claude(&data, &fake_bin, &pane_dir, &config, &reservation)
-        .await;
+    resume_signals_keep_lock_and_reach_claude(
+        &data,
+        &fake_bin,
+        &pane_dir,
+        &config,
+        &reservation,
+        pool,
+    )
+    .await;
     WorkspaceSpawnReservation::release(pool, workspace.id, &reservation.fence)
         .await
         .unwrap();
@@ -466,7 +473,8 @@ fi
     corrupt_resume_keeps_prompt(&app, pool, &socket.0, root, &dirs).await;
     fence_loss_and_renewal_cleanup(&app, pool, &socket.0, root, &dirs).await;
     launcher_exit_keeps_native_lock(&app, pool, root, &dirs).await;
-    failed_attempt_cleanup(&app, pool, &socket.0, root, &dirs).await;
+    escaped_native_is_reaped(&app, pool, root, &dirs).await;
+    helper_owns_pending_launches(&app, &deployment, &socket.0, root, &dirs).await;
     helper_exit_cleans_group(root).await;
     let response = app
         .clone()
@@ -561,7 +569,7 @@ fi
         );
         if let Some((release, listener_task)) = delayed {
             release.send(()).unwrap();
-            listener_task.await.unwrap();
+            let _connection = listener_task.await.unwrap();
             wait_for_file(&fake_bin.join("codex.args")).await;
             assert!(
                 !fake_bin.join("claude.args").exists(),
@@ -609,7 +617,16 @@ fi
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
+            let status = response.status();
+            if status != StatusCode::OK {
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                panic!(
+                    "{program} {operation}: {status}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
             wait_for_file(&args_file).await;
             let args = fs::read_to_string(&args_file).unwrap();
             let args: Vec<_> = args.lines().collect();
@@ -856,6 +873,8 @@ fn helper(
         .arg("/usr/bin/zstd")
         .arg(reservation.workspace_id.to_string())
         .arg(&reservation.fence)
+        .arg("--diagnostic")
+        .arg("")
         .current_dir(cwd)
         .stdin(Stdio::null())
         .process_group(0);
@@ -885,6 +904,7 @@ async fn resume_signals_keep_lock_and_reach_claude(
     cwd: &Path,
     config: &Path,
     reservation: &WorkspaceSpawnReservation,
+    pool: &sqlx::SqlitePool,
 ) {
     use std::os::unix::fs::MetadataExt;
 
@@ -943,7 +963,15 @@ async fn resume_signals_keep_lock_and_reach_claude(
     let orphan = transcript.with_extension("jsonl.zst.meta");
     fs::write(&orphan, "orphan").unwrap();
     fs::set_permissions(&orphan, fs::Permissions::from_mode(0o600)).unwrap();
-    let (mut command, _attempt) = helper(data, cwd, &native, reservation);
+    let reservation = WorkspaceSpawnReservation::acquire(
+        pool,
+        reservation.workspace_id,
+        SpawnReservationHolder::Cli,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut command, _attempt) = helper(data, cwd, &native, &reservation);
     let log = tempfile::tempfile_in(data).unwrap();
     let mut reader = log.try_clone().unwrap();
     let mut child = HelperChild::spawn(command.env("BC_TEST_EXIT_IMMEDIATELY", "1").stderr(log));
@@ -986,9 +1014,10 @@ async fn expired_helper_exits_125(
     );
     assert_eq!(fs::read(data.join("../bin/claude.starts")).unwrap(), starts);
     assert!(
-        WorkspaceSpawnReservation::release(pool, workspace, &reservation.fence)
+        WorkspaceSpawnReservation::find(pool, workspace)
             .await
             .unwrap()
+            .is_none()
     );
 }
 
@@ -1092,7 +1121,7 @@ async fn attach_race_cannot_create_pane(
     let starts = fs::read(bin.join("claude.starts")).unwrap();
     let (release, connection) = delay_existing_attach(app.clone(), workspace, Uuid::new_v4()).await;
     release.send(()).unwrap();
-    connection.await.unwrap();
+    let _connection = connection.await.unwrap();
     wait_for_file(&bin.join("race-second-probe")).await;
     assert!(
         Command::new("/usr/bin/tmux")
@@ -1213,10 +1242,7 @@ async fn guarded_restore_rejects_wrong_processes(
                         .unwrap()
                 );
             } else {
-                assert!(
-                    body.contains("did not confirm Claude in the pane"),
-                    "{body}"
-                );
+                assert!(body.contains("Claude resume pending"), "{body}");
             }
         }
         assert_eq!(fs::read(transcript).unwrap(), b"fixture transcript\n");
@@ -1232,14 +1258,13 @@ async fn fence_loss_and_renewal_cleanup(
     dirs: &WorkspaceDirs,
 ) {
     use futures_util::StreamExt;
-    for mode in ["fence-attach", "fence-restart", "renewal-error"] {
+    for mode in ["fence-attach", "fence-restart"] {
         let (workspace, cwd, native) = resume_workspace(pool, root, mode, dirs).await;
         archive_fixture(&root.join("claude config"), &native, false);
         let gate = cwd.join(".restore-gate");
         fifo(&gate);
         let starts_file = root.join("bin/claude.starts");
         let starts = fs::read(&starts_file).unwrap();
-        let clients = tmux_client_count(socket);
         let mut request = None;
         let mut ws = None;
         let mut listener = None;
@@ -1290,10 +1315,7 @@ async fn fence_loss_and_renewal_cleanup(
             .trim()
             .parse()
             .unwrap();
-        if mode == "renewal-error" {
-            assert_eq!(tmux_client_count(socket), clients + 1);
-            sqlx::query(&format!("CREATE TRIGGER fixture_renewal_error BEFORE UPDATE ON workspace_spawn_reservations WHEN old.workspace_id = X'{}' BEGIN SELECT RAISE(FAIL, 'fixture renewal error'); END", workspace.simple())).execute(pool).await.unwrap();
-        } else {
+        {
             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
             sqlx::query("DELETE FROM workspace_spawn_reservations WHERE workspace_id = ?")
                 .bind(workspace)
@@ -1352,26 +1374,12 @@ async fn fence_loss_and_renewal_cleanup(
                 .unwrap();
             let value: Value = serde_json::from_str(error.to_text().unwrap()).unwrap();
             assert_eq!(value["type"], "error");
-            if mode == "renewal-error" {
-                tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                    while tmux_client_count(socket) != clients {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-                sqlx::query("DROP TRIGGER fixture_renewal_error")
-                    .execute(pool)
-                    .await
-                    .unwrap();
-            } else {
-                assert!(
-                    value["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("CLI writer reservation expired or changed owner")
-                );
-            }
+            assert!(
+                value["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("CLI writer reservation expired or changed owner")
+            );
         }
         wait_process_exit(helper_pid).await;
         assert_eq!(fs::read(&starts_file).unwrap(), starts);
@@ -1490,133 +1498,313 @@ async fn wait_process_exit(pid: u32) {
     .unwrap();
 }
 
-async fn failed_attempt_cleanup(
+async fn escaped_native_is_reaped(
     app: &axum::Router,
     pool: &sqlx::SqlitePool,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+) {
+    let (workspace, cwd, native) = resume_workspace(pool, root, "escaped-native", dirs).await;
+    archive_fixture(&root.join("claude config"), &native, false);
+    fs::write(cwd.join(".fork-launcher"), "").unwrap();
+    fs::write(cwd.join(".escape-session"), "").unwrap();
+    let response = launch_request(app, workspace).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), 16384).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("native Claude left the helper session"));
+    let pid = fs::read_to_string(cwd.join(".escaped-pid")).unwrap();
+    assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
+    assert!(
+        WorkspaceSpawnReservation::find(pool, workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    local_deployment::pty::kill_cli_tmux_session(workspace, "test:escaped_native").await;
+}
+
+async fn helper_owns_pending_launches(
+    app: &axum::Router,
+    deployment: &LocalDeployment,
     socket: &str,
     root: &Path,
     dirs: &WorkspaceDirs,
 ) {
-    use futures_util::StreamExt;
+    use db::models::{
+        execution_process::ExecutionProcess,
+        session_queued_message::{QueuedMessageSource, QueuedMessageState, SessionQueuedMessage},
+    };
+    use executors::{executors::BaseCodingAgent, profile::ExecutorConfig};
+    use futures_util::SinkExt;
+    use services::services::cli_collab::DispatchOutcome;
+    let pool = &deployment.db().pool;
     for mode in [
-        "delayed-attach",
-        "delayed-restart",
-        "escaped-native",
-        "stuck-helper",
+        "drop-attach",
+        "drop-restart",
+        "dead-helper",
+        "registration-error",
     ] {
         let (workspace, cwd, native) = resume_workspace(pool, root, mode, dirs).await;
+        let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+            .await
+            .unwrap()
+            .unwrap();
+        let session = Session::find_by_id(pool, binding.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        CliPaneBinding::release(pool, binding.id).await.unwrap();
         archive_fixture(&root.join("claude config"), &native, false);
-        fs::write(cwd.join(".fork-launcher"), "").unwrap();
-        let escaped = mode == "escaped-native";
-        if escaped {
-            fs::write(cwd.join(".escape-session"), "").unwrap();
-        } else {
-            fs::write(cwd.join(".delay-native"), "").unwrap();
-        }
-        let app = app.clone();
-        let socket = socket.to_owned();
-        let operation = tokio::spawn(async move {
-            if mode == "delayed-restart" {
-                let name = local_deployment::pty::cli_tmux_session_name(workspace);
-                assert!(
-                    Command::new("tmux")
-                        .args(["-L", &socket, "new-session", "-d", "-s", &name])
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-                let req = Request::post(format!("/api/workspaces/{workspace}/cli/restart"))
-                    .body(Body::empty())
-                    .unwrap();
-                let response = app.oneshot(req).await.unwrap();
-                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-                let body: Value =
-                    serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
-                        .unwrap();
-                body.to_string()
-            } else {
-                let (address, listener) = listen_for_terminal(app).await;
-                let url =
-                    format!("ws://{address}/api/terminal/ws?workspace_id={workspace}&mode=cli");
-                let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-                let error = ws.next().await.unwrap().unwrap();
-                listener.abort();
-                let body: Value = serde_json::from_str(error.to_text().unwrap()).unwrap();
-                assert_eq!(body["type"], "error");
-                body["message"].as_str().unwrap().into()
-            }
-        });
-        let marker = cwd.join(".launcher-ready");
-        if !escaped {
-            wait_for_file(&marker).await;
-        }
-        let ids = fs::read_to_string(&marker).unwrap_or_default();
-        let mut ids = ids.split_whitespace().map(|id| id.parse::<u32>().unwrap());
-        let launcher = ids.next();
-        let helper = ids.next();
-        if mode == "stuck-helper" {
-            let pid = helper.unwrap();
-            let args = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-            assert!(
-                args.split(|byte| *byte == 0)
-                    .any(|arg| arg == native.as_bytes())
+        let gate = cwd.join(".restore-gate");
+        fifo(&gate);
+        let starts_path = root.join("bin/claude.starts");
+        let starts = fs::read_to_string(&starts_path).unwrap().lines().count();
+        let mut restart = None;
+        let mut attach = None;
+        let mut listener = None;
+        let clients = tmux_client_count(socket);
+        if mode == "drop-attach" {
+            let (address, task) = listen_for_terminal(app.clone()).await;
+            listener = Some(task);
+            attach = Some(
+                tokio_tungstenite::connect_async(format!(
+                    "ws://{address}/api/terminal/ws?workspace_id={workspace}&mode=cli"
+                ))
+                .await
+                .unwrap()
+                .0,
             );
+        } else if mode == "drop-restart" {
+            let name = local_deployment::pty::cli_tmux_session_name(workspace);
             assert!(
-                fs::read_to_string(format!("/proc/{pid}/cwd/.launcher-ready"))
-                    .unwrap()
-                    .ends_with(&format!(" {pid}\n"))
-            );
-            assert!(
-                Command::new("/bin/kill")
-                    .args(["-STOP", &pid.to_string()])
+                Command::new("tmux")
+                    .args(["-L", socket, "new-session", "-d", "-s", &name])
                     .status()
                     .unwrap()
                     .success()
             );
+            let app = app.clone();
+            restart = Some(tokio::spawn(async move {
+                app.oneshot(
+                    Request::post(format!("/api/workspaces/{workspace}/cli/restart"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }));
+        } else {
+            restart = Some(launch_request(app, workspace));
         }
-        let error = tokio::time::timeout(std::time::Duration::from_secs(40), operation)
+        wait_for_file(&cwd.join(".restore-ready")).await;
+        let pid: u32 = fs::read_to_string(cwd.join(".restore-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        let args = fs::read(proc.join("cmdline")).unwrap();
+        let args = args.split(|byte| *byte == 0).collect::<Vec<_>>();
+        assert_eq!(args[3], native.as_bytes());
+        assert_eq!(args[8], socket.as_bytes());
+        assert!(!args.contains(&b"--diagnostic".as_slice()));
+        assert_eq!(fs::read_link(proc.join("cwd")).unwrap(), cwd);
+        let initial = WorkspaceSpawnReservation::find(pool, workspace)
             .await
             .unwrap()
             .unwrap();
-        let native_marker = cwd.join(format!(".native-{native}.ready"));
-        if escaped {
+        if mode == "registration-error" {
+            sqlx::query(&format!("CREATE TRIGGER fixture_binding_error BEFORE INSERT ON cli_pane_bindings WHEN new.workspace_id = X'{}' BEGIN SELECT RAISE(FAIL, 'fixture binding error'); END", workspace.simple())).execute(pool).await.unwrap();
+        } else if let Some(request) = restart.take() {
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+        }
+        if let Some(mut ws) = attach.take() {
+            assert_eq!(tmux_client_count(socket), clients + 1);
+            ws.send(tokio_tungstenite::tungstenite::Message::Close(None))
+                .await
+                .unwrap();
+            drop(ws);
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while tmux_client_count(socket) != clients {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        if mode == "dead-helper" {
             assert!(
-                error.contains("native Claude left the helper session"),
-                "{error}"
+                Command::new("/bin/kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
             );
-            let pid = fs::read_to_string(cwd.join(".escaped-pid")).unwrap();
-            assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
+            wait_process_exit(pid).await;
+            release_gate(&gate).await;
+            let remaining = WorkspaceSpawnReservation::find(pool, workspace)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(remaining.fence, initial.fence);
+            assert!(
+                WorkspaceSpawnReservation::acquire(
+                    pool,
+                    workspace,
+                    SpawnReservationHolder::Executor
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            let next = tokio::time::timeout(std::time::Duration::from_secs(17), async {
+                loop {
+                    if let Some(next) = WorkspaceSpawnReservation::acquire(
+                        pool,
+                        workspace,
+                        SpawnReservationHolder::Executor,
+                    )
+                    .await
+                    .unwrap()
+                    {
+                        break next;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_ne!(remaining.fence, next.fence);
+            assert_eq!(
+                fs::read_to_string(&starts_path).unwrap().lines().count(),
+                starts
+            );
+            WorkspaceSpawnReservation::release(pool, workspace, &next.fence)
+                .await
+                .unwrap();
         } else {
-            if mode == "stuck-helper" {
-                assert!(
-                    error.contains("the helper did not exit after cancellation"),
-                    "{error}"
-                );
-                wait_process_exit(helper.unwrap()).await;
-                let reservation = WorkspaceSpawnReservation::find(pool, workspace)
+            if mode != "registration-error" {
+                tokio::time::timeout(std::time::Duration::from_secs(17), async {
+                    while chrono::Utc::now() <= initial.expires_at {
+                        assert!(
+                            WorkspaceSpawnReservation::acquire(
+                                pool,
+                                workspace,
+                                SpawnReservationHolder::Executor
+                            )
+                            .await
+                            .unwrap()
+                            .is_none()
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let renewed = WorkspaceSpawnReservation::find(pool, workspace)
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(reservation.holder, SpawnReservationHolder::Cli);
-                assert!(reservation.expires_at > chrono::Utc::now());
-            } else {
+                assert_eq!(renewed.fence, initial.fence);
+                assert!(renewed.expires_at > chrono::Utc::now());
                 assert!(
-                    error.contains("the launch did not confirm Claude in the pane"),
-                    "{error}"
-                );
-                assert!(
-                    WorkspaceSpawnReservation::find(pool, workspace)
-                        .await
-                        .unwrap()
-                        .is_none()
+                    WorkspaceSpawnReservation::acquire(
+                        pool,
+                        workspace,
+                        SpawnReservationHolder::Executor
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
                 );
             }
-            assert!(!Path::new(&format!("/proc/{}", launcher.unwrap())).exists());
-            fs::write(cwd.join(".allow-native"), "").unwrap();
-            assert!(!native_marker.exists());
+            release_gate(&gate).await;
+            if let Some(request) = restart {
+                let response = request.await.unwrap();
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let body = to_bytes(response.into_body(), 16384).await.unwrap();
+                assert!(String::from_utf8_lossy(&body).contains("fixture binding error"));
+                sqlx::query("DROP TRIGGER fixture_binding_error")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while WorkspaceSpawnReservation::find(pool, workspace)
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(&starts_path).unwrap().lines().count(),
+                starts + 1
+            );
+            assert_guarded_child(workspace, &native).await;
+            assert!(
+                CliPaneBinding::find_active_for_workspace(pool, workspace)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let dispatch = deployment
+                .cli_collab()
+                .dispatch_gate(
+                    &session,
+                    "keep queued".into(),
+                    ExecutorConfig::new(BaseCodingAgent::ClaudeCode),
+                    QueuedMessageSource::Ui,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(dispatch, DispatchOutcome::Queued { .. }));
+            assert!(
+                !ExecutionProcess::has_running_coding_agent_for_session(pool, session.id)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                SessionQueuedMessage::find_active(pool, session.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                QueuedMessageState::Queued
+            );
+            let response = launch_request(app, workspace).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["data"]["launched"], false);
+            let recovered = CliPaneBinding::find_active_for_workspace(pool, workspace)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(recovered.session_id, session.id);
+            assert_eq!(
+                recovered.claude_session_id.as_deref(),
+                Some(native.as_str())
+            );
+            assert_eq!(
+                SessionQueuedMessage::find_active(pool, session.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                QueuedMessageState::Queued
+            );
         }
-        local_deployment::pty::kill_cli_tmux_session(workspace, "test:failed_attempt_cleanup")
-            .await;
+        if let Some(task) = listener {
+            task.abort();
+        }
+        local_deployment::pty::kill_cli_tmux_session(workspace, "test:helper_ownership").await;
     }
 }
 
@@ -1993,7 +2181,7 @@ async fn delay_existing_attach(
     stale_session: Uuid,
 ) -> (
     tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<tokio::net::TcpStream>,
 ) {
     use std::{
         pin::Pin,
@@ -2072,6 +2260,8 @@ async fn delay_existing_attach(
         }
         assert!(String::from_utf8_lossy(&response).contains("101 Switching Protocols"));
         task.await.unwrap();
+        // Keep the transport open until the caller observes the pane outcome.
+        tcp
     });
     (release_tx, keeper)
 }
