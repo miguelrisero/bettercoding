@@ -1443,9 +1443,10 @@ impl LocalContainerService {
 
             let len = libc::off_t::try_from(len).map_err(std::io::Error::other)?;
             // SAFETY: The open file owns the descriptor for the duration of the call.
-            let error = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, len) };
-            if error != 0 {
-                return Err(std::io::Error::from_raw_os_error(error));
+            let result =
+                unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, len) };
+            if result != 0 {
+                return Err(std::io::Error::last_os_error());
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -2307,6 +2308,40 @@ mod tests {
         .unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content, existing, "{content}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_config_files_reservation_keeps_file_length() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("CLAUDE.md");
+        let existing = b"User text.\n";
+        std::fs::write(&path, existing).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let replacement = "A longer replacement for the workspace instructions.\n";
+
+        LocalContainerService::write_workspace_config(
+            &mut file,
+            &path,
+            replacement,
+            |file, len| {
+                LocalContainerService::reserve_workspace_config_space(file, len).unwrap();
+                let actual = file.metadata().unwrap().len();
+                assert_eq!(
+                    actual,
+                    existing.len() as u64,
+                    "Reservation for {replacement:?} changed the length of {existing:?}"
+                );
+                Err(std::io::Error::other("test stops after reservation"))
+            },
+        )
+        .unwrap();
+        let content = std::fs::read(&path).unwrap();
+        assert_eq!(content, existing, "{content:?}");
     }
 
     #[test]
