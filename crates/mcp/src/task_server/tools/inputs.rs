@@ -15,6 +15,10 @@ use uuid::Uuid;
 
 use super::{McpServer, ToolCallResult, ToolError};
 
+// Mirrors the backend Input route's JSON body limit.
+const MAX_INPUT_JSON_BYTES: usize = MAX_HTML_BYTES + 64 * 1024;
+
+/// A verified HTML file (Unix only).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct HtmlFile {
@@ -46,7 +50,7 @@ struct HtmlReceipt {
     #[serde(flatten)]
     receipt: InputReceipt,
     #[serde(flatten)]
-    integrity: HtmlIntegrity,
+    integrity: Option<HtmlIntegrity>,
 }
 
 fn input_write_schema<T: schemars::JsonSchema + 'static>() -> Arc<JsonObject> {
@@ -82,14 +86,14 @@ fn parse_input_write<T: DeserializeOwned>(
         (true, None) => None,
         (false, Some(file)) => {
             let file = serde_json::from_value(file)
-                .map_err(|_| ToolError::message("HTML_FILE_INVALID"))?;
+                .map_err(|e| ToolError::new("HTML_FILE_INVALID", Some(e.to_string())))?;
             content.insert("html".into(), Value::String(String::new()));
             Some(file)
         }
         _ => return Err(ToolError::message("INPUT_HTML_SOURCE")),
     };
     let input = serde_json::from_value(Value::Object(args))
-        .map_err(|_| ToolError::message("INPUT_WRITE_INVALID"))?;
+        .map_err(|e| ToolError::new("INPUT_WRITE_INVALID", Some(e.to_string())))?;
     Ok((input, file))
 }
 
@@ -99,7 +103,6 @@ fn read_html_file(
 ) -> Result<(String, HtmlIntegrity), ToolError> {
     let path = Path::new(&source.path);
     if !source.path.starts_with('/')
-        || !path.is_absolute()
         || source.path.contains('\0')
         || !unicode_normalization::is_nfc(&source.path)
         || source.path[1..]
@@ -118,7 +121,7 @@ fn read_html_file(
         || !source
             .sha256
             .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
     {
         return Err(ToolError::message("HTML_FILE_DIGEST_FORMAT"));
     }
@@ -128,7 +131,7 @@ fn read_html_file(
 
 #[cfg(unix)]
 fn read_checked_html_file(source: HtmlFile) -> Result<(String, HtmlIntegrity), ToolError> {
-    use std::{fs::File, io::Read, os::unix::fs::MetadataExt};
+    use std::{fs::File, os::unix::fs::MetadataExt};
 
     use rustix::{
         fs::{Mode, OFlags, open, openat},
@@ -136,7 +139,11 @@ fn read_checked_html_file(source: HtmlFile) -> Result<(String, HtmlIntegrity), T
     };
 
     // Open each component relative to its parent descriptor to prevent symlink races.
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY;
+    let dir_flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let path_component_error = |_| ToolError::message("HTML_FILE_PATH_COMPONENT");
     let mut dir = open("/", dir_flags, Mode::empty()).map_err(path_component_error)?;
     let mut components = source.path[1..].split('/');
@@ -167,22 +174,35 @@ fn read_checked_html_file(source: HtmlFile) -> Result<(String, HtmlIntegrity), T
     if meta.mode() & 0o022 != 0 {
         return Err(ToolError::message("HTML_FILE_WRITABLE"));
     }
-    if meta.len() != source.bytes {
-        return Err(ToolError::message("HTML_FILE_SIZE_MISMATCH"));
-    }
-    let mut data = Vec::with_capacity(source.bytes as usize);
-    file.take(source.bytes + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| ToolError::message("HTML_FILE_READ"))?;
-    if data.len() as u64 != source.bytes {
-        return Err(ToolError::message("HTML_FILE_SIZE_MISMATCH"));
-    }
+    let data = read_html_bytes(file, source.bytes, meta.len())?;
     let integrity = HtmlIntegrity::new(&data);
     if integrity.html_sha256 != source.sha256 {
         return Err(ToolError::message("HTML_FILE_DIGEST_MISMATCH"));
     }
     let html = String::from_utf8(data).map_err(|_| ToolError::message("HTML_FILE_UTF8"))?;
     Ok((html, integrity))
+}
+
+#[cfg(unix)]
+fn read_html_bytes(
+    reader: impl std::io::Read,
+    declared: u64,
+    stat_size: u64,
+) -> Result<Vec<u8>, ToolError> {
+    use std::io::Read;
+
+    if stat_size != declared {
+        return Err(ToolError::message("HTML_FILE_SIZE_MISMATCH"));
+    }
+    let mut data = Vec::with_capacity(declared as usize);
+    reader
+        .take(declared + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| ToolError::message("HTML_FILE_READ"))?;
+    if data.len() as u64 != declared {
+        return Err(ToolError::message("HTML_FILE_SIZE_MISMATCH"));
+    }
+    Ok(data)
 }
 
 #[cfg(not(unix))]
@@ -253,35 +273,61 @@ impl McpServer {
         self.orchestrator_session_id()
             .map_or_else(|| "global_mcp".into(), |id| id.to_string())
     }
-    fn input_write_scope(
+    async fn prepare_input_write(
         &self,
         workspace: Option<Uuid>,
-        file: Option<&HtmlFile>,
-    ) -> Result<Uuid, ToolError> {
-        if file.is_some() && self.scoped_workspace_id().is_none() {
-            return Err(ToolError::message("HTML_FILE_NO_WORKSPACE_CONTEXT"));
-        }
-        self.input_scope(workspace)
-    }
-
-    async fn input_html(
-        &self,
         content: &mut InputContent,
         file: Option<HtmlFile>,
-    ) -> Result<HtmlIntegrity, ToolError> {
+    ) -> Result<(Uuid, HtmlIntegrity), ToolError> {
         let Some(file) = file else {
-            return Ok(HtmlIntegrity::new(content.html.as_bytes()));
+            return Ok((
+                self.input_scope(workspace)?,
+                HtmlIntegrity::new(content.html.as_bytes()),
+            ));
         };
-        let workspace = self
+        if cfg!(not(unix)) {
+            return Err(ToolError::message("HTML_FILE_UNSUPPORTED_PLATFORM"));
+        }
+        let directory = self
             .workspace_directory
             .clone()
-            .ok_or_else(|| ToolError::message("HTML_FILE_NO_WORKSPACE_DIRECTORY"))?;
+            .ok_or_else(|| ToolError::message("HTML_FILE_NO_WORKSPACE_CONTEXT"))?;
+        let workspace = self.input_scope(workspace)?;
         let (html, integrity) =
-            tokio::task::spawn_blocking(move || read_html_file(file, &workspace))
+            tokio::task::spawn_blocking(move || read_html_file(file, &directory))
                 .await
                 .map_err(|_| ToolError::message("HTML_FILE_READ"))??;
         content.html = html;
-        Ok(integrity)
+        Ok((workspace, integrity))
+    }
+
+    async fn publish_input_response(
+        &self,
+        request: reqwest::RequestBuilder,
+        input: &impl Serialize,
+        integrity: HtmlIntegrity,
+        from_file: bool,
+    ) -> ToolCallResult {
+        let request = if from_file {
+            let body = match serde_json::to_vec(input) {
+                Ok(body) => body,
+                Err(e) => {
+                    return Ok(Self::tool_error(ToolError::new(
+                        "INPUT_WRITE_INVALID",
+                        Some(e.to_string()),
+                    )));
+                }
+            };
+            if body.len() > MAX_INPUT_JSON_BYTES {
+                return Self::err("HTML_FILE_ENCODED_TOO_LARGE", None);
+            }
+            request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
+        } else {
+            request.json(input)
+        };
+        self.input_write_response(request, Some(integrity)).await
     }
 
     async fn input_write_response(
@@ -297,10 +343,7 @@ impl McpServer {
         match response {
             Ok(mut receipt) => {
                 receipt.owner_url = self.url(&receipt.owner_url);
-                match integrity {
-                    Some(integrity) => Self::success(&HtmlReceipt { receipt, integrity }),
-                    None => Self::success(&receipt),
-                }
+                Self::success(&HtmlReceipt { receipt, integrity })
             }
             Err(e) => Ok(Self::tool_error(e)),
         }
@@ -311,54 +354,55 @@ impl McpServer {
 impl McpServer {
     #[tool(
         input_schema = input_write_schema::<CreateRequest>(),
-        description = "Create one independently answerable workspace Input with self-contained HTML and a fixed answer contract. Supply exactly one of content.html (inline) or content.html_file (path, sha256 and bytes). Files must be inside the caller's workspace. expected_sequence must be 0. Returns input_id, version, sequence, status, owner_url, event, html_sha256 and html_bytes. Answers come only from the owner's UI. Application-enforced history includes a per-event hash chain; same-user processes can edit SQLite directly. Use bc.input.init and bc.input.propose protocol version 1 for page proposals; the owner must submit in trusted chrome. Optional priority P0 through P4; when omitted, a leading \"P<n> · \" in the title sets it, else P2. Optional show_at is a timezone-bearing RFC3339 timestamp; null means immediate. Future open Inputs stay hidden until due. Never collect secrets."
+        description = "Create one independently answerable workspace Input with self-contained HTML and a fixed answer contract. Supply exactly one of content.html (inline) or content.html_file (Unix only; path, sha256 and bytes). Files must be inside the caller's workspace. expected_sequence must be 0. Returns input_id, version, sequence, status, owner_url, event, html_sha256 and html_bytes. Answers come only from the owner's UI. Application-enforced history includes a per-event hash chain; same-user processes can edit SQLite directly. Use bc.input.init and bc.input.propose protocol version 1 for page proposals; the owner must submit in trusted chrome. Optional priority P0 through P4; when omitted, a leading \"P<n> · \" in the title sets it, else P2. Optional show_at is a timezone-bearing RFC3339 timestamp; null means immediate. Future open Inputs stay hidden until due. Never collect secrets."
     )]
     async fn create_input(&self, args: JsonObject) -> ToolCallResult {
         let (mut request, file) = match parse_input_write::<CreateRequest>(args) {
             Ok(parsed) => parsed,
             Err(e) => return Ok(Self::tool_error(e)),
         };
-        let workspace = match self.input_write_scope(request.workspace_id, file.as_ref()) {
-            Ok(id) => id,
+        let from_file = file.is_some();
+        let (workspace, integrity) = match self
+            .prepare_input_write(request.workspace_id, &mut request.input.content, file)
+            .await
+        {
+            Ok(prepared) => prepared,
             Err(e) => return Ok(Self::tool_error(e)),
         };
-        let integrity = match self.input_html(&mut request.input.content, file).await {
-            Ok(integrity) => integrity,
-            Err(e) => return Ok(Self::tool_error(e)),
-        };
-        self.input_write_response(
+        self.publish_input_response(
             self.client
-                .post(self.url(&format!("/api/workspaces/{workspace}/inputs/agent")))
-                .json(&request.input),
-            Some(integrity),
+                .post(self.url(&format!("/api/workspaces/{workspace}/inputs/agent"))),
+            &request.input,
+            integrity,
+            from_file,
         )
         .await
     }
     #[tool(
         input_schema = input_write_schema::<UpdateRequest>(),
-        description = "Publish an immutable Input version. Supply exactly one of content.html (inline) or content.html_file (path, sha256 and bytes). Files must be inside the caller's workspace. The receipt includes html_sha256 and html_bytes. Requires requester ownership, request_id and expected_sequence. request_answer=true returns an answered Input to open. Optional priority P0 through P4; when omitted, a leading \"P<n> · \" in the title sets it, else the current value stays. Optional show_at: omit to preserve, null to clear, or supply timezone-bearing RFC3339. Closed or cancelled Inputs cannot be reopened. Use it to adapt an Input in place after an owner follow-up: request_answer=false keeps an open Input open, every follow-up stays in the thread, and awaiting_agent clears. An owner follow-up advances the sequence, so a stale expected_sequence fails until you read it."
+        description = "Publish an immutable Input version. Supply exactly one of content.html (inline) or content.html_file (Unix only; path, sha256 and bytes). Files must be inside the caller's workspace. The receipt includes html_sha256 and html_bytes. Requires requester ownership, request_id and expected_sequence. request_answer=true returns an answered Input to open. Optional priority P0 through P4; when omitted, a leading \"P<n> · \" in the title sets it, else the current value stays. Optional show_at: omit to preserve, null to clear, or supply timezone-bearing RFC3339. Closed or cancelled Inputs cannot be reopened. Use it to adapt an Input in place after an owner follow-up: request_answer=false keeps an open Input open, every follow-up stays in the thread, and awaiting_agent clears. An owner follow-up advances the sequence, so a stale expected_sequence fails until you read it."
     )]
     async fn update_input(&self, args: JsonObject) -> ToolCallResult {
         let (mut request, file) = match parse_input_write::<UpdateRequest>(args) {
             Ok(parsed) => parsed,
             Err(e) => return Ok(Self::tool_error(e)),
         };
-        let workspace = match self.input_write_scope(request.workspace_id, file.as_ref()) {
-            Ok(id) => id,
+        let from_file = file.is_some();
+        let (workspace, integrity) = match self
+            .prepare_input_write(request.workspace_id, &mut request.input.content, file)
+            .await
+        {
+            Ok(prepared) => prepared,
             Err(e) => return Ok(Self::tool_error(e)),
         };
-        let integrity = match self.input_html(&mut request.input.content, file).await {
-            Ok(integrity) => integrity,
-            Err(e) => return Ok(Self::tool_error(e)),
-        };
-        self.input_write_response(
-            self.client
-                .post(self.url(&format!(
-                    "/api/workspaces/{workspace}/inputs/{}/agent/versions",
-                    request.input_id
-                )))
-                .json(&request.input),
-            Some(integrity),
+        self.publish_input_response(
+            self.client.post(self.url(&format!(
+                "/api/workspaces/{workspace}/inputs/{}/agent/versions",
+                request.input_id
+            ))),
+            &request.input,
+            integrity,
+            from_file,
         )
         .await
     }
@@ -497,6 +541,7 @@ mod tests {
         const HTML_SHA256: &str =
             "947ac0dd0552fc56953447ef8c357e09cfff0aef5a353e60a5b2bcf73b3a7c4d";
         const HTML_BYTES: u64 = 14;
+        const WRITE_TOOLS: [(&str, bool); 2] = [("create_input", false), ("update_input", true)];
 
         struct Fixture {
             _dir: tempfile::TempDir,
@@ -517,11 +562,14 @@ mod tests {
 
         impl Fixture {
             async fn new() -> Self {
+                Self::with_context("workspace/reports", |path| json!(path)).await
+            }
+
+            async fn with_context(cwd: &str, container_ref: impl FnOnce(&Path) -> Value) -> Self {
                 super::super::super::tests::install_rustls_provider();
-                let scratch = std::env::var_os("BC_INPUT_TEST_TMP")
-                    .map_or_else(std::env::temp_dir, PathBuf::from);
-                let dir = tempfile::tempdir_in(scratch).unwrap();
-                let workspace = dir.path().canonicalize().unwrap().join("workspace");
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let workspace = root.join("workspace");
                 fs::create_dir_all(workspace.join("reports")).unwrap();
                 let file = workspace.join("reports/report.html");
                 fs::write(&file, HTML).unwrap();
@@ -530,13 +578,16 @@ mod tests {
                 let input_id = Uuid::new_v4();
                 let calls = Arc::new(Mutex::new(Vec::new()));
                 let observed = calls.clone();
-                let root = workspace.clone();
+                let container_ref = container_ref(&workspace);
                 let router = Router::new().fallback(move |request: Request| {
                     let observed = observed.clone();
-                    let root = root.clone();
+                    let container_ref = container_ref.clone();
                     async move {
                         let path = request.uri().path().to_string();
-                        let bytes = axum::body::to_bytes(request.into_body(), 4096).await.unwrap();
+                        let Ok(bytes) = axum::body::to_bytes(request.into_body(), 4096).await else {
+                            observed.lock().unwrap().push((path, Value::Null));
+                            return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"success": false})));
+                        };
                         let body = if bytes.is_empty() {
                             Value::Null
                         } else {
@@ -546,7 +597,7 @@ mod tests {
                         let data = match path.as_str() {
                             "/api/containers/attempt-context" => json!({
                                 "workspace": {
-                                    "id": workspace_id, "task_id": null, "container_ref": root,
+                                    "id": workspace_id, "task_id": null, "container_ref": container_ref,
                                     "branch": "main", "setup_completed_at": null,
                                     "created_at": "2026-11-02T00:00:00Z",
                                     "updated_at": "2026-11-02T00:00:00Z", "archived": false,
@@ -577,7 +628,7 @@ mod tests {
                     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
                 let mut server = McpServer::new_orchestrator(&base_url);
                 server.client = reqwest::Client::builder().no_proxy().build().unwrap();
-                let server = server.init().await.unwrap();
+                let server = server.init_from_dir(&root.join(cwd)).await.unwrap();
                 calls.lock().unwrap().clear();
                 Self {
                     _dir: dir,
@@ -626,7 +677,7 @@ mod tests {
             }
 
             async fn assert_refusal(&self, content: Option<Value>, code: &str) {
-                for (tool, update) in [("create_input", false), ("update_input", true)] {
+                for (tool, update) in WRITE_TOOLS {
                     let mut args = self.args(content.clone().unwrap_or(Value::Null), update);
                     if content.is_none() {
                         args.as_object_mut().unwrap().remove("content");
@@ -639,6 +690,33 @@ mod tests {
                     assert!(body.get("html_sha256").is_none());
                     assert!(body.get("html_bytes").is_none());
                     assert!(self.calls.lock().unwrap().is_empty(), "{tool}: {code}");
+                }
+            }
+
+            async fn assert_success(&self, content: Value) {
+                for (tool, update) in WRITE_TOOLS {
+                    let result = self.call(tool, self.args(content.clone(), update)).await;
+                    assert_eq!(result.is_error, Some(false), "{tool}: {result:?}");
+                    let receipt = text_receipt(result);
+                    assert_eq!(receipt["html_sha256"], HTML_SHA256);
+                    assert_eq!(receipt["html_bytes"], HTML_BYTES);
+                    assert_eq!(receipt["input_id"], self.input_id.to_string());
+                    assert_eq!(receipt["owner_url"], self.server.url("/owner/input"));
+                    assert!(receipt.get("success").is_none());
+                    let suffix = if update {
+                        format!("/{}/agent/versions", self.input_id)
+                    } else {
+                        "/agent".into()
+                    };
+                    let calls = std::mem::take(&mut *self.calls.lock().unwrap());
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(
+                        calls[0].0,
+                        format!("/api/workspaces/{}/inputs{suffix}", self.workspace_id)
+                    );
+                    let sent = &calls[0].1["content"];
+                    assert_eq!(sent["html"].as_str().unwrap().as_bytes(), HTML.as_bytes());
+                    assert!(sent.get("html_file").is_none());
                 }
             }
         }
@@ -660,37 +738,10 @@ mod tests {
             serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
         }
 
-        async fn assert_success(f: &Fixture, content: Value) {
-            for (tool, update) in [("create_input", false), ("update_input", true)] {
-                let result = f.call(tool, f.args(content.clone(), update)).await;
-                assert_eq!(result.is_error, Some(false), "{tool}: {result:?}");
-                let receipt = text_receipt(result);
-                assert_eq!(receipt["html_sha256"], HTML_SHA256);
-                assert_eq!(receipt["html_bytes"], HTML_BYTES);
-                assert_eq!(receipt["input_id"], f.input_id.to_string());
-                assert_eq!(receipt["owner_url"], f.server.url("/owner/input"));
-                assert!(receipt.get("success").is_none());
-                let suffix = if update {
-                    format!("/{}/agent/versions", f.input_id)
-                } else {
-                    "/agent".into()
-                };
-                let calls = std::mem::take(&mut *f.calls.lock().unwrap());
-                assert_eq!(calls.len(), 1);
-                assert_eq!(
-                    calls[0].0,
-                    format!("/api/workspaces/{}/inputs{suffix}", f.workspace_id)
-                );
-                let sent = &calls[0].1["content"];
-                assert_eq!(sent["html"].as_str().unwrap().as_bytes(), HTML.as_bytes());
-                assert!(sent.get("html_file").is_none());
-            }
-        }
-
         #[tokio::test]
         async fn file_writes_send_exact_bytes_and_return_receipts() {
             let f = Fixture::new().await;
-            assert_success(&f, file_content(&f.file)).await;
+            f.assert_success(file_content(&f.file)).await;
         }
 
         #[tokio::test]
@@ -698,7 +749,7 @@ mod tests {
             let f = Fixture::new().await;
             let mut content = content();
             content["html"] = json!(HTML);
-            assert_success(&f, content).await;
+            f.assert_success(content).await;
         }
 
         #[tokio::test]
@@ -771,11 +822,80 @@ mod tests {
             f.assert_refusal(Some(file_content(outside)), "HTML_FILE_OUTSIDE_WORKSPACE")
                 .await;
             f.server.context = None;
+            f.server.workspace_directory = None;
             f.assert_refusal(
                 Some(file_content(&f.file)),
                 "HTML_FILE_NO_WORKSPACE_CONTEXT",
             )
             .await;
+        }
+
+        #[tokio::test]
+        async fn file_writes_refuse_when_startup_cwd_is_a_parent_of_the_workspace() {
+            let f = Fixture::with_context("", |path| json!(path)).await;
+            f.assert_refusal(
+                Some(file_content(&f.file)),
+                "HTML_FILE_NO_WORKSPACE_CONTEXT",
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn file_writes_require_an_absolute_container_ref() {
+            for container_ref in [Value::Null, json!("workspace")] {
+                let f = Fixture::with_context("workspace", |_| container_ref).await;
+                f.assert_refusal(
+                    Some(file_content(&f.file)),
+                    "HTML_FILE_NO_WORKSPACE_CONTEXT",
+                )
+                .await;
+            }
+        }
+
+        #[tokio::test]
+        async fn file_writes_refuse_html_that_exceeds_the_encoded_limit() {
+            let f = Fixture::new().await;
+            let html = "\"".repeat(1_100_000);
+            fs::write(&f.file, &html).unwrap();
+            let mut content = file_content(&f.file);
+            content["html_file"]["bytes"] = json!(html.len());
+            content["html_file"]["sha256"] =
+                json!(format!("{:x}", Sha256::digest(html.as_bytes())));
+            f.assert_refusal(Some(content), "HTML_FILE_ENCODED_TOO_LARGE")
+                .await;
+        }
+
+        #[test]
+        fn file_size_check_compares_declared_size_with_stat_size() {
+            let data = b"abc";
+            let mut reader = std::io::Cursor::new(data);
+            let err = read_html_bytes(&mut reader, 3, 4).unwrap_err();
+            assert_eq!(err.message, "HTML_FILE_SIZE_MISMATCH");
+            assert_eq!(reader.position(), 0);
+        }
+
+        #[test]
+        fn file_size_check_compares_declared_size_with_bounded_read() {
+            for (data, read) in [(b"ab".as_slice(), 2), (b"abcdef".as_slice(), 4)] {
+                let mut reader = std::io::Cursor::new(data);
+                let err = read_html_bytes(&mut reader, 3, 3).unwrap_err();
+                assert_eq!(err.message, "HTML_FILE_SIZE_MISMATCH");
+                assert_eq!(reader.position(), read);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn file_writes_accept_search_only_ancestors() {
+            let f = Fixture::new().await;
+            let parent = f.file.parent().unwrap();
+            let permissions = fs::metadata(parent).unwrap().permissions();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o100)).unwrap();
+            let result = f
+                .call("create_input", f.args(file_content(&f.file), false))
+                .await;
+            fs::set_permissions(parent, permissions).unwrap();
+            assert_eq!(result.is_error, Some(false), "{result:?}");
         }
 
         #[tokio::test]
@@ -879,10 +999,15 @@ mod tests {
                 json!([{"required": ["html"]}, {"required": ["html_file"]}])
             );
             assert_eq!(content["properties"]["html"]["type"], "string");
-            assert_eq!(
-                content["properties"]["html_file"]["required"],
-                json!(["path", "sha256", "bytes"])
+            let html_file = &content["properties"]["html_file"];
+            assert_eq!(html_file["required"], json!(["path", "sha256", "bytes"]));
+            assert!(
+                html_file["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Unix only")
             );
+            assert!(tool.description.unwrap().contains("Unix only"));
         }
     }
 

@@ -87,8 +87,16 @@ impl McpServer {
         )
     }
 
-    pub async fn init(mut self) -> anyhow::Result<Self> {
-        let workspace_context = self.fetch_context_at_startup().await?;
+    pub async fn init(self) -> anyhow::Result<Self> {
+        let cwd = std::env::current_dir().context("Failed to resolve current directory")?;
+        self.init_from_dir(&cwd).await
+    }
+
+    async fn init_from_dir(mut self, cwd: &Path) -> anyhow::Result<Self> {
+        let canonical_cwd = cwd
+            .canonicalize()
+            .context("Failed to canonicalize current directory")?;
+        let workspace_context = self.fetch_context_at_startup(&canonical_cwd).await?;
         let context = if let Some(ctx) = workspace_context {
             self.workspace_directory = ctx
                 .workspace
@@ -97,7 +105,7 @@ impl McpServer {
                 .map(Path::new)
                 .filter(|path| path.is_absolute())
                 .and_then(|path| path.canonicalize().ok())
-                .filter(|path| path.parent().is_some());
+                .filter(|path| path.parent().is_some() && canonical_cwd.starts_with(path));
             Some(self.build_mcp_context_from_workspace_context(&ctx).await)
         } else {
             None
@@ -118,10 +126,11 @@ impl McpServer {
         &self.mode
     }
 
-    async fn fetch_context_at_startup(&self) -> anyhow::Result<Option<WorkspaceContext>> {
-        let current_dir = std::env::current_dir().context("Failed to resolve current directory")?;
-        let canonical_path = current_dir.canonicalize().unwrap_or(current_dir);
-        let normalized_path = utils::path::normalize_macos_private_alias(&canonical_path);
+    async fn fetch_context_at_startup(
+        &self,
+        canonical_cwd: &Path,
+    ) -> anyhow::Result<Option<WorkspaceContext>> {
+        let normalized_path = utils::path::normalize_macos_private_alias(canonical_cwd);
 
         match self.try_fetch_attempt_context(&normalized_path).await {
             Ok(Some(ctx)) => Ok(Some(ctx)),
