@@ -18,6 +18,12 @@ pub enum CommandBuildError {
     QuoteError(#[from] shlex::QuoteError),
     #[error("invalid shell parameters: {0}")]
     InvalidShellParams(String),
+    #[error("Claude profile cannot select a session; remove {0} from the command overrides")]
+    ClaudeSessionSelector(&'static str),
+    #[error(
+        "Claude profile cannot use an opaque command; use a direct executable or wrapper without embedded session selectors"
+    )]
+    OpaqueClaudeCommand,
 }
 
 #[derive(Debug, Clone)]
@@ -92,31 +98,6 @@ impl CommandBuilder {
         self
     }
 
-    fn extend_shell_params<I>(mut self, more: I) -> Result<Self, CommandBuildError>
-    where
-        I: IntoIterator,
-        I::Item: Into<String>,
-    {
-        let joined = more
-            .into_iter()
-            .map(|p| p.into())
-            .collect::<Vec<String>>()
-            .join(" ");
-
-        if joined.trim().is_empty() {
-            return Ok(self);
-        }
-
-        let extra: Vec<String> = split_command_line(&joined)
-            .map_err(|err| CommandBuildError::InvalidShellParams(format!("{joined}: {err}")))?;
-
-        match &mut self.params {
-            Some(p) => p.extend(extra),
-            None => self.params = Some(extra),
-        }
-        Ok(self)
-    }
-
     pub fn extend_params<I>(mut self, more: I) -> Self
     where
         I: IntoIterator,
@@ -176,18 +157,194 @@ fn split_command_line(input: &str) -> Result<Vec<String>, CommandBuildError> {
     }
 }
 
+fn parse_additional_params(overrides: &CmdOverrides) -> Result<Vec<String>, CommandBuildError> {
+    let joined = overrides
+        .additional_params
+        .as_deref()
+        .unwrap_or_default()
+        .join(" ");
+    if joined.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    split_command_line(&joined)
+        .map_err(|err| CommandBuildError::InvalidShellParams(format!("{joined}: {err}")))
+}
+
 pub fn apply_overrides(
     builder: CommandBuilder,
     overrides: &CmdOverrides,
 ) -> Result<CommandBuilder, CommandBuildError> {
-    let builder = if let Some(ref base) = overrides.base_command_override {
-        builder.override_base(base.clone())
-    } else {
-        builder
-    };
-    if let Some(ref extra) = overrides.additional_params {
-        builder.extend_shell_params(extra.clone())
-    } else {
-        Ok(builder)
+    let extra = parse_additional_params(overrides)?;
+    Ok(with_parsed_overrides(builder, overrides, extra))
+}
+
+fn with_parsed_overrides(
+    mut builder: CommandBuilder,
+    overrides: &CmdOverrides,
+    extra: Vec<String>,
+) -> CommandBuilder {
+    if let Some(base) = &overrides.base_command_override {
+        builder = builder.override_base(base.clone());
     }
+    if !extra.is_empty() {
+        builder = builder.extend_params(extra);
+    }
+    builder
+}
+
+pub(crate) fn apply_claude_overrides(
+    builder: CommandBuilder,
+    overrides: &CmdOverrides,
+) -> Result<CommandBuilder, CommandBuildError> {
+    let extra = parse_additional_params(overrides)?;
+    let mut shell = false;
+    if let Some(base) = &overrides.base_command_override {
+        let parts = split_command_line(base)?;
+        let (program, args) = parts.split_first().ok_or(CommandBuildError::EmptyCommand)?;
+        if contains_claude_selector(program) {
+            return Err(CommandBuildError::OpaqueClaudeCommand);
+        }
+        shell = is_shell(program);
+        validate_claude_args(args, &mut shell)?;
+    }
+    // BetterCoding inserts its own arguments between the base and extra arguments.
+    validate_claude_args(&extra, &mut shell)?;
+    Ok(with_parsed_overrides(builder, overrides, extra))
+}
+
+fn is_shell(arg: &str) -> bool {
+    let name = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
+    matches!(
+        name.strip_suffix(".exe").unwrap_or(name),
+        "sh" | "bash"
+            | "dash"
+            | "ash"
+            | "zsh"
+            | "ksh"
+            | "mksh"
+            | "fish"
+            | "csh"
+            | "tcsh"
+            | "cmd"
+            | "pwsh"
+            | "powershell"
+    )
+}
+
+fn claude_long_selector(flag: &str) -> Option<&'static str> {
+    [
+        "--resume",
+        "--continue",
+        "--session-id",
+        "--from-pr",
+        "--teleport",
+    ]
+    .into_iter()
+    .find(|selector| *selector == flag)
+}
+
+fn claude_short_selector(arg: &str) -> Option<&'static str> {
+    let short = arg.strip_prefix('-')?;
+    for ch in short.chars() {
+        match ch {
+            'r' => return Some("-r"),
+            'c' => return Some("-c"),
+            'p' | 'h' | 'v' => {}
+            _ => break,
+        }
+    }
+    None
+}
+
+fn contains_claude_selector(arg: &str) -> bool {
+    arg.split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '-' | '_' | '/' | '\\' | '.')))
+        .any(|word| {
+            claude_long_selector(word)
+                .or_else(|| claude_short_selector(word))
+                .is_some()
+        })
+}
+
+// Required values can start with a dash. Optional values cannot consume a following flag.
+fn claude_option_requires_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--add-dir"
+            | "--agent"
+            | "--agents"
+            | "--allowedTools"
+            | "--allowed-tools"
+            | "--append-system-prompt"
+            | "--append-system-prompt-file"
+            | "--autocompact"
+            | "--betas"
+            | "--debug-file"
+            | "--disallowedTools"
+            | "--disallowed-tools"
+            | "--effort"
+            | "--environment"
+            | "--fallback-model"
+            | "--file"
+            | "--input-format"
+            | "--json-schema"
+            | "--max-budget-usd"
+            | "--max-turns"
+            | "--mcp-config"
+            | "--model"
+            | "--name"
+            | "--output-format"
+            | "--permission-mode"
+            | "--permission-prompt-tool"
+            | "--permission-prompts"
+            | "--plugin-dir"
+            | "--plugin-url"
+            | "--remote-control-session-name-prefix"
+            | "--setting-sources"
+            | "--settings"
+            | "--system-prompt"
+            | "--system-prompt-file"
+            | "--system-prompt-snapshot"
+            | "--tools"
+    )
+}
+
+fn validate_claude_args(args: &[String], shell: &mut bool) -> Result<(), CommandBuildError> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline_value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
+        if *shell
+            && (matches!(flag, "/c" | "/C" | "-Command" | "-command")
+                || flag.strip_prefix('-').is_some_and(|short| {
+                    short.contains('c') && short.chars().all(|ch| ch.is_ascii_alphabetic())
+                }))
+        {
+            return Err(CommandBuildError::OpaqueClaudeCommand);
+        }
+        if let Some(selector) = claude_long_selector(flag) {
+            // Claude's boolean continue flag has no equals form.
+            if selector != "--continue" || !inline_value {
+                return Err(CommandBuildError::ClaudeSessionSelector(selector));
+            }
+            continue;
+        }
+        if let Some(selector) = claude_short_selector(arg) {
+            return Err(CommandBuildError::ClaudeSessionSelector(selector));
+        }
+        let short_name = flag
+            .strip_prefix('-')
+            .is_some_and(|short| short.trim_start_matches(['p', 'h', 'v']) == "n");
+        if !*shell && (short_name || claude_option_requires_value(flag)) {
+            if !inline_value {
+                args.next();
+            }
+            continue;
+        }
+        if contains_claude_selector(arg) {
+            return Err(CommandBuildError::OpaqueClaudeCommand);
+        }
+        *shell |= is_shell(arg);
+    }
+    Ok(())
 }

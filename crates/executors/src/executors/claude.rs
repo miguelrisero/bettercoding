@@ -38,7 +38,7 @@ use self::{
 use crate::{
     approvals::ExecutorApprovalService,
     bettercoding_skill::claude_plugin_args,
-    command::{CmdOverrides, CommandBuilder, CommandParts, apply_overrides},
+    command::{CmdOverrides, CommandBuilder, CommandParts, apply_claude_overrides},
     env::ExecutionEnv,
     executors::{
         AppendPrompt, AvailabilityInfo, BaseCodingAgent, ExecutorError, SpawnedChild,
@@ -335,7 +335,7 @@ impl ClaudeCode {
             "--replay-user-messages",
         ]);
 
-        Ok(apply_overrides(builder, &self.cmd)?)
+        Ok(apply_claude_overrides(builder, &self.cmd)?)
     }
 
     pub fn permission_mode(&self) -> PermissionMode {
@@ -671,6 +671,142 @@ mod cli_launch_tests {
             spec.continue_fallback,
             CliContinue::Flag("--continue".to_string())
         );
+    }
+
+    #[test]
+    fn headless_profiles_reject_selectors_in_either_override() {
+        use crate::{command::CommandBuildError, executors::ExecutorError};
+
+        for args in [
+            "--resume fixture",
+            "'--resume=fixture'",
+            "-r fixture",
+            "-r=fixture",
+            "-rfixture",
+            "-prfixture",
+            "--continue",
+            "-c",
+            "-pc",
+            "--session-id 22222222-2222-4222-8222-222222222222",
+            "--session-id=22222222-2222-4222-8222-222222222222",
+            "--from-pr 123",
+            "--from-pr=123",
+            "--teleport fixture",
+            "--teleport=fixture",
+            "'exec claude --resume fixture'",
+            "'exec claude -prfixture'",
+            "'flags=--session-id=22222222-2222-4222-8222-222222222222'",
+        ] {
+            for profile in [
+                serde_json::json!({ "base_command_override": format!("claude {args}") }),
+                serde_json::json!({ "additional_params": [args] }),
+            ] {
+                let result = claude_from(profile).build_command_builder();
+                assert!(
+                    matches!(
+                        result,
+                        Err(ExecutorError::CommandBuild(
+                            CommandBuildError::ClaudeSessionSelector(_)
+                                | CommandBuildError::OpaqueClaudeCommand
+                        ))
+                    ),
+                    "unexpected result for {args}: {result:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn headless_profiles_reject_shell_command_strings() {
+        use crate::{command::CommandBuildError, executors::ExecutorError};
+
+        for profile in [
+            serde_json::json!({ "base_command_override": "/bin/sh -c 'exec claude'" }),
+            serde_json::json!({ "base_command_override": "env /bin/bash -lc 'exec claude'" }),
+            serde_json::json!({
+                "base_command_override": "/bin/sh",
+                "additional_params": ["-c", "'exec claude'"],
+            }),
+        ] {
+            assert!(matches!(
+                claude_from(profile).build_command_builder(),
+                Err(ExecutorError::CommandBuild(
+                    CommandBuildError::OpaqueClaudeCommand
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn headless_profiles_accept_wrappers_and_option_values() {
+        for profile in [
+            serde_json::json!({
+                "base_command_override": "/fixture/claude-wrapper --verbose --model '-continue-model' --append-system-prompt 'Examples: --resume and -c'",
+            }),
+            serde_json::json!({
+                "base_command_override": "/fixture/claude-wrapper",
+                "additional_params": ["--verbose", "--model=-continue-model", "--append-system-prompt", "'-c is text'", "pre-resume-continued"],
+            }),
+        ] {
+            let result = claude_from(profile).build_command_builder();
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn interactive_spec_keeps_resume_with_a_headless_selector_override() {
+        let claude = claude_from(serde_json::json!({ "additional_params": ["--continue"] }));
+        let spec = claude.interactive_cli_spec(Path::new("/tmp")).unwrap();
+        assert_eq!(spec.resume, CliResume::Flag("--resume".into()));
+        assert_eq!(
+            spec.continue_fallback,
+            CliContinue::Flag("--continue".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_entry_points_refuse_the_profile_before_spawn() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        use crate::{
+            command::CommandBuildError,
+            env::{ExecutionEnv, RepoContext},
+            executors::ExecutorError,
+        };
+
+        let fixture = tempfile::tempdir_in(workspace_utils::assets::asset_dir()).unwrap();
+        let helper = fixture.path().join("fake-claude");
+        fs::write(&helper, "#!/bin/sh\n: > spawned\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let claude = claude_from(serde_json::json!({
+            "base_command_override": helper,
+            "additional_params": ["--session-id=22222222-2222-4222-8222-222222222222"],
+            "disable_api_key": true,
+        }));
+        let cwd = fixture.path();
+        let env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+
+        for error in [
+            claude.spawn(cwd, "fixture", &env).await.err(),
+            claude.spawn_review(cwd, "fixture", None, &env).await.err(),
+            claude
+                .spawn_follow_up(cwd, "fixture", "fixture-id", None, &env)
+                .await
+                .err(),
+            claude
+                .discover_agents_and_slash_commands_initial(cwd)
+                .await
+                .err(),
+        ] {
+            assert!(matches!(
+                error,
+                Some(ExecutorError::CommandBuild(
+                    CommandBuildError::ClaudeSessionSelector("--session-id")
+                ))
+            ));
+        }
+        assert!(!cwd.join("spawned").exists());
     }
 
     #[test]

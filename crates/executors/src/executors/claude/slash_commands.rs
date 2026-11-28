@@ -17,7 +17,7 @@ use workspace_utils::command_ext::GroupSpawnNoWindowExt;
 use super::{ClaudeCode, ClaudeJson, ClaudePlugin, base_command};
 use crate::{
     bettercoding_skill::claude_plugin_args,
-    command::{CommandBuilder, apply_overrides},
+    command::{CommandBuilder, apply_claude_overrides},
     env::{ExecutionEnv, RepoContext},
     executors::{ExecutorError, SlashCommandDescription},
     model_selector::AgentInfo,
@@ -212,7 +212,7 @@ impl ClaudeCode {
             "/",
         ]);
 
-        Ok(apply_overrides(builder, &self.cmd)?)
+        Ok(apply_claude_overrides(builder, &self.cmd)?)
     }
 
     async fn discover_available_command_and_plugins(
