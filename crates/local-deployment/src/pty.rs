@@ -567,57 +567,77 @@ fn helper_pinned_pids(helper_pid: u32) -> HashSet<u32> {
         .collect()
 }
 
-/// Recover a dropped launch's binding only from a matching pinned Claude in this pane.
-pub async fn confirmed_claude_pane(workspace: Uuid, native_id: &str, pty: &PtyService) -> bool {
+/// Verify the pinned Claude in the pane that receives terminal input.
+pub async fn confirmed_claude_pane(
+    target: &CliTmuxTarget,
+    native_id: &str,
+    pty: &PtyService,
+) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
-        let Some(target) = locate_cli_tmux_target(workspace).await else {
-            return false;
-        };
-        let Some((root, _)) = pane_process_listing(&target).await else {
-            return false;
-        };
-        let Ok(pane) = cli_workspace_pane_id(workspace).await else {
-            return false;
-        };
-        let Ok(executable) = pty
+        let output = run_cli_tmux(&[
+            "-L",
+            &target.socket,
+            "display-message",
+            "-p",
+            "-t",
+            &target.session_name,
+            "#{session_name}\t#{pane_id}\t#{pane_pid}",
+        ])
+        .await
+        .ok()?;
+        let output = String::from_utf8_lossy(&output.stdout);
+        let mut fields = output.trim_end().split('\t');
+        if fields.next()? != target.session_name {
+            return None;
+        }
+        let pane = fields.next()?;
+        let root = fields.next()?.parse().ok()?;
+        if pane
+            .strip_prefix('%')
+            .is_none_or(|id| id.parse::<u32>().is_err())
+        {
+            return None;
+        }
+        let executable = pty
             .resume_executable
             .get()
             .cloned()
             .map_or_else(std::env::current_exe, Ok)
             .and_then(std::fs::metadata)
-        else {
-            return false;
-        };
-        let workspace_id = workspace.to_string();
+            .ok()?;
+        let workspace_id = target.workspace_id.to_string();
         let helper_matches = |pid| {
             process_argv(pid).is_some_and(|argv| {
                 argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
                     && argv.get(3).is_some_and(|arg| arg == native_id)
                     && argv.get(6) == Some(&workspace_id)
-                    && argv.get(8).is_some_and(|arg| arg == cli_tmux_socket())
-                    && argv.get(9) == Some(&pane)
+                    && argv.get(8) == Some(&target.socket)
+                    && argv.get(9).is_some_and(|arg| arg == pane)
             }) && std::fs::metadata(format!("/proc/{pid}/exe"))
                 .is_ok_and(|info| (info.dev(), info.ino()) == (executable.dev(), executable.ino()))
         };
-        for helper in descendant_pids(root)
-            .into_iter()
+        for helper in std::iter::once(root)
+            .chain(descendant_pids(root))
             .filter(|pid| helper_matches(*pid))
         {
+            let Some(session) = process_session(helper) else {
+                continue;
+            };
             let descendants = descendant_pids(helper);
             if helper_pinned_pids(helper).into_iter().any(|pid| {
                 descendants.contains(&pid)
-                    && process_session(pid) == process_session(helper)
+                    && process_session(pid) == Some(session)
                     && is_native_claude(pid, native_id)
             }) {
-                return true;
+                return Some(pane.to_owned());
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (workspace, native_id, pty);
-    false
+    let _ = (target, native_id, pty);
+    None
 }
 
 impl crate::LocalDeployment {
@@ -758,6 +778,9 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                 let mut connection = pool.acquire().await?;
                 valid_resume_reservation(&mut connection, workspace, fence).await
             })?;
+            if !diagnostic {
+                helper_in_pane(socket, pane, workspace)?;
+            }
             let lock = ConversationLock::acquire(
                 Path::new(&home),
                 config.as_deref().map(Path::new),
@@ -808,6 +831,9 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                         writeln!(receipt, "{}", std::process::id())?;
                         drop(receipt);
                         let _gate = resume_start_gate(attempt_dir, 0)?;
+                        if !diagnostic {
+                            helper_in_pane(socket, pane, workspace)?;
+                        }
                         read_resume_database(database, false, |pool| async move {
                             // Release and takeover also write this database. Keep the writer lock
                             // from the final check until the child has crossed exec.
@@ -3067,6 +3093,25 @@ pub async fn send_cli_keys_to_live_agent(
     send_detached(target, Some(programs), text).await
 }
 
+/// Check the conversation under the send lock and address the verified pane by ID.
+pub async fn send_cli_keys_to_confirmed_claude(
+    target: &CliTmuxTarget,
+    pane: &str,
+    native_id: &str,
+    pty: &PtyService,
+    text: &str,
+) -> CliSendResult {
+    let _guard = cli_send_lock(target.workspace_id).lock_owned().await;
+    if confirmed_claude_pane(target, native_id, pty)
+        .await
+        .as_deref()
+        != Some(pane)
+    {
+        return CliSendResult::NotDelivered;
+    }
+    send_cli_keys_locked(target, pane, "claude", text).await
+}
+
 /// Run lock, optional ownership probe, paste and Enter as one spawned task. A
 /// caller whose future is dropped (an HTTP client disconnecting) then cannot
 /// release the lock between paste and Enter, which would let the next sender
@@ -3090,7 +3135,7 @@ async fn send_detached(
             }
             None => String::new(),
         };
-        Some(send_cli_keys_locked(&target, &program, &text).await)
+        Some(send_cli_keys_locked(&target, &target.session_name, &program, &text).await)
     })
     .await
     .unwrap_or_else(|error| {
@@ -3150,7 +3195,12 @@ fn claude_paste_stream(text: &str) -> String {
 
 /// `program` is the agent the ownership probe found in the pane (empty when
 /// the caller skipped the probe).
-async fn send_cli_keys_locked(target: &CliTmuxTarget, program: &str, text: &str) -> CliSendResult {
+async fn send_cli_keys_locked(
+    target: &CliTmuxTarget,
+    pane: &str,
+    program: &str,
+    text: &str,
+) -> CliSendResult {
     if text.contains(BRACKETED_PASTE_END) {
         tracing::warn!(
             "CLI send to workspace {} refused: text holds the bracketed-paste end marker",
@@ -3165,9 +3215,9 @@ async fn send_cli_keys_locked(target: &CliTmuxTarget, program: &str, text: &str)
         // Claude always enables bracketed paste at its prompt, so the stream
         // carries its own markers and goes out verbatim (`-r` keeps each LF a
         // Ctrl+J instead of tmux's default CR, which would submit the line).
-        paste_via_tmux_buffer(target, &claude_paste_stream(text), "-r").await
+        paste_via_tmux_buffer(target, pane, &claude_paste_stream(text), "-r").await
     } else {
-        paste_via_tmux_buffer(target, text, "-p").await
+        paste_via_tmux_buffer(target, pane, text, "-p").await
     };
     if !delivered {
         return CliSendResult::NotDelivered;
@@ -3178,16 +3228,9 @@ async fn send_cli_keys_locked(target: &CliTmuxTarget, program: &str, text: &str)
     // (a doubled prompt). Retry the Enter once, then report it delivered but
     // unsubmitted (the user can press Enter themselves).
     for _ in 0..2 {
-        if run_cli_tmux(&[
-            "-L",
-            &target.socket,
-            "send-keys",
-            "-t",
-            &target.session_name,
-            "Enter",
-        ])
-        .await
-        .is_ok()
+        if run_cli_tmux(&["-L", &target.socket, "send-keys", "-t", pane, "Enter"])
+            .await
+            .is_ok()
         {
             return CliSendResult::Submitted;
         }
@@ -3243,7 +3286,7 @@ async fn load_cli_tmux_buffer(target: &CliTmuxTarget, buffer: &str, text: &str) 
 
 /// `mode` is `-p` (tmux adds the bracketed-paste markers) or `-r` (payload
 /// sent verbatim, LF kept as LF).
-async fn paste_via_tmux_buffer(target: &CliTmuxTarget, text: &str, mode: &str) -> bool {
+async fn paste_via_tmux_buffer(target: &CliTmuxTarget, pane: &str, text: &str, mode: &str) -> bool {
     // Per-send sequence number on top of the workspace namespace: two
     // concurrent sends to the SAME workspace (e.g. a loop wake-up racing a
     // deferred initial-prompt delivery) must not overwrite each other's buffer
@@ -3266,7 +3309,7 @@ async fn paste_via_tmux_buffer(target: &CliTmuxTarget, text: &str, mode: &str) -
         "-b",
         &buffer,
         "-t",
-        &target.session_name,
+        pane,
     ])
     .await
     .is_ok();
@@ -5551,7 +5594,7 @@ mod tests {
 
         let text = "line one\n\tline two\n\nlast 🚀";
         assert_eq!(
-            send_cli_keys_locked(&target, "claude", text).await,
+            send_cli_keys_locked(&target, &target.session_name, "claude", text).await,
             CliSendResult::Submitted
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;

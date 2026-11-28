@@ -201,12 +201,6 @@ if [ "${3:-}" = has-session ] && [ "${5:-}" = "=$(cat "${0%/*}/race-target" 2>/d
     fi
     : > "${0%/*}/race-first-probe"
 fi
-if [ "${3:-}" = display-message ] && [ "${5:-}" = -t ]; then
-    cwd=$(/usr/bin/tmux "$1" "$2" display-message -p -t "$6" '#{pane_start_path}')
-    if [ -f "$cwd/.fork-launcher" ] && [ ! -f "$cwd/.launcher-ready" ]; then
-        exit 1
-    fi
-fi
 if [ "${3:-}" = new-session ] || [ "${5:-}" = new-session ]; then
     for last in "$@"; do :; done
     case "$last" in
@@ -239,6 +233,9 @@ for native in "$@"; do :; done
 printf '%s\n' "$$" > ".native-$native.tmp"
 mv ".native-$native.tmp" ".native-$native.ready"
 : > .native-claude-started
+if [ -f .wrong-uuid ]; then
+    while IFS= read -r line; do printf '%s\n' "$line" >> .native-input; done < /dev/tty
+fi
 while [ ! -f .native-claude-exit ]; do /bin/sleep 0.05; done
 "#,
     );
@@ -468,6 +465,7 @@ fi
         .unwrap();
     fs::remove_file(fake_bin.join("claude.require-transcript")).unwrap();
     expired_helper_exits_125(&data, &pane_dir, &config, pool, workspace.id).await;
+    helper_refuses_missing_pane(&data, &pane_dir, &config, pool, workspace.id).await;
     attach_race_cannot_create_pane(&app, pool, &socket.0, root, &dirs).await;
     guarded_restore_rejects_wrong_processes(&app, pool, root, &dirs).await;
     corrupt_resume_keeps_prompt(&app, pool, &socket.0, root, &dirs).await;
@@ -756,6 +754,7 @@ fi
         &socket.0,
     )
     .await;
+    codex_registration_failure_closes_pane(&app, pool, root, &dirs).await;
     shutdown.cancel();
     let paths = dirs
         .0
@@ -861,6 +860,17 @@ fn helper(
     native: &str,
     reservation: &WorkspaceSpawnReservation,
 ) -> (Command, tempfile::TempDir) {
+    helper_with_pane(data, cwd, native, reservation, "--diagnostic", "")
+}
+
+fn helper_with_pane(
+    data: &Path,
+    cwd: &Path,
+    native: &str,
+    reservation: &WorkspaceSpawnReservation,
+    socket: &str,
+    pane: &str,
+) -> (Command, tempfile::TempDir) {
     use std::os::unix::process::CommandExt;
     let attempt = tempfile::tempdir_in(data).unwrap();
     fs::File::create_new(attempt.path().join("gate")).unwrap();
@@ -873,8 +883,8 @@ fn helper(
         .arg("/usr/bin/zstd")
         .arg(reservation.workspace_id.to_string())
         .arg(&reservation.fence)
-        .arg("--diagnostic")
-        .arg("")
+        .arg(socket)
+        .arg(pane)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .process_group(0);
@@ -982,6 +992,52 @@ async fn resume_signals_keep_lock_and_reach_claude(
     reader.read_to_string(&mut output).unwrap();
     assert!(output.contains("lone transcript recovery file beside the transcript"));
     assert!(!orphan.exists());
+}
+
+async fn helper_refuses_missing_pane(
+    data: &Path,
+    cwd: &Path,
+    config: &Path,
+    pool: &sqlx::SqlitePool,
+    workspace: Uuid,
+) {
+    let native = Uuid::new_v4().to_string();
+    let transcript = archive_fixture(config, &native, false);
+    let reservation =
+        WorkspaceSpawnReservation::acquire(pool, workspace, SpawnReservationHolder::Cli)
+            .await
+            .unwrap()
+            .unwrap();
+    let starts_path = data.join("../bin/claude.starts");
+    let starts = fs::read(&starts_path).unwrap();
+    let socket = format!("bc-missing-{}", Uuid::new_v4().simple());
+    let (mut command, attempt) = helper_with_pane(data, cwd, &native, &reservation, &socket, "%1");
+    let mut child = HelperChild::spawn(
+        command
+            .env("BC_TEST_EXIT_IMMEDIATELY", "1")
+            .stderr(Stdio::null()),
+    );
+    assert_eq!(helper_status(&mut child).await.code(), Some(125));
+    assert_eq!(
+        fs::read(starts_path).unwrap(),
+        starts,
+        "Claude started outside the pane"
+    );
+    assert!(
+        !transcript.exists(),
+        "Restored a transcript outside the pane"
+    );
+    let error = fs::read_to_string(attempt.path().join("blocked")).unwrap();
+    assert!(
+        error.contains("could not verify the Claude helper pane"),
+        "{error}"
+    );
+    assert!(
+        WorkspaceSpawnReservation::find(pool, workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 async fn expired_helper_exits_125(
@@ -1104,6 +1160,53 @@ fn launch_request(
         .await
         .unwrap()
     })
+}
+
+async fn codex_registration_failure_closes_pane(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+) {
+    let workspace = Workspace::create(
+        pool,
+        &CreateWorkspace {
+            branch: "codex-registration-error".into(),
+            name: None,
+        },
+        dirs.allocate(),
+    )
+    .await
+    .unwrap();
+    Workspace::update_container_ref(pool, workspace.id, root.to_str().unwrap())
+        .await
+        .unwrap();
+    Session::create(
+        pool,
+        &CreateSession {
+            executor: Some("CODEX".into()),
+            name: None,
+        },
+        Uuid::new_v4(),
+        workspace.id,
+    )
+    .await
+    .unwrap();
+    sqlx::query(&format!("CREATE TRIGGER fixture_codex_binding_error BEFORE INSERT ON cli_pane_bindings WHEN new.workspace_id = X'{}' BEGIN SELECT RAISE(FAIL, 'fixture Codex binding error'); END", workspace.id.simple())).execute(pool).await.unwrap();
+    let response = launch_request(app, workspace.id).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), 16384).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("fixture Codex binding error"));
+    sqlx::query("DROP TRIGGER fixture_codex_binding_error")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        !local_deployment::pty::cli_tmux_session_exists_checked(workspace.id)
+            .await
+            .unwrap(),
+        "Codex pane survived registration failure"
+    );
 }
 
 async fn attach_race_cannot_create_pane(
@@ -1246,6 +1349,47 @@ async fn guarded_restore_rejects_wrong_processes(
             }
         }
         assert_eq!(fs::read(transcript).unwrap(), b"fixture transcript\n");
+        if mode == "wrong-uuid" {
+            let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+                .await
+                .unwrap()
+                .unwrap();
+            CliPaneBinding::release(pool, binding.id).await.unwrap();
+            let prompt = "keep this prompt for the matching conversation";
+            Session::set_pending_cli_prompt(pool, binding.session_id, prompt)
+                .await
+                .unwrap();
+            let response = launch_request(app, workspace).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["data"]["launched"], false);
+            let input = cwd.join(".native-input");
+            let received = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    if fs::read_to_string(&input).is_ok_and(|text| text.contains(prompt)) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(received.is_err(), "Wrong Claude received the parked prompt");
+            assert_eq!(
+                Session::peek_pending_cli_prompt(pool, binding.session_id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(prompt)
+            );
+            assert!(
+                CliPaneBinding::find_active_for_workspace(pool, workspace)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
         local_deployment::pty::kill_cli_tmux_session(workspace, "test:guarded_restore").await;
     }
 }

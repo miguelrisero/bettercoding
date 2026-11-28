@@ -36,9 +36,10 @@ use local_deployment::pty::{
     CLI_AGENT_PROGRAMS, CLI_PROMPT_PARKED_NOTICE, ClaudeResumeAttempt, CliPromptDelivery,
     CliPromptRouting, CliSendResult, PtyCommand, capture_cli_pane, cli_pane_agent_running_at,
     cli_prompt_file_exists, cli_tmux_available, cli_tmux_session_exists_checked,
-    cli_tmux_session_name, cli_tmux_target_exists, confirmed_claude_pane, locate_cli_tmux_target,
-    remove_cli_prompt_file, remove_cli_resume_ready_file, route_followup_prompt,
-    route_initial_prompt, send_cli_keys_to_live_agent,
+    cli_tmux_session_name, cli_tmux_target_exists, confirmed_claude_pane, kill_cli_tmux_session,
+    locate_cli_tmux_target, remove_cli_prompt_file, remove_cli_resume_ready_file,
+    route_followup_prompt, route_initial_prompt, send_cli_keys_to_confirmed_claude,
+    send_cli_keys_to_live_agent,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -998,6 +999,7 @@ async fn prepare_cli_attach(
                 CliPaneBoundVia::CliFresh
             },
             cwd: dir.to_string_lossy().into_owned(),
+            recovering_guarded_pane: false,
         });
     }
 
@@ -1102,7 +1104,10 @@ async fn prepare_cli_attach(
         .is_some_and(|binding| {
             binding.bound_via == CliPaneBoundVia::CliFresh && binding.claude_session_id.is_none()
         });
-    if let Some((peeked, claim, clear_session_id)) = carried {
+    let verify_reattach = cfg!(target_os = "linux") && attach_only && spec.program == "claude";
+    if let Some((peeked, claim, clear_session_id)) = carried
+        && (!verify_reattach || resume_session_id.is_some())
+    {
         // Match the bootstrap's resume predicate EXACTLY (it filters the
         // id through is_uuid before resuming): a non-UUID resume id is
         // NOT resumed by the launch, so it must count as a fresh launch
@@ -1140,6 +1145,7 @@ async fn prepare_cli_attach(
                     clear_session_id,
                     peeked,
                     deferred: None,
+                    expected_claude_id: None,
                     program: spec.program.clone(),
                     claim,
                 });
@@ -1159,6 +1165,11 @@ async fn prepare_cli_attach(
                     clear_session_id,
                     peeked,
                     deferred: Some(prompt),
+                    expected_claude_id: if verify_reattach {
+                        resume_session_id.clone()
+                    } else {
+                        None
+                    },
                     program: spec.program.clone(),
                     claim,
                 });
@@ -1174,7 +1185,10 @@ async fn prepare_cli_attach(
         && CliPaneBinding::find_active_for_workspace(pool, workspace.id)
             .await?
             .is_none()
-        && confirmed_claude_pane(workspace.id, native_id, deployment.pty()).await
+        && let Some(target) = locate_cli_tmux_target(workspace.id).await
+        && confirmed_claude_pane(&target, native_id, deployment.pty())
+            .await
+            .is_some()
     {
         cli_launch_registration = Some(CliLaunchRegistration {
             workspace_id: workspace.id,
@@ -1182,6 +1196,7 @@ async fn prepare_cli_attach(
             claude_session_id: Some(native_id.clone()),
             bound_via: CliPaneBoundVia::CliResume,
             cwd: dir.to_string_lossy().into_owned(),
+            recovering_guarded_pane: true,
         });
     }
 
@@ -1323,6 +1338,8 @@ struct PromptDelivery {
     /// Prompt to paste once the agent owns the pane (`None` = baked into the
     /// launch's temp-file transport instead).
     deferred: Option<String>,
+    /// An existing Linux Claude pane must prove this conversation before receiving the prompt.
+    expected_claude_id: Option<String>,
     /// The agent binary this launch runs — delivery is only ever confirmed
     /// against THIS process owning the pane, so a fallback shell (or anything
     /// the user runs inside it) can never satisfy the gate.
@@ -1338,6 +1355,7 @@ struct CliLaunchRegistration {
     claude_session_id: Option<String>,
     bound_via: CliPaneBoundVia,
     cwd: String,
+    recovering_guarded_pane: bool,
 }
 
 /// A spawned terminal: its PTY session and output stream.
@@ -1404,8 +1422,8 @@ async fn spawn_terminal(
     };
 
     let cleanup = TerminalCleanup(deployment.pty().clone(), session_id);
-    if let Some((workspace_id, attempt)) = resume {
-        let wait = attempt.wait(workspace_id, None);
+    if let Some((workspace_id, attempt)) = &resume {
+        let wait = attempt.wait(*workspace_id, None);
         let result = if let Some(socket) = socket {
             use futures_util::StreamExt;
             // Only this wait can end on disconnect: the helper owns the fence.
@@ -1437,6 +1455,13 @@ async fn spawn_terminal(
             Err(error) => Err(ApiError::Pty(error)),
         };
         if let Err(error) = registered {
+            if resume.is_none() && !registration.recovering_guarded_pane {
+                kill_cli_tmux_session(
+                    registration.workspace_id,
+                    "spawn_terminal:registration_failed",
+                )
+                .await;
+            }
             if let Some(delivery) = &prompt_delivery {
                 remove_cli_prompt_file(delivery.workspace_id);
             }
@@ -1452,13 +1477,16 @@ async fn spawn_terminal(
             // the pane's output starts streaming immediately — the confirmation
             // polls below would otherwise hold the whole terminal blank.
             let pool = deployment.db().pool.clone();
+            let pty = deployment.pty().clone();
             tokio::spawn(async move {
                 // Hold the exclusive delivery claim for the whole
                 // confirm-then-clear window.
                 let _claim = delivery.claim;
                 let delivered = match &delivery.deferred {
                     Some(text) => {
-                        deliver_deferred_prompt(workspace_id, text, &delivery.program).await
+                        let expected = delivery.expected_claude_id.as_deref().map(|id| (id, &pty));
+                        deliver_deferred_prompt(workspace_id, text, &delivery.program, expected)
+                            .await
                     }
                     None => confirm_baked_prompt_consumed(workspace_id, &delivery.program).await,
                 };
@@ -1820,10 +1848,35 @@ async fn confirm_baked_prompt_consumed(workspace_id: Uuid, program: &str) -> boo
 /// unready pane leaves the prompt parked for the next attach's retry. The tmux
 /// target is located once before polling and reused through the post-paste ack,
 /// so a mid-delivery home flip cannot redirect any step to the other session.
-async fn deliver_deferred_prompt(workspace_id: Uuid, text: &str, program: &str) -> bool {
+async fn deliver_deferred_prompt(
+    workspace_id: Uuid,
+    text: &str,
+    program: &str,
+    expected: Option<(&str, &local_deployment::pty::PtyService)>,
+) -> bool {
     let Some(target) = locate_cli_tmux_target(workspace_id).await else {
         return false;
     };
+    if let Some((native_id, pty)) = expected {
+        let Some(pane) = confirmed_claude_pane(&target, native_id, pty).await else {
+            return false;
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        let _guard = super::cli_agent::cli_lifecycle_lock(workspace_id)
+            .lock_owned()
+            .await;
+        if !send_cli_keys_to_confirmed_claude(&target, &pane, native_id, pty, text)
+            .await
+            .delivered()
+        {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        return confirmed_claude_pane(&target, native_id, pty)
+            .await
+            .as_deref()
+            == Some(&pane);
+    }
     let mut stable = 0u32;
     for _ in 0..60 {
         match cli_pane_agent_running_at(&target, program).await {
