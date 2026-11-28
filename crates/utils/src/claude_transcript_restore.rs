@@ -854,8 +854,8 @@ fn cleanup(
 ) {
     for (name, expected) in files {
         let result = (|| {
-            check_unchanged(project, name, expected)?;
             check_source()?;
+            check_unchanged(project, name, expected)?;
             unlinkat(Some(project.as_raw_fd()), *name, UnlinkatFlags::NoRemoveDir)
                 .at("remove recovery file")
         })();
@@ -876,7 +876,7 @@ mod tests {
         fs::{self, File, OpenOptions},
         io::{self, BufRead, BufReader, Read, Write},
         os::{
-            fd::{AsFd, FromRawFd, OwnedFd},
+            fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
             unix::{
                 fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
                 process::{CommandExt, ExitStatusExt},
@@ -1360,6 +1360,75 @@ mod tests {
                 .contains("lock directory belongs to another user"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn cleanup_preserves_archive_replaced_during_source_check() {
+        let f = Fixture::new();
+        f.pair();
+        write_private(&f.source, SOURCE);
+        let replacement = f.root.path().join("replacement");
+        write_private(&replacement, b"replacement archive");
+        let project = File::open(&f.project).unwrap();
+        let archive = File::open(&f.archive).unwrap();
+        let archive_info = super::fstat(archive.as_raw_fd()).unwrap();
+        let record = File::open(&f.meta).unwrap();
+        let record_info = super::fstat(record.as_raw_fd()).unwrap();
+        let lock = f.lock();
+        let source = File::open(&f.source).unwrap();
+        let source_info = super::fstat(source.as_raw_fd()).unwrap();
+        let [_, archive_name, record_name] = lock.names.each_ref().map(String::as_str);
+        super::cleanup(
+            &project,
+            &[(archive_name, &archive_info), (record_name, &record_info)],
+            || {
+                lock.check_cleanup_source(Path::new(SLUG), &project, &source_info)?;
+                fs::rename(&replacement, &f.archive).unwrap();
+                Ok(())
+            },
+            File::sync_all,
+        );
+        assert_eq!(fs::read(&f.archive).unwrap(), b"replacement archive");
+        assert_eq!(fs::read(&f.source).unwrap(), SOURCE);
+        assert_eq!(
+            fs::read_to_string(&f.meta).unwrap(),
+            f.record(SOURCE.len(), DIGEST)
+        );
+    }
+
+    #[test]
+    fn dropping_restore_before_ready_terminates_blocked_decoder() {
+        let f = Fixture::new();
+        f.pair();
+        let make_fifo = |name| {
+            let path = f.root.path().join(name);
+            mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap()
+        };
+        let started = make_fifo("started");
+        let ready = make_fifo("ready");
+        let gate = make_fifo("gate");
+        f.script("-t) exec /bin/cat >/dev/null ;;\n-d) exec 3<gate; printf '%s\\n' \"$$\" > started; read -r -t 120 -u 3 && printf 'ready\\n' > ready ;;\n");
+        let child = f.child("restore");
+        wait_readable(&started);
+        let mut pid = String::new();
+        BufReader::new(started).read_line(&mut pid).unwrap();
+        let decoder = decoder_pidfd(pid.trim().parse().unwrap(), child.pid());
+        let mut readiness = [PollFd::new(ready.as_fd(), PollFlags::POLLIN)];
+        assert_eq!(poll(&mut readiness, 0u16).unwrap(), 0);
+        drop(child);
+        let mut exits = [PollFd::new(decoder.as_fd(), PollFlags::POLLIN)];
+        let exited = poll(&mut exits, 8_000u16).unwrap() == 1;
+        drop(gate);
+        if !exited {
+            wait_readable(&decoder);
+        }
+        assert!(exited, "decoder survived fixture drop");
     }
 
     #[test]

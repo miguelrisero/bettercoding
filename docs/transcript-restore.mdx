@@ -20,6 +20,7 @@ Take `flock(LOCK_EX | LOCK_NB)` before examining transcript files.
 Check that the path still names the locked inode.
 Keep the lock file in place after you release it.
 Take the same conversation lock before any pruning of a Claude transcript.
+A pruner that skips the lock can leave a lone recovery record. Resume then refuses until you resolve the record.
 A busy lock error lists the holder PIDs from `/proc/locks` by device and inode, when available.
 
 Under the lock, use the inventory path as a hint, then try the working directory's Claude project name.
