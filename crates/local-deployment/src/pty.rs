@@ -679,14 +679,15 @@ fn read_claude_pane<'a>(
             continue;
         }
         let info = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
-        if (info.dev(), info.ino()) != (executable.dev(), executable.ino()) {
+        let current_executable = (info.dev(), info.ino()) == (executable.dev(), executable.ino());
+        let matching_pane = argv.get(6) == Some(&workspace_id)
+            && argv.get(8) == Some(&target.socket)
+            && argv.get(9).is_some_and(|arg| arg == pane);
+        if !current_executable && !matching_pane {
             continue;
         }
-        if state != ClaudePaneResume::Unguarded
-            || argv.get(6) != Some(&workspace_id)
-            || argv.get(8) != Some(&target.socket)
-            || argv.get(9).is_none_or(|arg| arg != pane)
-        {
+        // A helper that survives a binary swap still blocks unguarded delivery.
+        if !current_executable || !matching_pane || state != ClaudePaneResume::Unguarded {
             return Some((pane, ClaudePaneResume::Pending));
         }
         state = ClaudePaneResume::Pending;

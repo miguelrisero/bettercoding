@@ -469,6 +469,7 @@ fi
     fs::remove_file(fake_bin.join("claude.require-transcript")).unwrap();
     expired_helper_exits_125(&data, &pane_dir, &config, pool, workspace.id).await;
     helper_refuses_missing_pane(&data, &pane_dir, &config, pool, workspace.id).await;
+    old_helper_keeps_prompt_parked(&app, pool, &socket.0, root, &dirs).await;
     attach_race_cannot_create_pane(&app, pool, &socket.0, root, &dirs).await;
     guarded_restore_rejects_wrong_processes(&app, pool, root, &dirs).await;
     corrupt_resume_keeps_prompt(&app, pool, &socket.0, root, &dirs).await;
@@ -1190,6 +1191,115 @@ fn launch_request(
         .await
         .unwrap()
     })
+}
+
+async fn old_helper_keeps_prompt_parked(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    socket: &str,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+) {
+    use std::os::unix::fs::MetadataExt;
+
+    use local_deployment::pty::{CliPromptDelivery, cli_tmux_session_name};
+
+    let (workspace, cwd, native) = resume_workspace(pool, root, "old-helper", dirs).await;
+    let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+        .await
+        .unwrap()
+        .unwrap();
+    CliPaneBinding::release(pool, binding.id).await.unwrap();
+    let reservation =
+        WorkspaceSpawnReservation::acquire(pool, workspace, SpawnReservationHolder::Cli)
+            .await
+            .unwrap()
+            .unwrap();
+    let data = root.join("data");
+    let attempt = tempfile::tempdir_in(&data).unwrap();
+    fs::File::create_new(attempt.path().join("gate")).unwrap();
+    let server = env!("CARGO_BIN_EXE_server");
+    let old_helper = attempt.path().join("old-server");
+    fs::copy(server, &old_helper).unwrap();
+    archive_fixture(&root.join("claude config"), &native, false);
+    fs::write(cwd.join(".read-parked-prompt"), "").unwrap();
+    let launch = Command::new("tmux")
+        .args([
+            "-L",
+            socket,
+            "new-session",
+            "-d",
+            "-s",
+            &cli_tmux_session_name(workspace),
+            "-c",
+        ])
+        .arg(&cwd)
+        .args(["/bin/sh", "-c", r#"exec "$@" "$TMUX_PANE""#, "sh"])
+        .arg(&old_helper)
+        .arg("claude-resume")
+        .arg(data.join("db.v2.sqlite"))
+        .arg(&native)
+        .arg(attempt.path().join("result"))
+        .args([
+            "/usr/bin/zstd",
+            &workspace.to_string(),
+            &reservation.fence,
+            socket,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        launch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&launch.stderr)
+    );
+    let confirmed = attempt.path().join("confirmed");
+    wait_for_file(&confirmed).await;
+    let helper_pid: u32 = fs::read_to_string(confirmed)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let identity = |info: fs::Metadata| (info.dev(), info.ino());
+    let live = identity(fs::metadata(format!("/proc/{helper_pid}/exe")).unwrap());
+    assert_eq!(live, identity(fs::metadata(&old_helper).unwrap()));
+    assert_ne!(live, identity(fs::metadata(server).unwrap()));
+
+    let prompt = "parked while the older helper runs";
+    Session::set_pending_cli_prompt(pool, binding.session_id, prompt)
+        .await
+        .unwrap();
+    let response = launch_request(app, workspace).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(body["data"]["launched"], false);
+    let _claim = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(claim) = CliPromptDelivery::try_claim(workspace) {
+                break claim;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        Session::peek_pending_cli_prompt(pool, binding.session_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(prompt),
+        "Reattach cleared a prompt while the old helper was live"
+    );
+    assert!(!cwd.join(".parked-input").exists());
+    assert!(
+        CliPaneBinding::find_active_for_workspace(pool, workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    local_deployment::pty::kill_cli_tmux_session(workspace, "test:old-helper").await;
 }
 
 async fn codex_registration_failure_closes_pane(
