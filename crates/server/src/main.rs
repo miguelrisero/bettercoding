@@ -30,7 +30,12 @@ pub enum BetterCodingError {
 }
 
 fn main() -> Result<(), BetterCodingError> {
-    DeploymentImpl::dispatch_claude_resume();
+    DeploymentImpl::dispatch_claude_resume(|| {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::io::stderr)
+            .init();
+    });
     run_server()
 }
 

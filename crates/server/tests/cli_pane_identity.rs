@@ -15,6 +15,7 @@ use db::models::{
     cli_pane_binding::{CliPaneBinding, CliPaneBoundVia},
     session::{CreateSession, Session},
     workspace::{CreateWorkspace, Workspace},
+    workspace_spawn_reservation::{SpawnReservationHolder, WorkspaceSpawnReservation},
 };
 use deployment::Deployment;
 use local_deployment::LocalDeployment;
@@ -50,7 +51,7 @@ fn pane_identity_survives_side_tasks_respawn_recreation_and_explicit_switch() {
         .unwrap();
     let temp = tempfile::tempdir_in(scratch).unwrap();
     let root = temp.path();
-    for name in ["home", "worktrees", "bin", "tmp", "data"] {
+    for name in ["home", "codex", "worktrees", "bin", "tmp", "data"] {
         fs::create_dir(root.join(name)).unwrap();
     }
     let status = Command::new(std::env::current_exe().unwrap())
@@ -62,6 +63,7 @@ fn pane_identity_survives_side_tasks_respawn_recreation_and_explicit_switch() {
         .env(FIXTURE, root)
         .env("HOME", root.join("home"))
         .env("CLAUDE_CONFIG_DIR", root.join("claude config"))
+        .env("CODEX_HOME", root.join("codex"))
         .env("TMPDIR", root.join("tmp"))
         .env("SHELL", "/bin/sh")
         .env(
@@ -80,13 +82,18 @@ fn pane_identity_survives_side_tasks_respawn_recreation_and_explicit_switch() {
         )
         .env("DISABLE_CLI_TRANSCRIPT_INGEST", "1")
         .env("DISABLE_CLI_SESSION_REAP", "1")
-        .env_remove("BC_SHARED_API_BASE")
-        .env_remove("BC_SHARED_RELAY_API_BASE")
+        .env("BC_SHARED_API_BASE", "http://127.0.0.1:0")
+        .env("BC_SHARED_RELAY_API_BASE", "http://127.0.0.1:0")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+fn write_executable(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 async fn pane_identity_in_scratch(root: &Path) {
@@ -100,11 +107,77 @@ async fn pane_identity_in_scratch(root: &Path) {
     let pane_dir = root.join("worktrees/pane");
     let config = root.join("claude config");
     let fake_bin = root.join("bin");
+    write_executable(
+        &fake_bin.join("zstd"),
+        r#"#!/bin/sh
+set -eu
+if [ "$2" = -t ] && [ -p .restore-gate ]; then
+    : > .restore-ready
+    IFS= read -r release < .restore-gate
+fi
+exec /usr/bin/zstd "$@"
+"#,
+    );
+    write_executable(
+        &fake_bin.join("tmux"),
+        r#"#!/bin/sh
+set -eu
+if [ "${3:-}" = has-session ] && [ "${5:-}" = "=$(cat "${0%/*}/race-target" 2>/dev/null || :)" ]; then
+    if [ ! -f "${0%/*}/race-second-probe" ] && [ -f "${0%/*}/race-first-probe" ]; then
+        /usr/bin/tmux "$1" "$2" new-session -d -s "${5#=}" /bin/sh
+        /usr/bin/tmux "$@"
+        : > "${0%/*}/race-second-probe"
+        IFS= read -r release < "${0%/*}/race-gate"
+        exit 0
+    fi
+    : > "${0%/*}/race-first-probe"
+fi
+if [ "${3:-}" = new-session ] || [ "${5:-}" = new-session ]; then
+    for last in "$@"; do :; done
+    case "$last" in
+        *claude-resume*)
+            previous=''
+            for arg in "$@"; do
+                if [ "$previous" = -s ]; then session=$arg; fi
+                if [ "$previous" = -c ]; then cwd=$arg; fi
+                previous=$arg
+            done
+            if [ -f "$cwd/.wrong-parent" ]; then
+                bootstrap="(exec \"\${CLAUDE_CONFIG_DIR%/*}/bin/native/claude\" --resume $(cat "$cwd/.wrong-parent")) & $last"
+                exec /usr/bin/tmux "$1" "$2" new-session -s "$session" -c "$cwd" "$bootstrap"
+            fi
+            ;;
+    esac
+fi
+exec /usr/bin/tmux "$@"
+"#,
+    );
+    fs::create_dir(fake_bin.join("native")).unwrap();
+    write_executable(
+        &fake_bin.join("native/claude"),
+        r#"#!/bin/sh
+set -eu
+: > .native-claude-started
+while [ ! -f .native-claude-exit ]; do /bin/sleep 0.05; done
+"#,
+    );
     for program in ["claude", "codex"] {
         let path = fake_bin.join(program);
         fs::write(&path, r#"#!/bin/sh
 set -eu
 printf '%s\n' "$$ $PPID" >> "$0.starts"
+if [ -f .fork-launcher ] || [ -f .wrong-uuid ] || [ -f .wrong-parent ]; then
+    if [ -z "${BC_TEST_FORK_LAUNCHER:-}" ]; then
+        export BC_TEST_FORK_LAUNCHER=1
+        exec /bin/sh "$0" "$@"
+    fi
+    if [ -f .wrong-uuid ] || [ -f .wrong-parent ]; then
+        set -- --resume 00000000-0000-4000-8000-000000000000
+    fi
+    "${0%/*}/native/claude" "$@" &
+    wait "$!"
+    exit
+fi
 trap 'printf "%s\n" int > "$0.int"' INT
 trap 'printf "%s\n" term > "$0.term"; exit 42' TERM
 for arg in "$@"; do native=$arg; done
@@ -115,7 +188,7 @@ fi
 printf '%s\n' "$@" > "$0.args.tmp"
 mv "$0.args.tmp" "$0.args"
 if [ -f "$0.test-signals" ]; then : > "$0.signal-ready"; fi
-while [ ! -f "$0.exit" ]; do /bin/sleep 0.05 || :; done
+while [ "${BC_TEST_EXIT_IMMEDIATELY:-}" != 1 ] && [ ! -f "$0.exit" ]; do /bin/sleep 0.05 || :; done
 if [ -f "$0.detach" ]; then
     setsid /bin/sh -c 'printf "%s\n" "$$" > "$1"; exec /bin/sleep 60' sh "$0.grandchild" </dev/null >/dev/null 2>&1 &
 fi
@@ -277,8 +350,20 @@ fi
     assert_eq!(fs::read(&transcript).unwrap(), b"fixture transcript\n");
     assert!(detached.live_pid().is_some());
     drop(detached);
-    resume_signals_keep_lock_and_reach_claude(&data, &fake_bin, &pane_dir, &config).await;
+    let reservation =
+        WorkspaceSpawnReservation::acquire(pool, workspace.id, SpawnReservationHolder::Cli)
+            .await
+            .unwrap()
+            .unwrap();
+    resume_signals_keep_lock_and_reach_claude(&data, &fake_bin, &pane_dir, &config, &reservation)
+        .await;
+    WorkspaceSpawnReservation::release(pool, workspace.id, &reservation.fence)
+        .await
+        .unwrap();
     fs::remove_file(fake_bin.join("claude.require-transcript")).unwrap();
+    expired_helper_exits_125(&data, &pane_dir, &config, pool, workspace.id).await;
+    attach_race_cannot_create_pane(&app, pool, &socket.0, root).await;
+    guarded_restore_rejects_wrong_processes(&app, pool, root).await;
     corrupt_resume_keeps_prompt(&app, pool, &socket.0, root).await;
     let response = app
         .clone()
@@ -593,27 +678,82 @@ impl Drop for DetachedGrandchild {
     }
 }
 
-fn helper(data: &Path, cwd: &Path, native: &str) -> (tokio::process::Command, tempfile::TempDir) {
+struct HelperChild(std::process::Child, Option<String>);
+
+fn group_identity(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    (fields.get(2)?.parse::<u32>().ok()? == pid).then(|| fields[19].to_owned())
+}
+
+impl HelperChild {
+    fn spawn(command: &mut Command) -> Self {
+        let child = command.spawn().unwrap();
+        let identity = group_identity(child.id());
+        Self(child, identity)
+    }
+}
+
+impl Drop for HelperChild {
+    fn drop(&mut self) {
+        // The direct child stays unreaped until after both signals, which pins its group ID.
+        if let Some(identity) = &self.1 {
+            let pid = self.0.id();
+            let group = format!("-{pid}");
+            let signal = |flag| {
+                if group_identity(pid).as_ref() == Some(identity) {
+                    let _ = Command::new("/bin/kill")
+                        .args([flag, "--", &group])
+                        .status();
+                }
+            };
+            signal("-TERM");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            signal("-KILL");
+        }
+        let _ = self.0.wait();
+    }
+}
+
+fn helper(
+    data: &Path,
+    cwd: &Path,
+    native: &str,
+    reservation: &WorkspaceSpawnReservation,
+) -> (Command, tempfile::TempDir) {
+    use std::os::unix::process::CommandExt;
     let attempt = tempfile::tempdir_in(data).unwrap();
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
     command
         .arg("claude-resume")
         .arg(data.join("db.v2.sqlite"))
         .arg(native)
         .arg(attempt.path().join("result"))
         .arg("/usr/bin/zstd")
+        .arg(reservation.workspace_id.to_string())
+        .arg(&reservation.fence)
         .current_dir(cwd)
-        .kill_on_drop(true)
         .stdin(Stdio::null())
         .process_group(0);
     (command, attempt)
 }
 
-async fn helper_status(child: &mut tokio::process::Child) -> ExitStatus {
-    tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
-        .await
-        .unwrap()
-        .unwrap()
+async fn helper_status(child: &mut HelperChild) -> ExitStatus {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                child.1 = None;
+                return status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
 }
 
 async fn resume_signals_keep_lock_and_reach_claude(
@@ -621,6 +761,7 @@ async fn resume_signals_keep_lock_and_reach_claude(
     bin: &Path,
     cwd: &Path,
     config: &Path,
+    reservation: &WorkspaceSpawnReservation,
 ) {
     use std::os::unix::fs::MetadataExt;
 
@@ -628,9 +769,9 @@ async fn resume_signals_keep_lock_and_reach_claude(
     let native = Uuid::new_v4().to_string();
     let transcript = archive_fixture(config, &native, false);
     fs::write(bin.join("claude.test-signals"), "").unwrap();
-    let (mut command, _attempt) = helper(data, cwd, &native);
-    let mut child = command.spawn().unwrap();
-    let pid = child.id().unwrap();
+    let (mut command, _attempt) = helper(data, cwd, &native, reservation);
+    let mut child = HelperChild::spawn(&mut command);
+    let pid = child.0.id();
     let uid = fs::metadata(config).unwrap().uid();
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let lock = || ConversationLock::acquire(&home, Some(config), cwd, &native, uid);
@@ -674,6 +815,284 @@ async fn resume_signals_keep_lock_and_reach_claude(
     assert_eq!(helper_status(&mut child).await.code(), Some(42));
     assert!(bin.join("claude.term").exists());
     assert!(lock().is_ok());
+
+    // A lone recovery file produces a real restore warning on stderr.
+    let orphan = transcript.with_extension("jsonl.zst.meta");
+    fs::write(&orphan, "orphan").unwrap();
+    fs::set_permissions(&orphan, fs::Permissions::from_mode(0o600)).unwrap();
+    let (mut command, _attempt) = helper(data, cwd, &native, reservation);
+    let log = tempfile::tempfile_in(data).unwrap();
+    let mut reader = log.try_clone().unwrap();
+    let mut child = HelperChild::spawn(command.env("BC_TEST_EXIT_IMMEDIATELY", "1").stderr(log));
+    assert_eq!(helper_status(&mut child).await.code(), Some(0));
+    use std::io::{Read, Seek};
+    reader.rewind().unwrap();
+    let mut output = String::new();
+    reader.read_to_string(&mut output).unwrap();
+    assert!(output.contains("lone transcript recovery file beside the transcript"));
+    assert!(!orphan.exists());
+}
+
+async fn expired_helper_exits_125(
+    data: &Path,
+    cwd: &Path,
+    config: &Path,
+    pool: &sqlx::SqlitePool,
+    workspace: Uuid,
+) {
+    let native = Uuid::new_v4().to_string();
+    archive_fixture(config, &native, false);
+    let reservation = WorkspaceSpawnReservation::acquire_at(
+        pool,
+        workspace,
+        SpawnReservationHolder::Cli,
+        chrono::Utc::now() - chrono::Duration::seconds(16),
+        WorkspaceSpawnReservation::DEFAULT_TTL,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let starts = fs::read(data.join("../bin/claude.starts")).unwrap();
+    let (mut command, attempt) = helper(data, cwd, &native, &reservation);
+    let mut child = HelperChild::spawn(command.stderr(Stdio::null()));
+    assert_eq!(helper_status(&mut child).await.code(), Some(125));
+    let error = fs::read_to_string(attempt.path().join("blocked")).unwrap();
+    assert!(
+        error.contains("CLI writer reservation expired or changed owner"),
+        "{error}"
+    );
+    assert_eq!(fs::read(data.join("../bin/claude.starts")).unwrap(), starts);
+    assert!(
+        WorkspaceSpawnReservation::release(pool, workspace, &reservation.fence)
+            .await
+            .unwrap()
+    );
+}
+
+fn fifo(path: &Path) {
+    assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+}
+
+async fn release_gate(path: &Path) {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let start = tokio::time::Instant::now();
+    let mut writer = loop {
+        // O_NONBLOCK keeps a failed fixture from hanging teardown.
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0o4000)
+            .open(path)
+        {
+            Ok(file) => break file,
+            Err(error) if error.raw_os_error() == Some(6) && start.elapsed().as_secs() < 5 => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("could not release {}: {error}", path.display()),
+        }
+    };
+    writer.write_all(b"go\n").unwrap();
+}
+
+async fn resume_workspace(
+    pool: &sqlx::SqlitePool,
+    root: &Path,
+    name: &str,
+) -> (Uuid, PathBuf, String) {
+    let workspace = Workspace::create(
+        pool,
+        &CreateWorkspace {
+            branch: name.into(),
+            name: None,
+        },
+        Uuid::new_v4(),
+    )
+    .await
+    .unwrap();
+    let cwd = root.join("worktrees").join(name);
+    fs::create_dir(&cwd).unwrap();
+    Workspace::update_container_ref(pool, workspace.id, cwd.to_str().unwrap())
+        .await
+        .unwrap();
+    let session = Session::create(
+        pool,
+        &CreateSession {
+            executor: Some("CLAUDE_CODE".into()),
+            name: None,
+        },
+        Uuid::new_v4(),
+        workspace.id,
+    )
+    .await
+    .unwrap();
+    let native = Uuid::new_v4().to_string();
+    CliPaneBinding::record_launch(
+        pool,
+        workspace.id,
+        session.id,
+        Some(&native),
+        CliPaneBoundVia::CliResume,
+    )
+    .await
+    .unwrap();
+    (workspace.id, cwd, native)
+}
+
+fn launch_request(
+    app: &axum::Router,
+    workspace: Uuid,
+) -> tokio::task::JoinHandle<axum::response::Response> {
+    let app = app.clone();
+    tokio::spawn(async move {
+        app.oneshot(
+            Request::post(format!("/api/workspaces/{workspace}/cli/launch"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    })
+}
+
+async fn attach_race_cannot_create_pane(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    socket: &str,
+    root: &Path,
+) {
+    let (workspace, _, _) = resume_workspace(pool, root, "attach-race").await;
+    let bin = root.join("bin");
+    let target = local_deployment::pty::cli_tmux_session_name(workspace);
+    fs::write(bin.join("race-target"), &target).unwrap();
+    fifo(&bin.join("race-gate"));
+    let starts = fs::read(bin.join("claude.starts")).unwrap();
+    let (release, connection) = delay_existing_attach(app.clone(), workspace, Uuid::new_v4()).await;
+    release.send(()).unwrap();
+    connection.await.unwrap();
+    wait_for_file(&bin.join("race-second-probe")).await;
+    assert!(
+        Command::new("/usr/bin/tmux")
+            .args(["-L", socket, "kill-session", "-t", &format!("={target}")])
+            .status()
+            .unwrap()
+            .success()
+    );
+    release_gate(&bin.join("race-gate")).await;
+    // The upgrade connection used above is closed after the headers. The
+    // lifecycle lock is released only after the attach attempt returns.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/workspaces/{workspace}/cli/agent-status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(body["data"]["session_present"], false);
+    assert_eq!(fs::read(bin.join("claude.starts")).unwrap(), starts);
+}
+
+async fn guarded_restore_rejects_wrong_processes(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    root: &Path,
+) {
+    for mode in ["fork-launcher", "wrong-uuid", "wrong-parent", "lost-fence"] {
+        let (workspace, cwd, native) = resume_workspace(pool, root, mode).await;
+        let config = root.join("claude config");
+        let transcript = archive_fixture(&config, &native, false);
+        let gate = cwd.join(".restore-gate");
+        fifo(&gate);
+        fs::write(cwd.join(format!(".{mode}")), &native).unwrap();
+        let starts = fs::read(root.join("bin/claude.starts")).unwrap();
+        let mut request = launch_request(app, workspace);
+        wait_for_file(&cwd.join(".restore-ready")).await;
+        assert!(!request.is_finished());
+        assert!(!transcript.exists());
+        if mode == "fork-launcher" {
+            let initial = WorkspaceSpawnReservation::find(pool, workspace)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+            assert!(!request.is_finished());
+            assert!(chrono::Utc::now() > initial.expires_at);
+            assert!(
+                WorkspaceSpawnReservation::acquire(
+                    pool,
+                    workspace,
+                    SpawnReservationHolder::Executor
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+        if mode == "lost-fence" {
+            sqlx::query("UPDATE workspace_spawn_reservations SET holder = 'executor', fence = 'fixture-executor' WHERE workspace_id = ?").bind(workspace).execute(pool).await.unwrap();
+        }
+        release_gate(&gate).await;
+        if mode == "fork-launcher" {
+            let response = (&mut request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["data"]["launched"], true);
+            wait_for_file(&cwd.join(".native-claude-started")).await;
+        } else {
+            if mode != "lost-fence" {
+                wait_for_file(&cwd.join(".native-claude-started")).await;
+                let (_, processes) =
+                    local_deployment::pty::cli_pane_agent_processes(workspace, &["claude"])
+                        .await
+                        .unwrap();
+                assert!(
+                    processes
+                        .iter()
+                        .any(|process| process.argv.as_ref().is_some_and(|argv| argv
+                            .last()
+                            .is_some_and(|arg| arg == "00000000-0000-4000-8000-000000000000")))
+                );
+                if mode == "wrong-parent" {
+                    assert!(processes.iter().any(|process| {
+                        process
+                            .argv
+                            .as_ref()
+                            .is_some_and(|argv| argv.last() == Some(&native))
+                    }));
+                }
+                assert!(!request.is_finished());
+                fs::write(cwd.join(".native-claude-exit"), "").unwrap();
+            }
+            let response = (&mut request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = to_bytes(response.into_body(), 16384).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            if mode == "lost-fence" {
+                assert!(
+                    body.contains("CLI writer reservation expired or changed owner"),
+                    "{body}"
+                );
+                assert_eq!(fs::read(root.join("bin/claude.starts")).unwrap(), starts);
+                assert!(
+                    WorkspaceSpawnReservation::release(pool, workspace, "fixture-executor")
+                        .await
+                        .unwrap()
+                );
+            } else {
+                assert!(
+                    body.contains("before confirming Claude in the pane"),
+                    "{body}"
+                );
+            }
+        }
+        assert_eq!(fs::read(transcript).unwrap(), b"fixture transcript\n");
+        local_deployment::pty::kill_cli_tmux_session(workspace, "test:guarded_restore").await;
+    }
 }
 
 async fn corrupt_resume_keeps_prompt(
@@ -783,9 +1202,17 @@ async fn corrupt_resume_keeps_prompt(
     );
     drop(ws);
     task.abort();
-    let (mut command, _attempt) = helper(&root.join("data"), &cwd, &native);
-    let mut child = command.stderr(Stdio::null()).spawn().unwrap();
+    let reservation =
+        WorkspaceSpawnReservation::acquire(pool, workspace.id, SpawnReservationHolder::Cli)
+            .await
+            .unwrap()
+            .unwrap();
+    let (mut command, _attempt) = helper(&root.join("data"), &cwd, &native, &reservation);
+    let mut child = HelperChild::spawn(command.stderr(Stdio::null()));
     assert_eq!(helper_status(&mut child).await.code(), Some(125));
+    WorkspaceSpawnReservation::release(pool, workspace.id, &reservation.fence)
+        .await
+        .unwrap();
     assert_eq!(fs::read(&starts_path).unwrap(), starts);
     assert!(!transcript.exists());
     assert_eq!(

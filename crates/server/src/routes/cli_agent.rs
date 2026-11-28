@@ -289,58 +289,104 @@ async fn restart_agent(
         ));
     };
 
-    let spec = terminal::prepare_cli_launch_spec(
-        &deployment.db().pool,
-        context.spec,
-        workspace_id,
-        context.workspace_name.as_deref(),
-    )
-    .await?;
-    let resume =
-        terminal::claude_resume_attempt(&deployment, &spec, context.resume_session_id.as_deref())
-            .map_err(|error| ApiError::BadGateway(error.to_string()))?;
-    let bootstrap =
-        cli_restart_bootstrap(&spec, context.resume_session_id.as_deref(), resume.as_ref());
-    // Surface the tmux failure verbatim rather than letting `?` fold it into
-    // `ApiError::Pty(_)`, which renders as a bare "An internal error occurred"
-    // with the cause dropped. A failed respawn is an operational condition the
-    // user (or whoever reads the report) can act on — "can't find pane",
-    // "no server running" — and hiding it turns a one-line diagnosis into a
-    // log dig. 502 rather than 500: the failing dependency is the tmux server
-    // we shell out to, not this handler.
-    let pane_id = respawn_cli_tmux_pane(
-        workspace_id,
-        &claim,
-        &context.program,
-        &context.working_dir,
-        &bootstrap,
-    )
-    .await
-    .map_err(|error| ApiError::BadGateway(error.to_string()))?;
-    if let Some(attempt) = resume {
-        attempt
-            .wait(workspace_id, Some(pane_id))
-            .await
-            .map_err(|error| ApiError::BadGateway(error.to_string()))?;
-    }
-    if let Some(binding) =
-        CliPaneBinding::find_active_for_workspace(&deployment.db().pool, workspace_id).await?
-    {
-        CliPaneBinding::record_launch(
-            &deployment.db().pool,
+    let pool = &deployment.db().pool;
+    let guarded = cfg!(target_os = "linux")
+        && context.program == "claude"
+        && context.resume_session_id.is_some();
+    let reservation = if guarded {
+        Some(
+            WorkspaceSpawnReservation::acquire(pool, workspace_id, SpawnReservationHolder::Cli)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::Conflict("Another writer is starting for this workspace".into())
+                })?,
+        )
+    } else {
+        None
+    };
+    let result = terminal::with_cli_spawn_reservation(pool, reservation.as_ref(), async {
+        if guarded
+            && cli_context_from_pool(pool, workspace_id)
+                .await?
+                .executor_active
+        {
+            return Err(ApiError::Conflict(
+                "A headless run still owns this conversation".into(),
+            ));
+        }
+        let spec = terminal::prepare_cli_launch_spec(
+            pool,
+            context.spec,
             workspace_id,
-            binding.session_id,
-            context.resume_session_id.as_deref(),
-            binding.bound_via,
+            context.workspace_name.as_deref(),
         )
         .await?;
-    }
-    terminal::forget_ended_session(&deployment.db().pool, workspace_id).await;
+        let resume = reservation
+            .as_ref()
+            .map(|reservation| {
+                terminal::claude_resume_attempt(
+                    &deployment,
+                    &spec,
+                    context.resume_session_id.as_deref(),
+                    reservation,
+                )
+            })
+            .transpose()
+            .map_err(|error| ApiError::BadGateway(error.to_string()))?
+            .flatten();
+        let bootstrap =
+            cli_restart_bootstrap(&spec, context.resume_session_id.as_deref(), resume.as_ref());
+        // Surface the tmux failure verbatim rather than letting `?` fold it into
+        // `ApiError::Pty(_)`, which renders as a bare "An internal error occurred"
+        // with the cause dropped. A failed respawn is an operational condition the
+        // user (or whoever reads the report) can act on — "can't find pane",
+        // "no server running" — and hiding it turns a one-line diagnosis into a
+        // log dig. 502 rather than 500: the failing dependency is the tmux server
+        // we shell out to, not this handler.
+        let pane_id = respawn_cli_tmux_pane(
+            workspace_id,
+            &claim,
+            &context.program,
+            &context.working_dir,
+            &bootstrap,
+        )
+        .await
+        .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+        if let Some(attempt) = resume {
+            attempt
+                .wait(workspace_id, Some(pane_id))
+                .await
+                .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+        }
+        if let Some(binding) =
+            CliPaneBinding::find_active_for_workspace(&deployment.db().pool, workspace_id).await?
+        {
+            CliPaneBinding::record_launch(
+                &deployment.db().pool,
+                workspace_id,
+                binding.session_id,
+                context.resume_session_id.as_deref(),
+                binding.bound_via,
+            )
+            .await?;
+        }
+        terminal::forget_ended_session(&deployment.db().pool, workspace_id).await;
 
-    Ok(ResponseJson(ApiResponse::success(CliRestartResponse {
-        restarted: true,
-        resumed: context.resume_session_id.is_some(),
-    })))
+        Ok(ResponseJson(ApiResponse::success(CliRestartResponse {
+            restarted: true,
+            resumed: context.resume_session_id.is_some(),
+        })))
+    })
+    .await;
+    if let Some(reservation) = reservation
+        && !WorkspaceSpawnReservation::release(pool, workspace_id, &reservation.fence).await?
+        && result.is_ok()
+    {
+        return Err(ApiError::Conflict(
+            "CLI writer reservation expired or changed owner".into(),
+        ));
+    }
+    result
 }
 
 /// Explicit chat-to-pane handover. Passive terminal attaches never call this route.

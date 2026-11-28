@@ -10,6 +10,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use db::models::workspace_spawn_reservation::WorkspaceSpawnReservation;
 use executors::executors::cli::{CliContinue, CliLaunchSpec, CliPromptArg, CliResume};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use thiserror::Error;
@@ -276,6 +277,8 @@ struct ClaudeResumeAttemptInner {
     decoder: PathBuf,
     native_id: String,
     directory: PathBuf,
+    workspace_id: Uuid,
+    fence: String,
 }
 
 impl Drop for ClaudeResumeAttemptInner {
@@ -293,6 +296,7 @@ impl ClaudeResumeAttempt {
         native_id: Option<&str>,
         database: &Path,
         decoder: Option<PathBuf>,
+        reservation: &WorkspaceSpawnReservation,
     ) -> Result<Option<Self>, PtyError> {
         if !cfg!(target_os = "linux") || spec.program != "claude" {
             return Ok(None);
@@ -300,7 +304,7 @@ impl ClaudeResumeAttempt {
         let Some(native_id) = native_id else {
             return Ok(None);
         };
-        Self::create(pty, native_id, database, decoder)
+        Self::create(pty, native_id, database, decoder, reservation)
             .map(Some)
             .map_err(|error| {
                 PtyError::CreateFailed(format!(
@@ -314,6 +318,7 @@ impl ClaudeResumeAttempt {
         native_id: &str,
         database: &Path,
         decoder: Option<PathBuf>,
+        reservation: &WorkspaceSpawnReservation,
     ) -> std::io::Result<Self> {
         let executable = pty
             .resume_executable
@@ -342,6 +347,8 @@ impl ClaudeResumeAttempt {
             decoder,
             native_id: native_id.into(),
             directory,
+            workspace_id: reservation.workspace_id,
+            fence: reservation.fence.clone(),
         })))
     }
 
@@ -349,6 +356,7 @@ impl ClaudeResumeAttempt {
         let inner = &self.0;
         let result = inner.directory.join("result");
         let exe = inner.executable.to_str().unwrap();
+        let workspace_id = inner.workspace_id.to_string();
         let args = [
             exe,
             CLAUDE_RESUME_COMMAND,
@@ -356,6 +364,8 @@ impl ClaudeResumeAttempt {
             &inner.native_id,
             result.to_str().unwrap(),
             inner.decoder.to_str().unwrap(),
+            workspace_id.as_str(),
+            &inner.fence,
         ];
         let command = args
             .into_iter()
@@ -402,6 +412,15 @@ impl ClaudeResumeAttempt {
                         && self.agent_running(socket, &session, id, helper_pid).await
                     {
                         return Ok(());
+                    }
+                    #[cfg(target_os = "linux")]
+                    if !Path::new(&format!("/proc/{helper_pid}/exe")).exists() {
+                        // The helper may have published a specific error just before exiting.
+                        let blocked = std::fs::read_to_string(self.0.directory.join("blocked"));
+                        let reason = blocked.ok().unwrap_or_else(|| {
+                            "Claude resume blocked: the helper exited before confirming Claude in the pane. Use Restart to retry.".into()
+                        });
+                        return Err(PtyError::CreateFailed(reason.trim_end().into()));
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -451,30 +470,44 @@ impl ClaudeResumeAttempt {
         let Ok(executable) = std::fs::metadata(&self.0.executable) else {
             return false;
         };
-        pane_subtree_program_pids(&listing, pane_pid, "claude")
+        let live_parent = |pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| parse_proc_stat(&stat))
+                .filter(|(_, comm)| !comm.ends_with(" <defunct>"))
+                .map(|(parent, _)| parent)
+        };
+        let ancestor = |descendant, ancestor| {
+            let mut visited = HashSet::new();
+            let mut next = Some(descendant);
+            while let Some(pid) = next.filter(|pid| *pid > 0 && visited.insert(*pid)) {
+                if pid == ancestor {
+                    return true;
+                }
+                next = live_parent(pid);
+            }
+            false
+        };
+        if !ancestor(helper_pid, pane_pid)
+            || !process_argv(helper_pid).is_some_and(|argv| {
+                argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
+                    && argv.get(3) == Some(&self.0.native_id)
+                    && argv.get(4).is_some_and(|arg| Path::new(arg) == result)
+            })
+            || !std::fs::metadata(format!("/proc/{helper_pid}/exe"))
+                .is_ok_and(|info| (info.dev(), info.ino()) == (executable.dev(), executable.ino()))
+        {
+            return false;
+        }
+        pane_subtree_program_pids(&listing, helper_pid, "claude")
             .into_iter()
             .any(|child| {
-                let Some(argv) = process_argv(child) else {
-                    return false;
-                };
-                if !argv.ends_with(&["--resume".into(), self.0.native_id.clone()]) {
-                    return false;
-                }
-                let Some((parent, comm)) = std::fs::read_to_string(format!("/proc/{child}/stat"))
-                    .ok()
-                    .and_then(|stat| parse_proc_stat(&stat))
-                else {
-                    return false;
-                };
-                comm == "claude"
-                    && parent == helper_pid
-                    && process_argv(parent).is_some_and(|argv| {
-                        argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
-                            && argv.get(3) == Some(&self.0.native_id)
-                            && argv.get(4).is_some_and(|arg| Path::new(arg) == result)
-                    })
-                    && std::fs::metadata(format!("/proc/{parent}/exe")).is_ok_and(|info| {
-                        (info.dev(), info.ino()) == (executable.dev(), executable.ino())
+                child != helper_pid
+                    && ancestor(child, helper_pid)
+                    && process_argv(child).is_some_and(|argv| {
+                        argv.windows(2)
+                            .last()
+                            .is_some_and(|pair| pair == ["--resume", &self.0.native_id])
                     })
             })
     }
@@ -493,16 +526,17 @@ impl ClaudeResumeAttempt {
 
 impl crate::LocalDeployment {
     /// Dispatch before initializing the server, Tauri, or a multithreaded runtime.
-    pub fn dispatch_claude_resume() {
-        dispatch_claude_resume();
+    pub fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
+        dispatch_claude_resume(init_warnings);
     }
 }
 
-fn dispatch_claude_resume() {
+fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new(CLAUDE_RESUME_COMMAND)) {
         return;
     }
+    init_warnings();
     #[cfg(target_os = "linux")]
     {
         let args = args.collect::<Vec<_>>();
@@ -535,7 +569,16 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
 
     use utils::claude_transcript_restore::{ConversationLock, RestoreError};
 
-    let [database, native_id, result, decoder, flags @ ..] = args else {
+    let [
+        database,
+        native_id,
+        result,
+        decoder,
+        workspace_id,
+        fence,
+        flags @ ..,
+    ] = args
+    else {
         anyhow::bail!("invalid helper arguments");
     };
     let native_id = native_id
@@ -559,7 +602,23 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
         Err(RestoreError::NoStore) => None,
         Err(error) => return Err(error.into()),
     };
-    let hint = claude_inventory_hint(Path::new(database), native_id)?;
+    let database = Path::new(database);
+    let workspace_id = workspace_id
+        .to_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid workspace reservation ID"))?;
+    let fence = fence
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid workspace reservation fence"))?;
+    let hint = read_resume_database(database, |pool| async move {
+        let rows = db::models::cli_native_file::CliNativeFile::list_latest_by_sid(&pool, native_id)
+            .await?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [row] => Ok(Some(Path::new(&row.dir_path).join(&row.file_name))),
+            _ => anyhow::bail!("multiple inventory paths for the conversation"),
+        }
+    })?;
     if let Some(lock) = &lock {
         lock.prepare(hint.as_deref(), Path::new(decoder))?;
     } else if hint.is_some() {
@@ -573,7 +632,19 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
         .open(result)?;
     writeln!(receipt, "{}", std::process::id())?;
     drop(receipt);
-    let status = wait_for_claude_child(flags, native_id)?;
+    let expires_at = read_resume_database(database, |pool| async move {
+        use db::models::workspace_spawn_reservation::SpawnReservationHolder;
+        WorkspaceSpawnReservation::find(&pool, workspace_id)
+            .await?
+            .filter(|reservation| {
+                reservation.holder == SpawnReservationHolder::Cli
+                    && reservation.fence == fence
+                    && reservation.expires_at > chrono::Utc::now()
+            })
+            .map(|reservation| std::time::SystemTime::from(reservation.expires_at))
+            .ok_or_else(|| anyhow::anyhow!("CLI writer reservation expired or changed owner"))
+    })?;
+    let status = wait_for_claude_child(flags, native_id, expires_at)?;
     drop(lock);
     Ok(status
         .code()
@@ -581,8 +652,10 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
 }
 
 #[cfg(target_os = "linux")]
-fn claude_inventory_hint(database: &Path, native_id: &str) -> anyhow::Result<Option<PathBuf>> {
-    use db::models::cli_native_file::CliNativeFile;
+fn read_resume_database<T, F: std::future::Future<Output = anyhow::Result<T>>>(
+    database: &Path,
+    read: impl FnOnce(sqlx::SqlitePool) -> F,
+) -> anyhow::Result<T> {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -601,13 +674,9 @@ fn claude_inventory_hint(database: &Path, native_id: &str) -> anyhow::Result<Opt
                     .read_only(true),
             )
             .await?;
-        let rows = CliNativeFile::list_latest_by_sid(&pool, native_id).await;
+        let result = read(pool.clone()).await;
         pool.close().await;
-        match rows?.as_slice() {
-            [] => Ok(None),
-            [row] => Ok(Some(Path::new(&row.dir_path).join(&row.file_name))),
-            _ => anyhow::bail!("multiple inventory paths for the conversation"),
-        }
+        result
     })
 }
 
@@ -615,6 +684,7 @@ fn claude_inventory_hint(database: &Path, native_id: &str) -> anyhow::Result<Opt
 fn wait_for_claude_child(
     flags: &[std::ffi::OsString],
     native_id: &str,
+    expires_at: SystemTime,
 ) -> std::io::Result<std::process::ExitStatus> {
     use std::{io, os::unix::process::CommandExt, sync::atomic::AtomicI32};
 
@@ -658,6 +728,11 @@ fn wait_for_claude_child(
                 std::ptr::null_mut(),
             ))
         });
+    }
+    if SystemTime::now() >= expires_at {
+        return Err(io::Error::other(
+            "CLI writer reservation expired before Claude could start",
+        ));
     }
     let mut child = command.spawn()?;
     CHILD.store(child.id() as i32, Ordering::Relaxed);
@@ -3358,14 +3433,27 @@ impl PtyService {
         tmux_probe_result: Option<Result<bool, PtyError>>,
     ) -> Result<(Uuid, mpsc::Receiver<Vec<u8>>), PtyError> {
         // An unreadable tmux state fails closed before any client is spawned.
-        tmux_probe_result.transpose()?;
-        let attach_only = matches!(
-            &command,
-            PtyCommand::TmuxCli {
-                attach_only: true,
-                ..
-            }
-        );
+        let present_at_create = tmux_probe_result.transpose()?.unwrap_or(false);
+        let attach_only = present_at_create
+            || matches!(
+                &command,
+                PtyCommand::TmuxCli {
+                    attach_only: true,
+                    ..
+                }
+            );
+        if cfg!(target_os = "linux")
+            && !attach_only
+            && tmux_available()
+            && matches!(&command, PtyCommand::TmuxCli {
+                resume_session_id: Some(_), claude_resume: None, busy_wait_for_resume: false, spec, ..
+            } if spec.program == "claude")
+        {
+            return Err(PtyError::CreateFailed(
+                "Claude resume blocked: the pane has no guarded attempt. Use Restart to retry."
+                    .into(),
+            ));
+        }
         let session_id = Uuid::new_v4();
         let (output_tx, output_rx) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
         let shell = get_interactive_shell().await;

@@ -767,6 +767,7 @@ pub(super) fn claude_resume_attempt(
     deployment: &DeploymentImpl,
     spec: &CliLaunchSpec,
     native_id: Option<&str>,
+    reservation: &WorkspaceSpawnReservation,
 ) -> Result<Option<ClaudeResumeAttempt>, local_deployment::pty::PtyError> {
     static DECODER: std::sync::LazyLock<Option<PathBuf>> =
         std::sync::LazyLock::new(|| which::which("zstd").ok().filter(|path| path.is_absolute()));
@@ -779,7 +780,46 @@ pub(super) fn claude_resume_attempt(
         native_id,
         deployment.db().pool.connect_options().get_filename(),
         DECODER.clone(),
+        reservation,
     )
+}
+
+/// Renew the matching CLI reservation without reviving an expired fence.
+pub(super) async fn with_cli_spawn_reservation<T>(
+    pool: &SqlitePool,
+    reservation: Option<&WorkspaceSpawnReservation>,
+    operation: impl std::future::Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    let Some(reservation) = reservation else {
+        return operation.await;
+    };
+    let mut renew = tokio::time::interval(std::time::Duration::from_secs(5));
+    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            biased;
+            _ = renew.tick() => {
+                let renewed = sqlx::query(
+                    "UPDATE workspace_spawn_reservations SET expires_at = datetime('now', ?) \
+                     WHERE workspace_id = ? AND holder = 'cli' AND fence = ? \
+                     AND julianday(expires_at) > julianday('now')",
+                )
+                .bind(format!("+{} seconds", WorkspaceSpawnReservation::DEFAULT_TTL.num_seconds()))
+                .bind(reservation.workspace_id)
+                .bind(&reservation.fence)
+                .execute(pool)
+                .await?;
+                if renewed.rows_affected() == 0 {
+                    // Let the helper report the lost fence and let the operation close its PTY.
+                    return operation.await.and_then(|_| Err(ApiError::Conflict(
+                        "CLI writer reservation expired or changed owner".into(),
+                    )));
+                }
+            }
+            result = &mut operation => return result,
+        }
+    }
 }
 
 /// Resolve a CLI attach: the session, directory and agent launch, whether this
@@ -821,16 +861,23 @@ async fn spawn_cli_terminal(
             )
         })?)
     };
-    let result = async {
+    let result = with_cli_spawn_reservation(pool, reservation.as_ref(), async {
         let attach = prepare_cli_attach(
             deployment,
             workspace,
             base_dir,
             requested_session_id,
             connect_hidden,
-            reservation.is_none(),
+            reservation.as_ref(),
         )
         .await?;
+        let attach_only = matches!(
+            &attach.command,
+            PtyCommand::TmuxCli {
+                attach_only: true,
+                ..
+            }
+        );
         let (pending, claude_resume_expected) = match &attach.command {
             PtyCommand::TmuxCli {
                 busy_wait_for_resume,
@@ -844,7 +891,7 @@ async fn spawn_cli_terminal(
             _ => (false, false),
         };
         if background
-            && reservation.is_none()
+            && attach_only
             && claude_resume_expected
             && local_deployment::cli_activity::probe_workspace_agent(workspace.id, "claude").await
                 != local_deployment::cli_activity::AgentPresence::Alive
@@ -873,7 +920,7 @@ async fn spawn_cli_terminal(
             let _ = deployment.pty().close_session(spawned.session_id).await;
             return Err(ApiError::Pty(error));
         }
-        let launched = reservation.is_some();
+        let launched = !attach_only;
         if background && launched && pending {
             let _ = deployment.pty().close_session(spawned.session_id).await;
             return Err(ApiError::Conflict(
@@ -881,16 +928,24 @@ async fn spawn_cli_terminal(
             ));
         }
         Ok((spawned, launched))
-    }
+    })
     .await;
-    if let Some(reservation) = reservation
-        && let Err(error) =
-            WorkspaceSpawnReservation::release(pool, workspace.id, &reservation.fence).await
-    {
-        if let Ok((spawned, _)) = &result {
-            let _ = deployment.pty().close_session(spawned.session_id).await;
+    if let Some(reservation) = reservation {
+        let error = match WorkspaceSpawnReservation::release(pool, workspace.id, &reservation.fence)
+            .await
+        {
+            Err(error) => Some(error.into()),
+            Ok(false) if result.is_ok() => Some(ApiError::Conflict(
+                "CLI writer reservation expired or changed owner".into(),
+            )),
+            Ok(_) => None,
+        };
+        if let Some(error) = error {
+            if let Ok((spawned, _)) = &result {
+                let _ = deployment.pty().close_session(spawned.session_id).await;
+            }
+            return Err(error);
         }
-        return Err(error.into());
     }
     result
 }
@@ -901,7 +956,7 @@ async fn prepare_cli_attach(
     base_dir: &Path,
     requested_session_id: Option<Uuid>,
     connect_hidden: bool,
-    attach_only: bool,
+    reservation: Option<&WorkspaceSpawnReservation>,
 ) -> Result<CliAttach, ApiError> {
     let mut prompt_delivery: Option<PromptDelivery> = None;
     let mut cli_launch_registration: Option<CliLaunchRegistration> = None;
@@ -954,12 +1009,9 @@ async fn prepare_cli_attach(
         .then(|| known_claude_session_id.clone())
         .flatten();
     let tmux_available = cli_tmux_available();
-    let cli_session_exists = if tmux_available {
-        cli_tmux_session_exists_checked(workspace.id).await?
-    } else {
-        false
-    };
-    if tmux_available && !attach_only && !cli_session_exists {
+    let attach_only = tmux_available
+        && (reservation.is_none() || cli_tmux_session_exists_checked(workspace.id).await?);
+    if tmux_available && !attach_only {
         let launch_session = session.as_ref().ok_or_else(|| {
             ApiError::BadRequest(
                 "CLI mode requires a BetterCoding session for this workspace".to_string(),
@@ -1036,11 +1088,10 @@ async fn prepare_cli_attach(
     };
     // Honor the workspace's selected agent + model/effort at launch
     // (defaults to claude at Opus/max when nothing was selected).
-    let attaches_to_live_pane = (attach_only || cli_session_exists) && tmux_available;
     let (model_id, reasoning_id) = match resolve_cli_model_effort(pool, session.as_ref()).await {
         Ok(selection) => selection,
-        // `new-session -A` ignores the launch command, so the model is unused.
-        Err(e) if attaches_to_live_pane => {
+        // An attach-only client never uses the launch model.
+        Err(e) if attach_only => {
             tracing::warn!(
                 "CLI model lookup failed for workspace {}: {e}",
                 workspace.id
@@ -1049,7 +1100,7 @@ async fn prepare_cli_attach(
         }
         Err(e) => return Err(e.into()),
     };
-    let spec = if attach_only || cli_session_exists || !tmux_available {
+    let spec = if attach_only || !tmux_available {
         resolve_cli_agent_spec(session.as_ref(), model_id, reasoning_id, &dir)
     } else {
         resolve_cli_launch_spec(
@@ -1093,7 +1144,7 @@ async fn prepare_cli_attach(
         let resume_will_apply = resume_session_id
             .as_deref()
             .is_some_and(|id| Uuid::parse_str(id).is_ok());
-        let fresh_launch = !resume_will_apply && !cli_session_exists;
+        let fresh_launch = !resume_will_apply && !attach_only;
         let routed = if fresh_launch {
             route_initial_prompt(Some(peeked.clone()), &spec.prompt_arg)
         } else {
@@ -1147,11 +1198,12 @@ async fn prepare_cli_attach(
         }
     }
 
-    let claude_resume = if cli_launch_registration.is_some() {
-        claude_resume_attempt(deployment, &spec, resume_session_id.as_deref())
-            .map_err(|error| ApiError::Conflict(error.to_string()))?
-    } else {
-        None
+    let claude_resume = match reservation.filter(|_| cli_launch_registration.is_some()) {
+        Some(reservation) => {
+            claude_resume_attempt(deployment, &spec, resume_session_id.as_deref(), reservation)
+                .map_err(|error| ApiError::Conflict(error.to_string()))?
+        }
+        None => None,
     };
     Ok(CliAttach {
         working_dir: dir,

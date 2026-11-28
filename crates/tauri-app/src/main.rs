@@ -110,7 +110,12 @@ impl PushNotifier for TauriNotifier {
 }
 
 fn main() {
-    server::DeploymentImpl::dispatch_claude_resume();
+    server::DeploymentImpl::dispatch_claude_resume(|| {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::io::stderr)
+            .init();
+    });
 
     // Install rustls crypto provider before any TLS operations
     rustls::crypto::aws_lc_rs::default_provider()
