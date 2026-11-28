@@ -1243,10 +1243,9 @@ impl LocalContainerService {
         Ok(())
     }
 
-    /// Marker that identifies the hygiene block we generate, so a workspace
-    /// config file that already carries it is left alone instead of growing a
-    /// duplicate copy every time the workspace is created or restored.
+    /// Markers that identify the managed hygiene block and prevent duplicates.
     const HYGIENE_MARKER: &'static str = "<!-- bettercoding:workspace-hygiene -->";
+    const HYGIENE_END: &'static str = "<!-- /bettercoding:workspace-hygiene -->\n";
 
     /// Directory agents are told to keep scratch work in. It sits at the
     /// workspace root, next to the repo checkouts rather than inside one, so
@@ -1277,7 +1276,7 @@ impl LocalContainerService {
         )
     }
 
-    fn workspace_hygiene_block(short_tmp: Option<&Path>) -> String {
+    fn previous_workspace_hygiene_block(short_tmp: Option<&Path>) -> String {
         let mut block = Self::legacy_workspace_hygiene_block()
             .replace("and nothing outside it is ever deleted.", "and its managed short temporary directory is deleted with the workspace.")
             .replace("- Keep every file you create inside this directory.", "- Keep files inside this directory, except for the managed short temporary directory below.")
@@ -1286,7 +1285,18 @@ impl LocalContainerService {
             .map(|path| format!("`{}`", path.display()))
             .unwrap_or_else(|| "the path in `BC_SHORT_TMP`".to_string());
         block.push_str(&format!("- Use {location} (`BC_SHORT_TMP`) when a tool needs a short temporary path. This private directory is deleted with the workspace. Keep `TMPDIR` unchanged.\n"));
-        block.push_str("<!-- /bettercoding:workspace-hygiene -->\n");
+        block.push_str(Self::HYGIENE_END);
+        block
+    }
+
+    fn workspace_hygiene_block(short_tmp: Option<&Path>) -> String {
+        let mut block = Self::previous_workspace_hygiene_block(short_tmp)
+            .replacen("- Keep files inside this directory, except for the managed short temporary directory below.", "- Keep files inside this directory, except for the managed short temporary directory and the plugin state directory below.", 1)
+            .replacen("- Use only the managed short temporary directory as an outside-workspace exception.", "- Use only the managed short temporary directory and the plugin state directory as outside-workspace exceptions.", 1);
+        block.insert_str(
+            block.len() - Self::HYGIENE_END.len(),
+            "- A plugin may keep its own state under `${XDG_STATE_HOME:-$HOME/.local/state}/<plugin>/`. Write there only through that plugin's documented route.\n",
+        );
         block
     }
 
@@ -1313,6 +1323,10 @@ impl LocalContainerService {
         }
 
         let hygiene = Self::workspace_hygiene_block(short_tmp);
+        let migratable = [
+            Self::previous_workspace_hygiene_block(short_tmp),
+            Self::legacy_workspace_hygiene_block(),
+        ];
 
         for config_file in CONFIG_FILES {
             let workspace_config_path = workspace_dir.join(config_file);
@@ -1355,19 +1369,14 @@ impl LocalContainerService {
             file.read_to_string(&mut existing)?;
 
             if existing.contains(Self::HYGIENE_MARKER) {
-                let legacy = Self::legacy_workspace_hygiene_block();
-                if let Some(start) = existing.find(&legacy) {
-                    // Preserve every byte outside the exact application-owned text.
-                    let migrated = format!(
-                        "{}{}{}",
-                        &existing[..start],
-                        hygiene,
-                        &existing[start + legacy.len()..]
-                    );
-                    if migrated != existing {
+                for block in &migratable {
+                    if let Some((before, after)) = existing.split_once(block.as_str()) {
+                        // Preserve every byte outside the exact application-owned text.
+                        let migrated = format!("{before}{hygiene}{after}");
                         file.rewind()?;
                         file.write_all(migrated.as_bytes())?;
                         file.set_len(migrated.len() as u64)?;
+                        break;
                     }
                 }
                 continue;
@@ -2154,6 +2163,111 @@ mod tests {
         assert!(appended.contains("## Workspace file hygiene"), "{appended}");
     }
 
+    const PLUGIN_STATE_BULLET: &str = "- A plugin may keep its own state under `${XDG_STATE_HOME:-$HOME/.local/state}/<plugin>/`. Write there only through that plugin's documented route.";
+
+    #[tokio::test]
+    async fn workspace_config_files_include_plugin_state_once() {
+        let dir = TempDir::new().unwrap();
+        LocalContainerService::create_workspace_config_files(dir.path(), &[], None, true)
+            .await
+            .unwrap();
+
+        for config_file in ["CLAUDE.md", "AGENTS.md"] {
+            let content = std::fs::read_to_string(dir.path().join(config_file)).unwrap();
+            assert_eq!(content.matches(PLUGIN_STATE_BULLET).count(), 1);
+            assert!(
+                !content.contains("- Keep files inside this directory, except for the managed short temporary directory below.")
+                    && !content.contains("- Use only the managed short temporary directory as an outside-workspace exception.")
+            );
+        }
+    }
+
+    fn previous_hygiene_fixture(location: &str) -> String {
+        format!(
+            concat!(
+                "<!-- bettercoding:workspace-hygiene -->\n",
+                "## Workspace file hygiene\n\n",
+                "This directory is a disposable workspace. It is deleted whole when the ",
+                "workspace is cleaned up, and its managed short temporary directory is deleted with the workspace.\n\n",
+                "- Keep files inside this directory, except for the managed short temporary directory below.\n",
+                "- Put scratch work in `.scratch/`: plans, notes, logs, reports, downloads, ",
+                "screenshots, one-off scripts, analysis output. It sits outside every repo ",
+                "checkout, so it never appears in `git status` and never lands in a commit.\n",
+                "- Use only the managed short temporary directory as an outside-workspace exception. Files left in `/tmp`, `/var/tmp`, ",
+                "`$HOME`, `$HOME/.cache` or any parent of this directory survive cleanup as ",
+                "orphans nobody finds again. If a tool needs a temp path, point it at `.scratch/`.\n",
+                "- Do not park scratch files in a repo checkout. A repo directory is for the ",
+                "changes the task actually asks for.\n",
+                "- Create any extra git worktree inside this directory too, not beside it.\n",
+                "- Use {location} (`BC_SHORT_TMP`) when a tool needs a short temporary path. This private directory is deleted with the workspace. Keep `TMPDIR` unchanged.\n",
+                "<!-- /bettercoding:workspace-hygiene -->\n",
+            ),
+            location = location,
+        )
+    }
+
+    #[tokio::test]
+    async fn workspace_config_files_migrate_previous_hygiene_during_reconciliation() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("CLAUDE.md");
+        let short_path = dir.path().join("private-short");
+        let short_location = format!("`{}`", short_path.display());
+        let prefix = "@repo/CLAUDE.md\r\n\r\nUser instructions.  \r\n\n";
+        let suffix = "\n\r\n## User instructions\r\n\r\nKeep this suffix.  ";
+        let closing = "<!-- /bettercoding:workspace-hygiene -->\n";
+
+        for (short_tmp, location) in [
+            (None, "the path in `BC_SHORT_TMP`"),
+            (Some(short_path.as_path()), short_location.as_str()),
+        ] {
+            let previous = previous_hygiene_fixture(location);
+            std::fs::write(&path, format!("{prefix}{previous}{suffix}")).unwrap();
+            let body = previous.strip_suffix(closing).unwrap()
+                .replace(
+                    "- Keep files inside this directory, except for the managed short temporary directory below.",
+                    "- Keep files inside this directory, except for the managed short temporary directory and the plugin state directory below.",
+                )
+                .replace(
+                    "- Use only the managed short temporary directory as an outside-workspace exception.",
+                    "- Use only the managed short temporary directory and the plugin state directory as outside-workspace exceptions.",
+                );
+            let expected = format!("{prefix}{body}{PLUGIN_STATE_BULLET}\n{closing}{suffix}");
+
+            for _ in 0..2 {
+                LocalContainerService::create_workspace_config_files(
+                    dir.path(),
+                    &[],
+                    short_tmp,
+                    false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+                assert!(!dir.path().join("AGENTS.md").exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_config_files_preserve_previous_hygiene_for_a_different_path() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("CLAUDE.md");
+        let previous_path = dir.path().join("old-short");
+        let short_path = dir.path().join("new-short");
+        let existing = previous_hygiene_fixture(&format!("`{}`", previous_path.display()));
+        std::fs::write(&path, &existing).unwrap();
+
+        LocalContainerService::create_workspace_config_files(
+            dir.path(),
+            &[],
+            Some(&short_path),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), existing.as_bytes());
+    }
+
     #[tokio::test]
     async fn workspace_config_files_explain_managed_short_tmp_lifetime() {
         let dir = TempDir::new().unwrap();
@@ -2213,6 +2327,7 @@ mod tests {
                 migrated.contains("BC_SHORT_TMP"),
                 "{config_file} must migrate an existing managed hygiene block: {migrated}"
             );
+            assert_eq!(migrated.matches(PLUGIN_STATE_BULLET).count(), 1);
             assert!(migrated.starts_with(prefix), "{config_file}: {migrated}");
             assert!(migrated.ends_with(suffix), "{config_file}: {migrated}");
             assert_eq!(
