@@ -728,6 +728,8 @@ mod cli_launch_tests {
         for profile in [
             serde_json::json!({ "base_command_override": "/bin/sh -c 'exec claude'" }),
             serde_json::json!({ "base_command_override": "/bin/rbash -lc 'claude'" }),
+            serde_json::json!({ "base_command_override": "busybox sh -lc 'claude'" }),
+            serde_json::json!({ "base_command_override": "env /bin/busybox ash -lc 'claude'" }),
             serde_json::json!({ "base_command_override": "env /bin/bash -lc 'exec claude'" }),
             serde_json::json!({ "base_command_override": "env -i -u sh -C /work -- PATH=/bin /bin/bash -lc 'claude'" }),
             serde_json::json!({ "base_command_override": "env -S 'sh -c claude'" }),
@@ -758,6 +760,24 @@ mod cli_launch_tests {
         ] {
             let result = claude_from(profile).build_command_builder();
             assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn headless_profiles_accept_attached_short_option_values() {
+        for args in [
+            "-n'Examples: --resume'",
+            "-pn'Examples: --resume'",
+            "-d'Examples: --resume'",
+            "-w'Examples: --resume'",
+        ] {
+            for profile in [
+                serde_json::json!({ "base_command_override": format!("claude {args}") }),
+                serde_json::json!({ "additional_params": [args] }),
+            ] {
+                let result = claude_from(profile).build_command_builder();
+                assert!(result.is_ok(), "{args}: {result:?}");
+            }
         }
     }
 

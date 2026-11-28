@@ -218,8 +218,13 @@ fn executable_name(program: &str) -> &str {
 
 fn profile_executable(mut parts: &[String]) -> Result<(&str, &[String]), CommandBuildError> {
     while let Some((program, args)) = parts.split_first() {
-        if executable_name(program) != "env" {
-            return Ok((program, args));
+        match executable_name(program) {
+            "busybox" => {
+                parts = args;
+                continue;
+            }
+            "env" => {}
+            _ => return Ok((program, args)),
         }
         let mut args = args;
         while let Some((flag, rest)) = args.split_first() {
@@ -291,17 +296,17 @@ fn claude_long_selector(flag: &str) -> Option<&'static str> {
     .find(|selector| *selector == flag)
 }
 
+fn claude_short_option(arg: &str) -> Option<&str> {
+    arg.strip_prefix('-')
+        .map(|short| short.trim_start_matches(['p', 'h', 'v']))
+}
+
 fn claude_short_selector(arg: &str) -> Option<&'static str> {
-    let short = arg.strip_prefix('-')?;
-    for ch in short.chars() {
-        match ch {
-            'r' => return Some("-r"),
-            'c' => return Some("-c"),
-            'p' | 'h' | 'v' => {}
-            _ => break,
-        }
+    match claude_short_option(arg)?.chars().next()? {
+        'r' => Some("-r"),
+        'c' => Some("-c"),
+        _ => None,
     }
-    None
 }
 
 fn contains_claude_selector(arg: &str) -> bool {
@@ -382,14 +387,21 @@ fn validate_claude_args(args: &[String], shell: bool) -> Result<(), CommandBuild
         if let Some(selector) = claude_short_selector(arg) {
             return Err(CommandBuildError::ClaudeSessionSelector(selector));
         }
-        let short_name = flag
-            .strip_prefix('-')
-            .is_some_and(|short| short.trim_start_matches(['p', 'h', 'v']) == "n");
+        if !shell {
+            match claude_short_option(arg) {
+                Some("n") => {
+                    args.next();
+                    continue;
+                }
+                Some(short) if short.starts_with(['n', 'd', 'w']) => continue,
+                _ => {}
+            }
+        }
         if !shell && claude_variadic_option(flag) {
             while args.next_if(|value| !value.starts_with('-')).is_some() {}
             continue;
         }
-        if !shell && (short_name || claude_option_requires_value(flag)) {
+        if !shell && claude_option_requires_value(flag) {
             if !inline_value {
                 args.next();
             }
