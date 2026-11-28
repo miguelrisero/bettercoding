@@ -1314,6 +1314,23 @@ impl LocalContainerService {
         short_tmp: Option<&Path>,
         create_missing: bool,
     ) -> Result<(), ContainerError> {
+        Self::create_workspace_config_files_with_reservation(
+            workspace_dir,
+            repos,
+            short_tmp,
+            create_missing,
+            Self::reserve_workspace_config_space,
+        )
+        .await
+    }
+
+    async fn create_workspace_config_files_with_reservation(
+        workspace_dir: &Path,
+        repos: &[Repo],
+        short_tmp: Option<&Path>,
+        create_missing: bool,
+        reserve: impl Fn(&std::fs::File, usize) -> std::io::Result<()>,
+    ) -> Result<(), ContainerError> {
         const CONFIG_FILES: [&str; 2] = ["CLAUDE.md", "AGENTS.md"];
 
         if create_missing
@@ -1405,12 +1422,7 @@ impl LocalContainerService {
                 sections.join("\n\n")
             };
 
-            Self::write_workspace_config(
-                &mut file,
-                &workspace_config_path,
-                &content,
-                Self::reserve_workspace_config_space,
-            )?;
+            Self::write_workspace_config(&mut file, &workspace_config_path, &content, &reserve)?;
         }
 
         Ok(())
@@ -1425,8 +1437,14 @@ impl LocalContainerService {
         use std::io::{Seek, Write};
 
         if let Err(error) = reserve(file, content.len()) {
-            tracing::warn!(path = %path.display(), %error, "Cannot reserve space for workspace instruction file");
-            return Ok(());
+            #[cfg(target_os = "linux")]
+            let unsupported = matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS));
+            #[cfg(not(target_os = "linux"))]
+            let unsupported = false;
+            if !unsupported {
+                tracing::warn!(path = %path.display(), %error, "Cannot reserve space for workspace instruction file");
+                return Ok(());
+            }
         }
         file.rewind()?;
         file.write_all(content.as_bytes())?;
@@ -2342,6 +2360,39 @@ mod tests {
         .unwrap();
         let content = std::fs::read(&path).unwrap();
         assert_eq!(content, existing, "{content:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_config_files_write_when_reservation_is_unsupported() {
+        let hygiene = LocalContainerService::workspace_hygiene_block(None);
+        let prefix = "User instructions.\r\n\n";
+        let previous = previous_hygiene_fixture("the path in `BC_SHORT_TMP`");
+        for errno in [libc::EOPNOTSUPP, libc::ENOSYS] {
+            let dir = TempDir::new().unwrap();
+            let claude = dir.path().join("CLAUDE.md");
+            let agents = dir.path().join("AGENTS.md");
+            std::fs::write(&claude, format!("{prefix}{previous}")).unwrap();
+
+            LocalContainerService::create_workspace_config_files_with_reservation(
+                dir.path(),
+                &[],
+                None,
+                true,
+                |_, _| Err(std::io::Error::from_raw_os_error(errno)),
+            )
+            .await
+            .unwrap();
+
+            let content = std::fs::read_to_string(&claude).unwrap();
+            assert_eq!(
+                content,
+                format!("{prefix}{hygiene}"),
+                "CLAUDE.md ({errno}): {content}"
+            );
+            let content = std::fs::read_to_string(&agents).unwrap();
+            assert_eq!(content, hygiene, "AGENTS.md ({errno}): {content}");
+        }
     }
 
     #[test]
