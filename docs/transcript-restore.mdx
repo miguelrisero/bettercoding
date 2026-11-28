@@ -1,0 +1,94 @@
+---
+title: 'Claude transcript restore'
+description: 'Linux file and lock rules for restoring and compressing Claude transcripts.'
+---
+
+## Conversation lock
+
+Resolve the Claude child's effective `CLAUDE_CONFIG_DIR` or use `$HOME/.claude`.
+Resolve a relative `CLAUDE_CONFIG_DIR` from the child's working directory.
+Canonicalise `projects` so config aliases use the same lock.
+An absent store has no transcript to restore.
+
+Use `<canonical-projects>/.bettercoding-locks/<uuid>.lock` with a canonical lowercase UUID.
+Require the lock directory to have the transcript owner's UID and mode `0700`.
+Require the lock file to be a regular file with that UID, one link, and mode `0600`.
+Create a missing lock with `O_CREAT | O_EXCL | O_NOFOLLOW`.
+Open an existing lock with `O_NOFOLLOW`.
+Use `O_CLOEXEC` on the lock descriptor.
+Take `flock(LOCK_EX | LOCK_NB)` before examining transcript files.
+Check that the path still names the locked inode.
+Keep the lock file in place after you release it.
+A busy lock error lists the holder PIDs from `/proc/locks` by device and inode, when available.
+
+Under the lock, use the inventory path as a hint, then try the working directory's Claude project name.
+Scan the immediate project directories for the exact UUID, even when the hint matches.
+Refuse duplicate UUIDs and inventory hints that identify a different store.
+
+## Recovery record
+
+Store `<uuid>.jsonl.zst.meta` beside `<uuid>.jsonl.zst` in the project directory.
+Write UTF-8 text with a maximum size of 4096 bytes.
+Write one `key=value` per line with a final newline.
+Include each key once.
+
+| Key | Value |
+| --- | --- |
+| `version` | `1` |
+| `native_id` | The canonical lowercase UUID in the file name |
+| `sha256` | The SHA-256 of the source bytes as 64 lowercase hexadecimal digits |
+| `bytes` | The source size as an unsigned decimal integer |
+| `uid` | The source owner's UID as an unsigned decimal integer |
+| `gid` | The source group's GID as an unsigned decimal integer |
+| `mode` | The source mode as four octal digits |
+| `mtime_ns` | The source modification time in nanoseconds since the Unix epoch as a signed decimal integer |
+
+Require regular files with one link and the transcript owner's UID.
+Disallow special mode bits and write access for the group or other users.
+
+## File states
+
+| Transcript | Recovery files | Resume result |
+| --- | --- | --- |
+| Absent | Neither | Keep the lock and leave transcript files untouched. |
+| Absent | One | Refuse and keep the recovery file. |
+| Absent | Both | Verify and restore the transcript. |
+| Safe | Neither | Use the transcript. |
+| Safe | One | Use the transcript, warn, and remove the orphan under the lock. |
+| Safe | Both | Use the transcript only when its first `bytes` bytes match `sha256`. Keep all three files. |
+
+Refuse a short or divergent transcript beside a complete recovery pair.
+Use the decoder only when restoring a transcript from an archive.
+
+## Restore order
+
+1. Open and verify the recovery files through the project directory descriptor.
+2. Feed the open archive to `zstd -q -t` on standard input.
+3. Rewind the archive.
+4. Decode with `zstd -q -d -c` into an anonymous `O_TMPFILE` in the project directory.
+5. Verify the decoder exit status, size, and SHA-256.
+6. Apply the recorded UID, GID, mode, and nanosecond modification time.
+7. Verify that the recorded metadata matches the file.
+8. Sync the file.
+9. Publish with `linkat` through `/proc/self/fd/N` and `AT_SYMLINK_FOLLOW`.
+10. Refuse publication on `EEXIST` and preserve the destination.
+11. Sync the directory before removing any recovery file.
+12. Remove the archive.
+13. Remove the record.
+14. Sync the directory again.
+
+Keep the recovery files on verification or publication failure.
+Warn on cleanup failure after durable publication.
+Keep the verified transcript and any remaining recovery file.
+
+## Compression worker
+
+Run the worker as the transcript owner's UID.
+Acquire the conversation lock with the same rules as restore.
+Keep the lock until source removal completes.
+Publish both recovery files durably before you remove the source.
+
+Skip a busy lock and the newest `.jsonl` in each project directory.
+Skip a live process, an open handle, a running execution record, an active pane binding, or an unknown state.
+Include direct CLI sessions and in-CLI session selection only when they share the conversation lock.
+Keep live compression disabled until it has separate owner approval.

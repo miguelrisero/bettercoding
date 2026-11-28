@@ -5,6 +5,8 @@ use directories::ProjectDirs;
 pub mod approvals;
 pub mod assets;
 pub mod browser;
+#[cfg(target_os = "linux")]
+pub mod claude_transcript_restore;
 pub mod command_ext;
 pub mod diff;
 pub mod env;
