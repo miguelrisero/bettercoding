@@ -1331,7 +1331,7 @@ impl LocalContainerService {
         for config_file in CONFIG_FILES {
             let workspace_config_path = workspace_dir.join(config_file);
 
-            use std::io::{Read, Seek, Write};
+            use std::io::Read;
             let mut options = std::fs::OpenOptions::new();
             options.read(true).write(true);
             #[cfg(unix)]
@@ -1366,49 +1366,90 @@ impl LocalContainerService {
                 }
             }
             let mut existing = String::new();
-            file.read_to_string(&mut existing)?;
-
-            if existing.contains(Self::HYGIENE_MARKER) {
-                for block in &migratable {
-                    if let Some((before, after)) = existing.split_once(block.as_str()) {
-                        // Preserve every byte outside the exact application-owned text.
-                        let migrated = format!("{before}{hygiene}{after}");
-                        file.rewind()?;
-                        file.write_all(migrated.as_bytes())?;
-                        file.set_len(migrated.len() as u64)?;
-                        break;
-                    }
-                }
+            if let Err(error) = file.read_to_string(&mut existing) {
+                tracing::warn!(path = %workspace_config_path.display(), %error, "Cannot read workspace instruction file");
                 continue;
             }
 
-            let mut sections = Vec::new();
-
-            if existing.is_empty() {
-                let mut import_lines = Vec::new();
-                for repo in repos {
-                    let repo_config_path = workspace_dir.join(&repo.name).join(config_file);
-                    if repo_config_path.exists() {
-                        import_lines.push(format!("@{}/{}", repo.name, config_file));
-                    }
-                }
-                if !import_lines.is_empty() {
-                    sections.push(import_lines.join("\n"));
-                }
+            let content = if existing.contains(Self::HYGIENE_MARKER) {
+                let migratable = if existing.contains(Self::HYGIENE_END.trim_end()) {
+                    &migratable[..1]
+                } else {
+                    &migratable[..]
+                };
+                let Some((before, after)) = migratable
+                    .iter()
+                    .find_map(|block| existing.split_once(block.as_str()))
+                else {
+                    continue;
+                };
+                // Preserve every byte outside the exact application-owned text.
+                format!("{before}{hygiene}{after}")
             } else {
-                sections.push(existing.clone());
-            }
+                let mut sections = Vec::new();
+                if existing.is_empty() {
+                    let mut import_lines = Vec::new();
+                    for repo in repos {
+                        let repo_config_path = workspace_dir.join(&repo.name).join(config_file);
+                        if repo_config_path.exists() {
+                            import_lines.push(format!("@{}/{}", repo.name, config_file));
+                        }
+                    }
+                    if !import_lines.is_empty() {
+                        sections.push(import_lines.join("\n"));
+                    }
+                } else {
+                    sections.push(existing);
+                }
+                sections.push(hygiene.clone());
+                sections.join("\n\n")
+            };
 
-            sections.push(hygiene.clone());
-            let content = sections.join("\n\n");
-
-            file.rewind()?;
-            file.write_all(content.as_bytes())?;
-            file.set_len(content.len() as u64)?;
-
-            tracing::info!("Wrote workspace {}", config_file);
+            Self::write_workspace_config(
+                &mut file,
+                &workspace_config_path,
+                &content,
+                Self::reserve_workspace_config_space,
+            )?;
         }
 
+        Ok(())
+    }
+
+    fn write_workspace_config(
+        file: &mut std::fs::File,
+        path: &Path,
+        content: &str,
+        reserve: impl FnOnce(&std::fs::File, usize) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use std::io::{Seek, Write};
+
+        if let Err(error) = reserve(file, content.len()) {
+            tracing::warn!(path = %path.display(), %error, "Cannot reserve space for workspace instruction file");
+            return Ok(());
+        }
+        file.rewind()?;
+        file.write_all(content.as_bytes())?;
+        file.set_len(content.len() as u64)?;
+        tracing::info!(path = %path.display(), "Wrote workspace instruction file");
+        Ok(())
+    }
+
+    // shortcut: space is reserved on Linux only; add a platform reservation if a macOS or Windows host runs the start-up rewrite.
+    fn reserve_workspace_config_space(file: &std::fs::File, len: usize) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+
+            let len = libc::off_t::try_from(len).map_err(std::io::Error::other)?;
+            // SAFETY: The open file owns the descriptor for the duration of the call.
+            let error = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, len) };
+            if error != 0 {
+                return Err(std::io::Error::from_raw_os_error(error));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (file, len);
         Ok(())
     }
 
@@ -2137,21 +2178,32 @@ mod tests {
 
         // Every agent that reads parent-directory project instructions gets the
         // rules, and the directory they point at exists before the agent starts.
-        assert!(root.join(".scratch").is_dir());
+        assert!(root.join(".scratch").is_dir(), "{}", root.display());
         let claude = std::fs::read_to_string(root.join("CLAUDE.md")).unwrap();
         let agents = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
         for content in [&claude, &agents] {
-            assert!(content.contains("## Workspace file hygiene"), "{content}");
+            assert_eq!(
+                content.matches("## Workspace file hygiene").count(),
+                1,
+                "{content}"
+            );
             assert!(content.contains("`.scratch/`"), "{content}");
+            assert_eq!(content.matches(PLUGIN_STATE_BULLET).count(), 1, "{content}");
+            assert!(
+                !content.contains("- Keep files inside this directory, except for the managed short temporary directory below.")
+                    && !content.contains("- Use only the managed short temporary directory as an outside-workspace exception."),
+                "{content}"
+            );
         }
 
         // Workspace restore runs this again; the block must not accumulate.
         LocalContainerService::create_workspace_config_files(root, &[], None, true)
             .await
             .unwrap();
-        let again = std::fs::read_to_string(root.join("CLAUDE.md")).unwrap();
-        assert_eq!(again, claude);
-        assert_eq!(again.matches("## Workspace file hygiene").count(), 1);
+        for (config_file, expected) in [("CLAUDE.md", claude), ("AGENTS.md", agents)] {
+            let content = std::fs::read_to_string(root.join(config_file)).unwrap();
+            assert_eq!(content, expected, "{config_file}: {content}");
+        }
 
         // A file that already has content keeps it and gains the block.
         std::fs::write(root.join("AGENTS.md"), "@repo/AGENTS.md\n").unwrap();
@@ -2164,23 +2216,6 @@ mod tests {
     }
 
     const PLUGIN_STATE_BULLET: &str = "- A plugin may keep its own state under `${XDG_STATE_HOME:-$HOME/.local/state}/<plugin>/`. Write there only through that plugin's documented route.";
-
-    #[tokio::test]
-    async fn workspace_config_files_include_plugin_state_once() {
-        let dir = TempDir::new().unwrap();
-        LocalContainerService::create_workspace_config_files(dir.path(), &[], None, true)
-            .await
-            .unwrap();
-
-        for config_file in ["CLAUDE.md", "AGENTS.md"] {
-            let content = std::fs::read_to_string(dir.path().join(config_file)).unwrap();
-            assert_eq!(content.matches(PLUGIN_STATE_BULLET).count(), 1);
-            assert!(
-                !content.contains("- Keep files inside this directory, except for the managed short temporary directory below.")
-                    && !content.contains("- Use only the managed short temporary directory as an outside-workspace exception.")
-            );
-        }
-    }
 
     fn previous_hygiene_fixture(location: &str) -> String {
         format!(
@@ -2209,7 +2244,7 @@ mod tests {
     #[tokio::test]
     async fn workspace_config_files_migrate_previous_hygiene_during_reconciliation() {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("CLAUDE.md");
+        let paths = [dir.path().join("CLAUDE.md"), dir.path().join("AGENTS.md")];
         let short_path = dir.path().join("private-short");
         let short_location = format!("`{}`", short_path.display());
         let prefix = "@repo/CLAUDE.md\r\n\r\nUser instructions.  \r\n\n";
@@ -2221,7 +2256,10 @@ mod tests {
             (Some(short_path.as_path()), short_location.as_str()),
         ] {
             let previous = previous_hygiene_fixture(location);
-            std::fs::write(&path, format!("{prefix}{previous}{suffix}")).unwrap();
+            let existing = format!("{prefix}{previous}{suffix}");
+            for path in &paths {
+                std::fs::write(path, &existing).unwrap();
+            }
             let body = previous.strip_suffix(closing).unwrap()
                 .replace(
                     "- Keep files inside this directory, except for the managed short temporary directory below.",
@@ -2242,8 +2280,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
-                assert!(!dir.path().join("AGENTS.md").exists());
+                for path in &paths {
+                    let content = std::fs::read_to_string(path).unwrap();
+                    assert_eq!(content, expected, "{}: {content}", path.display());
+                }
             }
         }
     }
@@ -2265,7 +2305,63 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), existing.as_bytes());
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content, existing, "{content}");
+    }
+
+    #[test]
+    fn workspace_config_files_preserve_bytes_when_reservation_fails() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("CLAUDE.md");
+        let existing = b"Keep these bytes exactly.  \r\n";
+        std::fs::write(&path, existing).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let replacement = "This longer replacement must stay out of the file.\n";
+        let mut reserved = false;
+
+        LocalContainerService::write_workspace_config(&mut file, &path, replacement, |_, len| {
+            let content = std::fs::read(&path).unwrap();
+            assert_eq!(len, replacement.len(), "{replacement}");
+            assert_eq!(content, existing, "{content:?}");
+            reserved = true;
+            Err(std::io::Error::other("reservation failed"))
+        })
+        .unwrap();
+
+        let content = std::fs::read(&path).unwrap();
+        assert!(reserved, "{content:?}");
+        assert_eq!(content, existing, "{content:?}");
+    }
+
+    #[tokio::test]
+    async fn workspace_config_files_skip_invalid_utf8_and_migrate_other_file() {
+        let dir = TempDir::new().unwrap();
+        let claude = dir.path().join("CLAUDE.md");
+        let agents = dir.path().join("AGENTS.md");
+        let invalid = b"Keep these bytes: \xE9\n";
+        std::fs::write(&claude, invalid).unwrap();
+        std::fs::write(
+            &agents,
+            previous_hygiene_fixture("the path in `BC_SHORT_TMP`"),
+        )
+        .unwrap();
+
+        LocalContainerService::create_workspace_config_files(dir.path(), &[], None, false)
+            .await
+            .unwrap();
+
+        let content = std::fs::read(&claude).unwrap();
+        assert_eq!(content, invalid, "CLAUDE.md: {content:?}");
+        let content = std::fs::read_to_string(&agents).unwrap();
+        assert_eq!(
+            content.matches(PLUGIN_STATE_BULLET).count(),
+            1,
+            "AGENTS.md: {content}"
+        );
     }
 
     #[tokio::test]
@@ -2289,59 +2385,68 @@ mod tests {
         }
     }
 
+    const LEGACY_HYGIENE_FIXTURE: &str = concat!(
+        "<!-- bettercoding:workspace-hygiene -->\n",
+        "## Workspace file hygiene\n\n",
+        "This directory is a disposable workspace. It is deleted whole when the ",
+        "workspace is cleaned up, and nothing outside it is ever deleted.\n\n",
+        "- Keep every file you create inside this directory.\n",
+        "- Put scratch work in `.scratch/`: plans, notes, logs, reports, downloads, ",
+        "screenshots, one-off scripts, analysis output. It sits outside every repo ",
+        "checkout, so it never appears in `git status` and never lands in a commit.\n",
+        "- Do not write outside this directory. Files left in `/tmp`, `/var/tmp`, ",
+        "`$HOME`, `$HOME/.cache` or any parent of this directory survive cleanup as ",
+        "orphans nobody finds again. If a tool needs a temp path, point it at ",
+        "`.scratch/`.\n",
+        "- Do not park scratch files in a repo checkout. A repo directory is for the ",
+        "changes the task actually asks for.\n",
+        "- Create any extra git worktree inside this directory too, not beside it.\n",
+    );
+
+    #[tokio::test]
+    async fn workspace_config_files_preserve_bounded_legacy_text_with_custom_bullet() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("CLAUDE.md");
+        let existing = format!(
+            "{LEGACY_HYGIENE_FIXTURE}- Keep this custom bullet.\n<!-- /bettercoding:workspace-hygiene -->"
+        );
+        std::fs::write(&path, &existing).unwrap();
+
+        LocalContainerService::create_workspace_config_files(dir.path(), &[], None, false)
+            .await
+            .unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content, existing, "{content}");
+    }
+
     #[tokio::test]
     async fn workspace_config_files_migrate_managed_hygiene_preserving_user_content() {
         let dir = TempDir::new().unwrap();
         let prefix = "@repo/CLAUDE.md\n\nUser instructions before the managed block.  \n\n";
         let suffix = "\n\n## User instructions\n\nKeep this user-owned suffix.  \n";
-        let legacy_hygiene = concat!(
-            "<!-- bettercoding:workspace-hygiene -->\n",
-            "## Workspace file hygiene\n\n",
-            "This directory is a disposable workspace. It is deleted whole when the ",
-            "workspace is cleaned up, and nothing outside it is ever deleted.\n\n",
-            "- Keep every file you create inside this directory.\n",
-            "- Put scratch work in `.scratch/`: plans, notes, logs, reports, downloads, ",
-            "screenshots, one-off scripts, analysis output. It sits outside every repo ",
-            "checkout, so it never appears in `git status` and never lands in a commit.\n",
-            "- Do not write outside this directory. Files left in `/tmp`, `/var/tmp`, ",
-            "`$HOME`, `$HOME/.cache` or any parent of this directory survive cleanup as ",
-            "orphans nobody finds again. If a tool needs a temp path, point it at ",
-            "`.scratch/`.\n",
-            "- Do not park scratch files in a repo checkout. A repo directory is for the ",
-            "changes the task actually asks for.\n",
-            "- Create any extra git worktree inside this directory too, not beside it.\n",
-        );
-        let existing = format!("{prefix}{legacy_hygiene}{suffix}");
+        let existing = format!("{prefix}{LEGACY_HYGIENE_FIXTURE}{suffix}");
         for config_file in ["CLAUDE.md", "AGENTS.md"] {
             std::fs::write(dir.path().join(config_file), &existing).unwrap();
         }
 
-        LocalContainerService::create_workspace_config_files(dir.path(), &[], None, true)
-            .await
-            .unwrap();
-
-        for config_file in ["CLAUDE.md", "AGENTS.md"] {
-            let path = dir.path().join(config_file);
-            let migrated = std::fs::read_to_string(&path).unwrap();
-            assert!(
-                migrated.contains("BC_SHORT_TMP"),
-                "{config_file} must migrate an existing managed hygiene block: {migrated}"
-            );
-            assert_eq!(migrated.matches(PLUGIN_STATE_BULLET).count(), 1);
-            assert!(migrated.starts_with(prefix), "{config_file}: {migrated}");
-            assert!(migrated.ends_with(suffix), "{config_file}: {migrated}");
-            assert_eq!(
-                migrated
-                    .matches("<!-- bettercoding:workspace-hygiene -->")
-                    .count(),
-                1,
-                "{config_file} must retain exactly one managed block"
-            );
-
+        let expected = format!(
+            "{prefix}{}{suffix}",
+            LocalContainerService::workspace_hygiene_block(None)
+        );
+        for _ in 0..2 {
             LocalContainerService::create_workspace_config_files(dir.path(), &[], None, true)
                 .await
                 .unwrap();
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), migrated);
+            for config_file in ["CLAUDE.md", "AGENTS.md"] {
+                let content = std::fs::read_to_string(dir.path().join(config_file)).unwrap();
+                assert_eq!(content, expected, "{config_file}: {content}");
+                assert_eq!(
+                    content.matches(PLUGIN_STATE_BULLET).count(),
+                    1,
+                    "{config_file}: {content}"
+                );
+            }
         }
     }
 
