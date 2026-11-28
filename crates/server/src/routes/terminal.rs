@@ -33,12 +33,12 @@ use executors::{
     profile::{ExecutorConfig, ExecutorConfigs},
 };
 use local_deployment::pty::{
-    CLI_AGENT_PROGRAMS, CLI_PROMPT_PARKED_NOTICE, CliPromptDelivery, CliPromptRouting,
-    CliSendResult, PtyCommand, capture_cli_pane, cli_pane_agent_running_at, cli_prompt_file_exists,
-    cli_tmux_available, cli_tmux_session_exists_checked, cli_tmux_session_name,
-    cli_tmux_target_exists, kill_cli_tmux_session, locate_cli_tmux_target, remove_cli_prompt_file,
-    remove_cli_resume_ready_file, route_followup_prompt, route_initial_prompt,
-    send_cli_keys_to_live_agent,
+    CLI_AGENT_PROGRAMS, CLI_PROMPT_PARKED_NOTICE, ClaudeResumeAttempt, CliPromptDelivery,
+    CliPromptRouting, CliSendResult, PtyCommand, capture_cli_pane, cli_pane_agent_running_at,
+    cli_prompt_file_exists, cli_tmux_available, cli_tmux_session_exists_checked,
+    cli_tmux_session_name, cli_tmux_target_exists, kill_cli_tmux_session, locate_cli_tmux_target,
+    remove_cli_prompt_file, remove_cli_resume_ready_file, route_followup_prompt,
+    route_initial_prompt, send_cli_keys_to_live_agent,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -763,6 +763,25 @@ struct CliAttach {
     registration: Option<CliLaunchRegistration>,
 }
 
+pub(super) fn claude_resume_attempt(
+    deployment: &DeploymentImpl,
+    spec: &CliLaunchSpec,
+    native_id: Option<&str>,
+) -> Result<Option<ClaudeResumeAttempt>, local_deployment::pty::PtyError> {
+    static DECODER: std::sync::LazyLock<Option<PathBuf>> =
+        std::sync::LazyLock::new(|| which::which("zstd").ok().filter(|path| path.is_absolute()));
+    if !cfg!(target_os = "linux") || spec.program != "claude" || native_id.is_none() {
+        return Ok(None);
+    }
+    ClaudeResumeAttempt::new(
+        deployment.pty(),
+        spec,
+        native_id,
+        deployment.db().pool.connect_options().get_filename(),
+        DECODER.clone(),
+    )
+}
+
 /// Resolve a CLI attach: the session, directory and agent launch, whether this
 /// attach launches a fresh pane, and the parked prompt it carries. Shared by
 /// the terminal WebSocket and the headless launch.
@@ -773,7 +792,8 @@ async fn spawn_cli_terminal(
     requested_session_id: Option<Uuid>,
     connect_hidden: bool,
     dimensions: (u16, u16),
-) -> Result<SpawnedTerminal, ApiError> {
+    background: bool,
+) -> Result<(SpawnedTerminal, bool), ApiError> {
     let _guard = super::cli_agent::cli_lifecycle_lock(workspace.id)
         .lock_owned()
         .await;
@@ -811,6 +831,29 @@ async fn spawn_cli_terminal(
             reservation.is_none(),
         )
         .await?;
+        let (pending, claude_resume_expected) = match &attach.command {
+            PtyCommand::TmuxCli {
+                busy_wait_for_resume,
+                resume_session_id,
+                spec,
+                ..
+            } if cfg!(target_os = "linux") && spec.program == "claude" => (
+                *busy_wait_for_resume,
+                *busy_wait_for_resume || resume_session_id.is_some(),
+            ),
+            _ => (false, false),
+        };
+        if background
+            && reservation.is_none()
+            && claude_resume_expected
+            && local_deployment::cli_activity::probe_workspace_agent(workspace.id, "claude").await
+                != local_deployment::cli_activity::AgentPresence::Alive
+        {
+            return Err(ApiError::Conflict(
+                "Claude resume has not confirmed an agent in the pane. Use Restart to retry."
+                    .into(),
+            ));
+        }
         let spawned = spawn_terminal(
             deployment,
             attach.working_dir,
@@ -830,14 +873,21 @@ async fn spawn_cli_terminal(
             let _ = deployment.pty().close_session(spawned.session_id).await;
             return Err(ApiError::Pty(error));
         }
-        Ok(spawned)
+        let launched = reservation.is_some();
+        if background && launched && pending {
+            let _ = deployment.pty().close_session(spawned.session_id).await;
+            return Err(ApiError::Conflict(
+                "Claude resume is waiting for the headless run".into(),
+            ));
+        }
+        Ok((spawned, launched))
     }
     .await;
     if let Some(reservation) = reservation
         && let Err(error) =
             WorkspaceSpawnReservation::release(pool, workspace.id, &reservation.fence).await
     {
-        if let Ok(spawned) = &result {
+        if let Ok((spawned, _)) = &result {
             let _ = deployment.pty().close_session(spawned.session_id).await;
         }
         return Err(error.into());
@@ -1097,12 +1147,19 @@ async fn prepare_cli_attach(
         }
     }
 
+    let claude_resume = if cli_launch_registration.is_some() {
+        claude_resume_attempt(deployment, &spec, resume_session_id.as_deref())
+            .map_err(|error| ApiError::Conflict(error.to_string()))?
+    } else {
+        None
+    };
     Ok(CliAttach {
         working_dir: dir,
         command: PtyCommand::TmuxCli {
             workspace_id: workspace.id,
             attach_only,
             resume_session_id,
+            claude_resume,
             busy_wait_for_resume: executor_active,
             initial_prompt: baked_prompt,
             deferred_prompt_pending,
@@ -1183,17 +1240,17 @@ async fn terminal_ws(
                     .await
                     .map_err(ApiError::Conflict)
             }
-            None => {
-                spawn_cli_terminal(
-                    &deployment,
-                    &attempt,
-                    &base_dir,
-                    query.session_id,
-                    query.hidden,
-                    dimensions,
-                )
-                .await
-            }
+            None => spawn_cli_terminal(
+                &deployment,
+                &attempt,
+                &base_dir,
+                query.session_id,
+                query.hidden,
+                dimensions,
+                false,
+            )
+            .await
+            .map(|(spawned, _)| spawned),
         };
         match spawned {
             Ok(spawned) => handle_terminal_ws(socket, deployment, spawned).await,
@@ -1259,9 +1316,18 @@ async fn spawn_terminal(
     // FIX 4 tripwire label: the pty session name, captured before `command` is
     // moved into `create_session`. For CLI mode this is the `bc_<uuid>` name,
     // so the bytes line up with tmux logs.
-    let tripwire_session = match &command {
-        PtyCommand::TmuxCli { workspace_id, .. } => cli_tmux_session_name(*workspace_id),
-        PtyCommand::Shell => "shell".to_string(),
+    let (tripwire_session, resume) = match &command {
+        PtyCommand::TmuxCli {
+            workspace_id,
+            claude_resume,
+            ..
+        } => (
+            cli_tmux_session_name(*workspace_id),
+            claude_resume
+                .clone()
+                .map(|attempt| (*workspace_id, attempt)),
+        ),
+        PtyCommand::Shell => ("shell".to_string(), None),
     };
 
     let (session_id, output_rx) = match deployment
@@ -1281,6 +1347,13 @@ async fn spawn_terminal(
             return Err(e.to_string());
         }
     };
+
+    if let Some((workspace_id, attempt)) = resume
+        && let Err(error) = attempt.wait(workspace_id, None).await
+    {
+        let _ = deployment.pty().close_session(session_id).await;
+        return Err(error.to_string());
+    }
 
     if let Some(registration) = cli_launch_registration {
         let registered = match wait_for_cli_session(registration.workspace_id).await {
@@ -1918,21 +1991,20 @@ async fn launch_cli_agent(
         .await?
         .ok_or_else(|| ApiError::BadRequest("Workspace not found".to_string()))?;
     let base_dir = workspace_dir(&workspace)?;
-    let already_up = cli_tmux_session_exists_checked(workspace_id).await?;
-
-    let spawned = spawn_cli_terminal(
+    let (spawned, launched) = spawn_cli_terminal(
         &deployment,
         &workspace,
         &base_dir,
         None,
         false,
         (HEADLESS_COLS, HEADLESS_ROWS),
+        true,
     )
     .await?;
     let _ = deployment.pty().close_session(spawned.session_id).await;
 
     Ok(Json(ApiResponse::success(LaunchCliAgentResponse {
-        launched: !already_up,
+        launched,
     })))
 }
 

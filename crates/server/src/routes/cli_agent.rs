@@ -296,7 +296,11 @@ async fn restart_agent(
         context.workspace_name.as_deref(),
     )
     .await?;
-    let bootstrap = cli_restart_bootstrap(&spec, context.resume_session_id.as_deref());
+    let resume =
+        terminal::claude_resume_attempt(&deployment, &spec, context.resume_session_id.as_deref())
+            .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+    let bootstrap =
+        cli_restart_bootstrap(&spec, context.resume_session_id.as_deref(), resume.as_ref());
     // Surface the tmux failure verbatim rather than letting `?` fold it into
     // `ApiError::Pty(_)`, which renders as a bare "An internal error occurred"
     // with the cause dropped. A failed respawn is an operational condition the
@@ -304,7 +308,7 @@ async fn restart_agent(
     // "no server running" — and hiding it turns a one-line diagnosis into a
     // log dig. 502 rather than 500: the failing dependency is the tmux server
     // we shell out to, not this handler.
-    respawn_cli_tmux_pane(
+    let pane_id = respawn_cli_tmux_pane(
         workspace_id,
         &claim,
         &context.program,
@@ -313,6 +317,12 @@ async fn restart_agent(
     )
     .await
     .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+    if let Some(attempt) = resume {
+        attempt
+            .wait(workspace_id, Some(pane_id))
+            .await
+            .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+    }
     if let Some(binding) =
         CliPaneBinding::find_active_for_workspace(&deployment.db().pool, workspace_id).await?
     {

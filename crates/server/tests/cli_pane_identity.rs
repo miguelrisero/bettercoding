@@ -3,8 +3,8 @@
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
-    path::Path,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
 };
 
 use axum::{
@@ -33,50 +33,101 @@ impl Drop for ScratchSocket {
     }
 }
 
-#[tokio::test]
-async fn pane_identity_survives_side_tasks_respawn_recreation_and_explicit_switch() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("fixture");
-    fs::create_dir(&root).unwrap();
-    let neighbor = temp.path().join("neighbor");
+#[test]
+fn pane_identity_survives_side_tasks_respawn_recreation_and_explicit_switch() {
+    const FIXTURE: &str = "BC_PANE_IDENTITY_TEST_FIXTURE";
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(pane_identity_in_scratch(Path::new(&root)));
+        return;
+    }
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap();
+    let temp = tempfile::tempdir_in(scratch).unwrap();
+    let root = temp.path();
+    for name in ["home", "worktrees", "bin", "tmp", "data"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pane_identity_survives_side_tasks_respawn_recreation_and_explicit_switch",
+            "--nocapture",
+        ])
+        .env(FIXTURE, root)
+        .env("HOME", root.join("home"))
+        .env("CLAUDE_CONFIG_DIR", root.join("claude config"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("SHELL", "/bin/sh")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("BC_DATA_DIR", root.join("data"))
+        .env("BC_WORKTREE_BASE", root.join("worktrees"))
+        .env(
+            "BC_CLI_TMUX_SOCKET",
+            format!("bc-identity-{}", Uuid::new_v4().simple()),
+        )
+        .env("DISABLE_CLI_TRANSCRIPT_INGEST", "1")
+        .env("DISABLE_CLI_SESSION_REAP", "1")
+        .env_remove("BC_SHARED_API_BASE")
+        .env_remove("BC_SHARED_RELAY_API_BASE")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+async fn pane_identity_in_scratch(root: &Path) {
+    let neighbor = root.join("neighbor");
     fs::create_dir(&neighbor).unwrap();
     fs::write(neighbor.join("keep"), "another test's workspace").unwrap();
-    let socket = ScratchSocket(format!("bc-identity-test-{}", std::process::id()));
+    let socket = ScratchSocket(std::env::var("BC_CLI_TMUX_SOCKET").unwrap());
     let claude = root.join("claude");
     symlink("/bin/sleep", &claude).unwrap();
     let data = root.join("data");
-    fs::create_dir(&data).unwrap();
-    let worktrees = root.join("worktrees");
-    fs::create_dir(&worktrees).unwrap();
-    let pane_dir = worktrees.join("pane");
-    let home = root.join("home");
-    fs::create_dir(&home).unwrap();
-    let tmp = root.join("tmp");
-    fs::create_dir(&tmp).unwrap();
+    let pane_dir = root.join("worktrees/pane");
+    let config = root.join("claude config");
     let fake_bin = root.join("bin");
-    fs::create_dir(&fake_bin).unwrap();
     for program in ["claude", "codex"] {
         let path = fake_bin.join(program);
-        fs::write(&path, "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"$0.args.tmp\"\nmv \"$0.args.tmp\" \"$0.args\"\nwhile [ ! -f \"$0.exit\" ]; do /bin/sleep 0.05; done\n").unwrap();
+        fs::write(&path, r#"#!/bin/sh
+set -eu
+printf '%s\n' "$$ $PPID" >> "$0.starts"
+trap 'printf "%s\n" int > "$0.int"' INT
+trap 'printf "%s\n" term > "$0.term"; exit 42' TERM
+for arg in "$@"; do native=$arg; done
+if [ -f "$0.require-transcript" ]; then
+    [ "$(cat "$CLAUDE_CONFIG_DIR/projects/pane/$native.jsonl")" = 'fixture transcript' ]
+    [ ! -e "$CLAUDE_CONFIG_DIR/projects/pane/$native.jsonl.zst" ]
+fi
+printf '%s\n' "$@" > "$0.args.tmp"
+mv "$0.args.tmp" "$0.args"
+if [ -f "$0.test-signals" ]; then : > "$0.signal-ready"; fi
+while [ ! -f "$0.exit" ]; do /bin/sleep 0.05 || :; done
+if [ -f "$0.detach" ]; then
+    setsid /bin/sh -c 'printf "%s\n" "$$" > "$1"; exec /bin/sleep 60' sh "$0.grandchild" </dev/null >/dev/null 2>&1 &
+fi
+"#).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    // This integration binary owns the environment before deployment caches initialise.
-    unsafe {
-        std::env::set_var("HOME", &home);
-        std::env::set_var("TMPDIR", &tmp);
-        std::env::set_var("SHELL", "/bin/sh");
-        std::env::set_var(
-            "PATH",
-            format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap()),
-        );
-        std::env::set_var("BC_DATA_DIR", &data);
-        std::env::set_var("BC_WORKTREE_BASE", &worktrees);
-        std::env::set_var("BC_CLI_TMUX_SOCKET", &socket.0);
-        std::env::remove_var("BC_SHARED_API_BASE");
-        std::env::remove_var("BC_SHARED_RELAY_API_BASE");
     }
     let shutdown = CancellationToken::new();
     let deployment = LocalDeployment::new(shutdown.child_token()).await.unwrap();
+    deployment
+        .pty()
+        .set_resume_executable(env!("CARGO_BIN_EXE_server").into())
+        .unwrap();
     let pool = &deployment.db().pool;
     let workspace = Workspace::create(
         pool,
@@ -211,7 +262,24 @@ async fn pane_identity_survives_side_tasks_respawn_recreation_and_explicit_switc
 
     // Recreate and respawn the incident pane without any handover request.
     let stale_ack = acknowledge(pool, workspace.id).await;
-    passive_launch_and_resume(&app, &prefix, &fake_bin, workspace.id, &native_id).await;
+    let transcript = archive_fixture(&config, &native_id, false);
+    fs::write(fake_bin.join("claude.require-transcript"), "").unwrap();
+    let detached = DetachedGrandchild(fake_bin.join("claude.grandchild"));
+    passive_launch_and_resume(
+        &app,
+        &prefix,
+        &fake_bin,
+        workspace.id,
+        &native_id,
+        &detached,
+    )
+    .await;
+    assert_eq!(fs::read(&transcript).unwrap(), b"fixture transcript\n");
+    assert!(detached.live_pid().is_some());
+    drop(detached);
+    resume_signals_keep_lock_and_reach_claude(&data, &fake_bin, &pane_dir, &config).await;
+    fs::remove_file(fake_bin.join("claude.require-transcript")).unwrap();
+    corrupt_resume_keeps_prompt(&app, pool, &socket.0, root).await;
     let response = app
         .clone()
         .oneshot(
@@ -486,6 +554,300 @@ async fn pane_identity_survives_side_tasks_respawn_recreation_and_explicit_switc
     shutdown.cancel();
 }
 
+struct DetachedGrandchild(PathBuf);
+
+impl DetachedGrandchild {
+    fn live_pid(&self) -> Option<u32> {
+        let pid = fs::read_to_string(&self.0)
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()?;
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let environment = fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let config = format!(
+            "CLAUDE_CONFIG_DIR={}",
+            std::env::var("CLAUDE_CONFIG_DIR").ok()?
+        );
+        (fields.first() != Some(&"Z")
+            && fields.get(3)?.parse::<u32>().ok()? == pid
+            && environment
+                .split(|byte| *byte == 0)
+                .any(|var| var == config.as_bytes()))
+        .then_some(pid)
+    }
+}
+
+impl Drop for DetachedGrandchild {
+    fn drop(&mut self) {
+        if let Some(pid) = self.live_pid() {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+        }
+    }
+}
+
+fn helper(data: &Path, cwd: &Path, native: &str) -> (tokio::process::Command, tempfile::TempDir) {
+    let attempt = tempfile::tempdir_in(data).unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_server"));
+    command
+        .arg("claude-resume")
+        .arg(data.join("db.v2.sqlite"))
+        .arg(native)
+        .arg(attempt.path().join("result"))
+        .arg("/usr/bin/zstd")
+        .current_dir(cwd)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .process_group(0);
+    (command, attempt)
+}
+
+async fn helper_status(child: &mut tokio::process::Child) -> ExitStatus {
+    tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn resume_signals_keep_lock_and_reach_claude(
+    data: &Path,
+    bin: &Path,
+    cwd: &Path,
+    config: &Path,
+) {
+    use std::os::unix::fs::MetadataExt;
+
+    use utils::claude_transcript_restore::{ConversationLock, RestoreError};
+    let native = Uuid::new_v4().to_string();
+    let transcript = archive_fixture(config, &native, false);
+    fs::write(bin.join("claude.test-signals"), "").unwrap();
+    let (mut command, _attempt) = helper(data, cwd, &native);
+    let mut child = command.spawn().unwrap();
+    let pid = child.id().unwrap();
+    let uid = fs::metadata(config).unwrap().uid();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let lock = || ConversationLock::acquire(&home, Some(config), cwd, &native, uid);
+    let stat_path = format!("/proc/{pid}/stat");
+    let identity = || {
+        let stat = fs::read_to_string(&stat_path).unwrap();
+        let fields = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(fields[2], pid.to_string());
+        fields[19].to_owned()
+    };
+    let start_identity = identity();
+    // Fake Claude installs its trap before the restored transcript can reach its arguments file.
+    let trap_ready = bin.join("claude.signal-ready");
+    wait_for_file(&trap_ready).await;
+    assert!(transcript.exists());
+    assert_eq!(identity(), start_identity);
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", "--", &format!("-{pid}")])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_for_file(&bin.join("claude.int")).await;
+    assert!(
+        matches!(lock(), Err(RestoreError::Busy { holder_pids }) if holder_pids.contains(&pid))
+    );
+    assert_eq!(identity(), start_identity);
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(helper_status(&mut child).await.code(), Some(42));
+    assert!(bin.join("claude.term").exists());
+    assert!(lock().is_ok());
+}
+
+async fn corrupt_resume_keeps_prompt(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    socket: &str,
+    root: &Path,
+) {
+    use futures_util::StreamExt;
+    let workspace = Workspace::create(
+        pool,
+        &CreateWorkspace {
+            branch: "corrupt-fixture".into(),
+            name: None,
+        },
+        Uuid::new_v4(),
+    )
+    .await
+    .unwrap();
+    let cwd = root.join("worktrees/corrupt");
+    fs::create_dir(&cwd).unwrap();
+    Workspace::update_container_ref(pool, workspace.id, cwd.to_str().unwrap())
+        .await
+        .unwrap();
+    let session = Session::create(
+        pool,
+        &CreateSession {
+            executor: Some("CLAUDE_CODE".into()),
+            name: None,
+        },
+        Uuid::new_v4(),
+        workspace.id,
+    )
+    .await
+    .unwrap();
+    let native = Uuid::new_v4().to_string();
+    CliPaneBinding::record_launch(
+        pool,
+        workspace.id,
+        session.id,
+        Some(&native),
+        CliPaneBoundVia::CliResume,
+    )
+    .await
+    .unwrap();
+    Session::set_pending_cli_prompt(pool, session.id, "keep this prompt")
+        .await
+        .unwrap();
+    let transcript = archive_fixture(&root.join("claude config"), &native, true);
+    let starts_path = root.join("bin/claude.starts");
+    let starts = fs::read(&starts_path).unwrap();
+    let prefix = format!("/api/workspaces/{}/cli", workspace.id);
+    for operation in ["launch", "restart"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("{prefix}/{operation}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if operation == "launch" {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            }
+        );
+        let body = to_bytes(response.into_body(), 16384).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains("Claude resume blocked: decoder archive test failed")
+        );
+    }
+    let pane = local_deployment::pty::cli_workspace_pane_id(workspace.id)
+        .await
+        .unwrap();
+    let screen = Command::new("tmux")
+        .args(["-L", socket, "capture-pane", "-p", "-t", &pane])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&screen.stdout)
+            .contains("Claude resume blocked: decoder archive test failed")
+    );
+    local_deployment::pty::kill_cli_tmux_session(workspace.id, "test:corrupt_ws").await;
+    let (address, task) = listen_for_terminal(app.clone()).await;
+    let url = format!(
+        "ws://{address}/api/terminal/ws?workspace_id={}&mode=cli",
+        workspace.id
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let error: Value = serde_json::from_str(error.to_text().unwrap()).unwrap();
+    assert_eq!(error["type"], "error");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("Claude resume blocked: decoder archive test failed")
+    );
+    drop(ws);
+    task.abort();
+    let (mut command, _attempt) = helper(&root.join("data"), &cwd, &native);
+    let mut child = command.stderr(Stdio::null()).spawn().unwrap();
+    assert_eq!(helper_status(&mut child).await.code(), Some(125));
+    assert_eq!(fs::read(&starts_path).unwrap(), starts);
+    assert!(!transcript.exists());
+    assert_eq!(
+        fs::read(transcript.with_extension("jsonl.zst")).unwrap(),
+        b"bad archive"
+    );
+    assert_eq!(
+        Session::peek_pending_cli_prompt(pool, session.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("keep this prompt")
+    );
+    local_deployment::pty::kill_cli_tmux_session(workspace.id, "test:corrupt_cleanup").await;
+}
+
+async fn listen_for_terminal(
+    app: axum::Router,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (address, task)
+}
+
+fn archive_fixture(config: &Path, native_id: &str, corrupt: bool) -> PathBuf {
+    let project = config.join("projects/pane");
+    fs::create_dir_all(&project).unwrap();
+    for dir in [project.as_path(), project.parent().unwrap()] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let transcript = project.join(format!("{native_id}.jsonl"));
+    let archive = transcript.with_extension("jsonl.zst");
+    let source = project.join("fixture-source");
+    fs::write(&source, b"fixture transcript\n").unwrap();
+    let owner = fs::metadata(&source).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    if corrupt {
+        fs::write(&archive, b"bad archive").unwrap();
+    } else {
+        assert!(
+            Command::new("/usr/bin/zstd")
+                .args(["-q", "-o"])
+                .arg(&archive)
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::set_permissions(archive, fs::Permissions::from_mode(0o600)).unwrap();
+    let record = transcript.with_extension("jsonl.zst.meta");
+    fs::write(&record, format!(
+        "version=1\nnative_id={native_id}\nsha256=a4efb28c1727da06107bee9c9eaedbe5dd7815d34263b8659b1692246b50a9ae\nbytes=19\nuid={}\ngid={}\nmode=0600\nmtime_ns=1000000000\n",
+        owner.uid(), owner.gid()
+    )).unwrap();
+    fs::set_permissions(record, fs::Permissions::from_mode(0o600)).unwrap();
+    transcript
+}
+
 async fn wait_for_file(path: &Path) {
     for _ in 0..100 {
         if path.exists() {
@@ -493,7 +855,22 @@ async fn wait_for_file(path: &Path) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    panic!("fake agent did not record arguments at {}", path.display());
+    let socket = std::env::var("BC_CLI_TMUX_SOCKET").unwrap();
+    let panes = Command::new("tmux")
+        .args(["-L", &socket, "list-panes", "-a", "-F", "#{pane_id}"])
+        .output()
+        .unwrap();
+    let screens = String::from_utf8_lossy(&panes.stdout)
+        .lines()
+        .map(|id| {
+            let capture = Command::new("tmux")
+                .args(["-L", &socket, "capture-pane", "-p", "-t", id])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&capture.stdout).trim().to_owned()
+        })
+        .collect::<Vec<_>>();
+    panic!("fake agent did not create {}: {screens:?}", path.display());
 }
 
 async fn acknowledge(pool: &sqlx::SqlitePool, workspace_id: Uuid) -> String {
@@ -507,10 +884,12 @@ async fn passive_launch_and_resume(
     bin: &Path,
     workspace: Uuid,
     native: &str,
+    detached: &DetachedGrandchild,
 ) {
     let args_file = bin.join("claude.args");
-    for operation in ["launch", "restart"] {
+    for operation in ["attach", "restart", "launch"] {
         if operation == "restart" {
+            fs::write(bin.join("claude.detach"), "").unwrap();
             fs::write(bin.join("claude.exit"), "exit").unwrap();
             for _ in 0..100 {
                 if local_deployment::cli_activity::probe_workspace_agent(workspace, "claude").await
@@ -520,10 +899,23 @@ async fn passive_launch_and_resume(
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
+            wait_for_file(&detached.0).await;
+            assert!(detached.live_pid().is_some());
             fs::remove_file(bin.join("claude.exit")).unwrap();
+            fs::remove_file(bin.join("claude.detach")).unwrap();
+            fs::remove_file(&args_file).unwrap();
+        } else if operation == "launch" {
+            local_deployment::pty::kill_cli_tmux_session(workspace, "test:background_restore")
+                .await;
             fs::remove_file(&args_file).unwrap();
         }
-        if operation == "launch" {
+        let config = PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap());
+        let transcript = config.join(format!("projects/pane/{native}.jsonl"));
+        if operation != "attach" {
+            fs::remove_file(&transcript).unwrap();
+            archive_fixture(&config, native, false);
+        }
+        if operation == "attach" {
             let (release, attached) =
                 delay_existing_attach(app.clone(), workspace, Uuid::new_v4()).await;
             release.send(()).unwrap();
@@ -539,17 +931,48 @@ async fn passive_launch_and_resume(
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
+            let response: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            let field = if operation == "restart" {
+                "restarted"
+            } else {
+                "launched"
+            };
+            assert_eq!(response["data"][field], true);
+            // The success response must have a matching live child before any fixture wait.
+            assert_guarded_child(workspace, native).await;
         }
         wait_for_file(&args_file).await;
-        let args = fs::read_to_string(&args_file).unwrap();
-        assert!(
-            args.lines()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|pair| pair == ["--resume", native]),
-            "{args}"
-        );
+        assert_guarded_child(workspace, native).await;
     }
+}
+
+async fn assert_guarded_child(workspace: Uuid, native: &str) {
+    use std::os::unix::fs::MetadataExt;
+    let (_, children) = local_deployment::pty::cli_pane_agent_processes(workspace, &["claude"])
+        .await
+        .unwrap();
+    let exe = fs::metadata(env!("CARGO_BIN_EXE_server")).unwrap();
+    assert!(
+        children.iter().any(|child| {
+            let argv_matches = child
+                .argv
+                .as_ref()
+                .is_some_and(|args| args.ends_with(&["--resume".into(), native.into()]));
+            let stat = fs::read_to_string(format!("/proc/{}/stat", child.pid)).unwrap();
+            let parent = stat
+                .rsplit_once(')')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let info = fs::metadata(format!("/proc/{parent}/exe")).unwrap();
+            argv_matches && (info.dev(), info.ino()) == (exe.dev(), exe.ino())
+        }),
+        "Expected a matching Claude child of the server helper in the workspace pane"
+    );
 }
 
 async fn delay_existing_attach(

@@ -41,6 +41,7 @@ pub enum PtyCommand {
         /// mode joins the *exact* conversation the chat UI is showing, and
         /// follow-ups from either side share one transcript.
         resume_session_id: Option<String>,
+        claude_resume: Option<ClaudeResumeAttempt>,
         /// The matching headless executor still owns the conversation. A new
         /// pane shows a durable busy notice and waits for the server-owned
         /// resume-ready file instead of launching `--continue` or a fresh TUI.
@@ -89,6 +90,7 @@ pub enum PtyCommand {
 /// mode honors the same selection as the headless executor. Per-folder trust /
 /// onboarding dialogs the agent can't suppress are pre-accepted separately in
 /// [`maybe_seed_cli_trust`] before this bootstrap runs.
+#[cfg(test)]
 fn cli_bootstrap(
     spec: &CliLaunchSpec,
     resume_session_id: Option<&str>,
@@ -103,6 +105,7 @@ fn cli_bootstrap(
         deferred_prompt_pending,
         busy_resume_file,
         "",
+        None,
     )
 }
 
@@ -113,6 +116,7 @@ fn cli_bootstrap_with_exit(
     deferred_prompt_pending: bool,
     busy_resume_file: Option<&Path>,
     on_exit: &str,
+    claude_resume: Option<&ClaudeResumeAttempt>,
 ) -> String {
     // The program is a bare binary name from our own code; quote it anyway so
     // it can never be anything but a single command word.
@@ -168,6 +172,8 @@ fn cli_bootstrap_with_exit(
                sleep 1; \
              done"
         )
+    } else if let Some(attempt) = claude_resume {
+        attempt.command(spec)
     } else if let Some(id) = active_resume_id(resume_session_id) {
         match &spec.resume {
             // `<base> --resume <id>` — flags still apply (claude).
@@ -242,6 +248,10 @@ fn cli_bootstrap_with_exit(
         env.push_str("unset BC_SHORT_TMP; ");
     }
 
+    if claude_resume.is_some() && busy_resume_file.is_none() {
+        return format!(r#"{env}{launch}; exec "${{SHELL:-/bin/sh}}""#);
+    }
+
     let exit = if on_exit.is_empty() {
         String::new()
     } else {
@@ -250,6 +260,431 @@ fn cli_bootstrap_with_exit(
     format!(
         r#"{env}if command -v {prog} >/dev/null 2>&1; then {launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
     )
+}
+
+const CLAUDE_RESUME_COMMAND: &str = "claude-resume";
+const CLAUDE_RESUME_BLOCKED: i32 = 125;
+
+/// An attempt-private receipt pairs preflight with the exact helper and pane.
+#[derive(Debug, Clone)]
+pub struct ClaudeResumeAttempt(Arc<ClaudeResumeAttemptInner>);
+
+#[derive(Debug)]
+struct ClaudeResumeAttemptInner {
+    executable: PathBuf,
+    database: PathBuf,
+    decoder: PathBuf,
+    native_id: String,
+    directory: PathBuf,
+}
+
+impl Drop for ClaudeResumeAttemptInner {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.directory.join("result"));
+        let _ = std::fs::remove_file(self.directory.join("blocked"));
+        let _ = std::fs::remove_dir(&self.directory);
+    }
+}
+
+impl ClaudeResumeAttempt {
+    pub fn new(
+        pty: &PtyService,
+        spec: &CliLaunchSpec,
+        native_id: Option<&str>,
+        database: &Path,
+        decoder: Option<PathBuf>,
+    ) -> Result<Option<Self>, PtyError> {
+        if !cfg!(target_os = "linux") || spec.program != "claude" {
+            return Ok(None);
+        }
+        let Some(native_id) = native_id else {
+            return Ok(None);
+        };
+        Self::create(pty, native_id, database, decoder)
+            .map(Some)
+            .map_err(|error| {
+                PtyError::CreateFailed(format!(
+                    "Claude resume blocked: {error}. Use Restart to retry."
+                ))
+            })
+    }
+
+    fn create(
+        pty: &PtyService,
+        native_id: &str,
+        database: &Path,
+        decoder: Option<PathBuf>,
+    ) -> std::io::Result<Self> {
+        let executable = pty
+            .resume_executable
+            .get()
+            .cloned()
+            .map_or_else(std::env::current_exe, Ok)?;
+        let database = std::path::absolute(database)?;
+        let decoder = decoder.unwrap_or_default();
+        let directory = database.with_file_name(format!("claude-resume-{}", Uuid::new_v4()));
+        if [&executable, &database, &decoder, &directory]
+            .iter()
+            .any(|path| path.to_str().is_none())
+        {
+            return Err(std::io::Error::other("resume requires UTF-8 paths"));
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&directory)?;
+        Ok(Self(Arc::new(ClaudeResumeAttemptInner {
+            executable,
+            database,
+            decoder,
+            native_id: native_id.into(),
+            directory,
+        })))
+    }
+
+    fn command(&self, spec: &CliLaunchSpec) -> String {
+        let inner = &self.0;
+        let result = inner.directory.join("result");
+        let exe = inner.executable.to_str().unwrap();
+        let args = [
+            exe,
+            CLAUDE_RESUME_COMMAND,
+            inner.database.to_str().unwrap(),
+            &inner.native_id,
+            result.to_str().unwrap(),
+            inner.decoder.to_str().unwrap(),
+        ];
+        let command = args
+            .into_iter()
+            .chain(
+                spec.session_args
+                    .iter()
+                    .chain(&spec.base_args)
+                    .map(String::as_str),
+            )
+            .map(shell_single_quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let missing =
+            "Claude resume blocked: BetterCoding helper is unavailable. Use Restart to retry.";
+        let missing = shell_single_quote(missing);
+        let blocked = shell_single_quote(inner.directory.join("blocked").to_str().unwrap());
+        format!(
+            "if [ -x {} ]; then {command}; else printf '%s\\n' {missing} >&2; printf '%s\\n' {missing} > {blocked}; fi",
+            shell_single_quote(exe)
+        )
+    }
+
+    pub async fn wait(&self, workspace_id: Uuid, pane_id: Option<String>) -> Result<(), PtyError> {
+        let socket = cli_tmux_socket();
+        let session = cli_tmux_session_name(workspace_id);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let result = tokio::time::timeout_at(deadline, async {
+            let mut pane_id = pane_id;
+            loop {
+                let failure =
+                    std::fs::read_to_string(self.0.directory.join("blocked")).unwrap_or_default();
+                if let Some(reason) = failure.strip_suffix('\n') {
+                    return Err(PtyError::CreateFailed(reason.into()));
+                }
+                let receipt =
+                    std::fs::read_to_string(self.0.directory.join("result")).unwrap_or_default();
+                if let Some(helper_pid) =
+                    receipt.strip_suffix('\n').and_then(|pid| pid.parse().ok())
+                {
+                    if pane_id.is_none() {
+                        pane_id = resolve_cli_pane_id_on(socket, &session).await.ok();
+                    }
+                    if let Some(id) = &pane_id
+                        && self.agent_running(socket, &session, id, helper_pid).await
+                    {
+                        return Ok(());
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        result.unwrap_or_else(|_| Err(PtyError::CreateFailed(
+            "Claude resume blocked: the launch did not confirm Claude in the pane. Use Restart to retry.".into(),
+        )))
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn agent_running(
+        &self,
+        socket: &str,
+        session: &str,
+        pane_id: &str,
+        helper_pid: u32,
+    ) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(output) = run_cli_tmux(&[
+            "-L",
+            socket,
+            "display-message",
+            "-p",
+            "-t",
+            pane_id,
+            "#{session_name}\t#{pane_id}\t#{pane_pid}",
+        ])
+        .await
+        else {
+            return false;
+        };
+        let output = String::from_utf8_lossy(&output.stdout);
+        let mut fields = output.trim_end().split('\t');
+        if fields.next() != Some(session) || fields.next() != Some(pane_id) {
+            return false;
+        }
+        let Some(pane_pid) = fields.next().and_then(|pid| pid.parse().ok()) else {
+            return false;
+        };
+        let Some(listing) = process_listing().await else {
+            return false;
+        };
+        let result = self.0.directory.join("result");
+        let Ok(executable) = std::fs::metadata(&self.0.executable) else {
+            return false;
+        };
+        pane_subtree_program_pids(&listing, pane_pid, "claude")
+            .into_iter()
+            .any(|child| {
+                let Some(argv) = process_argv(child) else {
+                    return false;
+                };
+                if !argv.ends_with(&["--resume".into(), self.0.native_id.clone()]) {
+                    return false;
+                }
+                let Some((parent, comm)) = std::fs::read_to_string(format!("/proc/{child}/stat"))
+                    .ok()
+                    .and_then(|stat| parse_proc_stat(&stat))
+                else {
+                    return false;
+                };
+                comm == "claude"
+                    && parent == helper_pid
+                    && process_argv(parent).is_some_and(|argv| {
+                        argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
+                            && argv.get(3) == Some(&self.0.native_id)
+                            && argv.get(4).is_some_and(|arg| Path::new(arg) == result)
+                    })
+                    && std::fs::metadata(format!("/proc/{parent}/exe")).is_ok_and(|info| {
+                        (info.dev(), info.ino()) == (executable.dev(), executable.ino())
+                    })
+            })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn agent_running(
+        &self,
+        _socket: &str,
+        _session: &str,
+        _pane_id: &str,
+        _helper_pid: u32,
+    ) -> bool {
+        false
+    }
+}
+
+impl crate::LocalDeployment {
+    /// Dispatch before initializing the server, Tauri, or a multithreaded runtime.
+    pub fn dispatch_claude_resume() {
+        dispatch_claude_resume();
+    }
+}
+
+fn dispatch_claude_resume() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(CLAUDE_RESUME_COMMAND)) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let args = args.collect::<Vec<_>>();
+        let result = args.get(2).map(Path::new);
+        match run_claude_resume(&args) {
+            Ok(status) => std::process::exit(status),
+            Err(error) => {
+                let message = format!("Claude resume blocked: {error}. Use Restart to retry.");
+                eprintln!("{message}");
+                if let Some(result) =
+                    result.filter(|path| path.file_name().is_some_and(|name| name == "result"))
+                    && let Ok(mut file) = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(result.with_file_name("blocked"))
+                {
+                    let _ = writeln!(file, "{message}");
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    eprintln!("Claude resume blocked: the helper requires Linux. Use Restart to retry.");
+    std::process::exit(CLAUDE_RESUME_BLOCKED);
+}
+
+#[cfg(target_os = "linux")]
+fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
+    use std::os::unix::process::ExitStatusExt;
+
+    use utils::claude_transcript_restore::{ConversationLock, RestoreError};
+
+    let [database, native_id, result, decoder, flags @ ..] = args else {
+        anyhow::bail!("invalid helper arguments");
+    };
+    let native_id = native_id
+        .to_str()
+        .filter(|value| Uuid::parse_str(value).is_ok_and(|id| id.to_string() == *value))
+        .ok_or_else(|| anyhow::anyhow!("conversation ID must be a canonical lowercase UUID"))?;
+    let home = std::env::var_os("HOME")
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("HOME is missing"))?;
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR");
+    let cwd = std::env::current_dir()?;
+    let lock = ConversationLock::acquire(
+        Path::new(&home),
+        config.as_deref().map(Path::new),
+        &cwd,
+        native_id,
+        unsafe { libc::geteuid() },
+    );
+    let lock = match lock {
+        Ok(lock) => Some(lock),
+        Err(RestoreError::NoStore) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let hint = claude_inventory_hint(Path::new(database), native_id)?;
+    if let Some(lock) = &lock {
+        lock.prepare(hint.as_deref(), Path::new(decoder))?;
+    } else if hint.is_some() {
+        anyhow::bail!("inventory conflicts with the absent Claude projects store");
+    }
+
+    // Create the receipt only while the server still owns this attempt.
+    let mut receipt = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(result)?;
+    writeln!(receipt, "{}", std::process::id())?;
+    drop(receipt);
+    let status = wait_for_claude_child(flags, native_id)?;
+    drop(lock);
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+#[cfg(target_os = "linux")]
+fn claude_inventory_hint(database: &Path, native_id: &str) -> anyhow::Result<Option<PathBuf>> {
+    use db::models::cli_native_file::CliNativeFile;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        anyhow::ensure!(
+            database.is_absolute(),
+            "inventory database path must be absolute"
+        );
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(database)
+                    .read_only(true),
+            )
+            .await?;
+        let rows = CliNativeFile::list_latest_by_sid(&pool, native_id).await;
+        pool.close().await;
+        match rows?.as_slice() {
+            [] => Ok(None),
+            [row] => Ok(Some(Path::new(&row.dir_path).join(&row.file_name))),
+            _ => anyhow::bail!("multiple inventory paths for the conversation"),
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_claude_child(
+    flags: &[std::ffi::OsString],
+    native_id: &str,
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::{io, os::unix::process::CommandExt, sync::atomic::AtomicI32};
+
+    static CHILD: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn relay(signal: libc::c_int) {
+        let child = CHILD.load(Ordering::Relaxed);
+        if child > 0 && matches!(signal, libc::SIGHUP | libc::SIGTERM) {
+            unsafe { libc::kill(child, signal) };
+        }
+    }
+    fn check(result: libc::c_int) -> io::Result<()> {
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    // Block delivery across fork and registration. Caught dispositions reset at exec.
+    let mut mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    let mut original = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    check(unsafe { libc::sigemptyset(&mut mask) })?;
+    for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
+        check(unsafe { libc::sigaddset(&mut mask, signal) })?;
+    }
+    check(unsafe { libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut original) })?;
+    let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    action.sa_sigaction = relay as *const () as usize;
+    action.sa_flags = libc::SA_RESTART;
+    check(unsafe { libc::sigemptyset(&mut action.sa_mask) })?;
+    for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
+        check(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) })?;
+    }
+    let mut command = std::process::Command::new("claude");
+    command.args(flags).args(["--resume", native_id]);
+    unsafe {
+        command.pre_exec(move || {
+            check(libc::sigprocmask(
+                libc::SIG_SETMASK,
+                &original,
+                std::ptr::null_mut(),
+            ))
+        });
+    }
+    let mut child = command.spawn()?;
+    CHILD.store(child.id() as i32, Ordering::Relaxed);
+    // Unblock only the signals this helper handles.
+    check(unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) })?;
+    // Leave the child's PID reserved until forwarding is disabled.
+    let mut status = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    let waited = loop {
+        let waited = check(unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut status,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        });
+        if waited
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        {
+            continue;
+        }
+        break waited;
+    };
+    CHILD.store(0, Ordering::Relaxed);
+    waited?;
+    child.wait()
 }
 
 /// Shell prefix that unsets a parent Claude Code session's variables
@@ -538,8 +973,12 @@ impl Drop for CliPromptDelivery {
 /// sessions. Respawn breaks that premise, so a restart bootstrap that could
 /// carry a prompt would be able to re-deliver or double-deliver a parked one.
 /// Keeping the prompt out by construction is what makes respawn safe here.
-pub fn cli_restart_bootstrap(spec: &CliLaunchSpec, resume_session_id: Option<&str>) -> String {
-    cli_bootstrap(spec, resume_session_id, None, false, None)
+pub fn cli_restart_bootstrap(
+    spec: &CliLaunchSpec,
+    resume_session_id: Option<&str>,
+    attempt: Option<&ClaudeResumeAttempt>,
+) -> String {
+    cli_bootstrap_with_exit(spec, resume_session_id, None, false, None, "", attempt)
 }
 
 /// Uses the CLI prompt transport and records process exit across server restarts.
@@ -587,7 +1026,8 @@ pub fn cli_handover_bootstrap(
             prompt_file.as_deref(),
             false,
             None,
-            &on_exit
+            &on_exit,
+            None,
         )
     ))
 }
@@ -652,7 +1092,7 @@ pub async fn respawn_cli_tmux_pane(
     program: &str,
     working_dir: &Path,
     bootstrap: &str,
-) -> Result<(), PtyError> {
+) -> Result<String, PtyError> {
     if !tmux_available() {
         tracing::warn!(%workspace_id, caller = "restart_agent", success = false, error = "tmux unavailable", "CLI pane respawn failed");
         return Err(PtyError::CreateFailed("tmux is not available".to_string()));
@@ -674,7 +1114,7 @@ async fn respawn_cli_tmux_pane_on(
     session_name: &str,
     working_dir: &Path,
     bootstrap: &str,
-) -> Result<(), PtyError> {
+) -> Result<String, PtyError> {
     let workspace_id = workspace_id_from_cli_session_name(session_name);
     tracing::info!(
         ?workspace_id,
@@ -707,7 +1147,7 @@ async fn respawn_cli_tmux_pane_on(
         "respawned CLI agent pane"
     );
     if output.status.success() {
-        return Ok(());
+        return Ok(pane_id);
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(PtyError::CreateFailed(format!(
@@ -2860,13 +3300,24 @@ impl Drop for PtySession {
 #[derive(Clone)]
 pub struct PtyService {
     sessions: Arc<Mutex<HashMap<Uuid, PtySession>>>,
+    resume_executable: Arc<OnceLock<PathBuf>>,
 }
 
 impl PtyService {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            resume_executable: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// An embedded server harness can supply the executable that implements the helper.
+    #[doc(hidden)]
+    pub fn set_resume_executable(&self, executable: PathBuf) -> Result<(), PathBuf> {
+        if !executable.is_absolute() {
+            return Err(executable);
+        }
+        self.resume_executable.set(executable)
     }
 
     pub async fn create_session(
@@ -3032,7 +3483,11 @@ impl PtyService {
                     )?),
                     None => None,
                 };
-                let bootstrap = cli_bootstrap(
+                let claude_resume = match &command {
+                    PtyCommand::TmuxCli { claude_resume, .. } => claude_resume.as_ref(),
+                    PtyCommand::Shell => None,
+                };
+                let bootstrap = cli_bootstrap_with_exit(
                     spec,
                     tmux_resume_id.as_deref(),
                     prompt_file.as_deref(),
@@ -3040,6 +3495,8 @@ impl PtyService {
                     tmux_busy_wait
                         .then(|| cli_resume_ready_file_path(workspace_id))
                         .as_deref(),
+                    "",
+                    claude_resume,
                 );
 
                 let argv = cli_tmux_argv_on(CliTmuxArgv {
@@ -3601,10 +4058,12 @@ mod tests {
     #[test]
     fn cli_bootstrap_without_short_tmp_suppresses_inherited_values() {
         let spec = codex_spec(&[]);
-        assert!(cli_restart_bootstrap(&spec, None).starts_with(&format!(
-            "{}unset BC_SHORT_TMP; ",
-            clear_parent_claude_session_env()
-        )));
+        assert!(
+            cli_restart_bootstrap(&spec, None, None).starts_with(&format!(
+                "{}unset BC_SHORT_TMP; ",
+                clear_parent_claude_session_env()
+            ))
+        );
     }
 
     #[test]
@@ -3616,7 +4075,7 @@ mod tests {
             cli_bootstrap(&spec, None, None, false, None),
             cli_bootstrap(&spec, Some(resume), None, false, None),
             cli_bootstrap(&spec, None, Some(Path::new("/fixture/prompt")), false, None),
-            cli_restart_bootstrap(&spec, Some(resume)),
+            cli_restart_bootstrap(&spec, Some(resume), None),
             cli_handover_bootstrap(
                 Uuid::nil(),
                 &spec,
@@ -3871,7 +4330,7 @@ mod tests {
     /// bootstraps now run against EXISTING sessions.
     #[test]
     fn restart_bootstrap_never_carries_a_prompt() {
-        let bootstrap = cli_restart_bootstrap(&claude_spec(&[]), None);
+        let bootstrap = cli_restart_bootstrap(&claude_spec(&[]), None, None);
 
         assert!(!bootstrap.contains("bc_p"), "no prompt-file read stage");
         assert!(!bootstrap.contains("cat "), "no prompt file is consumed");
@@ -3884,7 +4343,7 @@ mod tests {
     #[test]
     fn restart_bootstrap_resumes_a_known_session() {
         let id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
-        let bootstrap = cli_restart_bootstrap(&claude_spec(&[]), Some(id));
+        let bootstrap = cli_restart_bootstrap(&claude_spec(&[]), Some(id), None);
 
         assert!(bootstrap.contains(&format!("--resume {id}")));
         assert!(!bootstrap.contains("bc_p"));
@@ -5025,6 +5484,7 @@ mod tests {
             workspace_id,
             attach_only: false,
             resume_session_id: None,
+            claude_resume: None,
             busy_wait_for_resume: false,
             initial_prompt: None,
             deferred_prompt_pending: false,
