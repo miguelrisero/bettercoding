@@ -284,17 +284,19 @@ impl ConversationLock {
 
     fn locate(&self, hint: Option<&Path>) -> Result<Option<(PathBuf, File)>> {
         self.check_lock()?;
-        let preferred = hint.map(|path| self.hint_directory(path)).transpose()?;
         let mut found = None;
-        for name in preferred
-            .as_deref()
-            .map(Path::as_os_str)
-            .into_iter()
-            .chain(std::iter::once(OsStr::new(&self.slug)))
+        if let Some(name) = hint.map(|path| self.hint_directory(path)).transpose()?
+            && let Some(project) = self.find_in(name.as_os_str())?
         {
-            if let Some(project) = self.find_in(name)? {
-                found = Some((PathBuf::from(name), project));
-                break;
+            found = Some((name, project));
+        }
+        if found.is_none() {
+            match self.find_in(OsStr::new(&self.slug)) {
+                Ok(Some(project)) => found = Some((PathBuf::from(&self.slug), project)),
+                Ok(None) => (),
+                Err(RestoreError::Io { source, .. })
+                    if source.raw_os_error() == Some(libc::ENAMETOOLONG) => {}
+                Err(error) => return Err(error),
             }
         }
         for dirent in fs::read_dir(proc_fd(&self.projects)).at("scan Claude projects directory")? {
@@ -411,7 +413,7 @@ impl ConversationLock {
         &self,
         hint: Option<&Path>,
         decoder: &Path,
-        before_publish: impl FnOnce(),
+        before_final_check: impl FnOnce(),
         sync_dir: impl Fn(&File) -> io::Result<()>,
     ) -> Result<()> {
         let Some((project_name, project)) = self.locate(hint)? else {
@@ -438,19 +440,39 @@ impl ConversationLock {
                     record_name
                 };
                 let orphan_info = fstat(orphan.as_raw_fd()).at("inspect orphan recovery file")?;
+                let source_info =
+                    fstat(source.as_raw_fd()).at("inspect transcript before orphan cleanup")?;
                 self.check_project(&project_name, &project)?;
-                check_entry(&project, source_name, &source)?;
+                check_unchanged(&project, source_name, &source_info)?;
                 tracing::warn!(
                     recovery_file = name,
                     "lone transcript recovery file beside the transcript"
                 );
-                cleanup(&project, &[(name, &orphan_info)], sync_dir);
+                before_final_check();
+                cleanup(
+                    &project,
+                    &[(name, &orphan_info)],
+                    || self.check_cleanup_source(&project_name, &project, &source_info),
+                    sync_dir,
+                );
+                drop(source);
                 return Ok(());
             }
             (Some(source), Some(_), Some(record)) => {
-                Record::read(&record, self.uid, source_name)?.verify_prefix(&source)?;
+                let metadata = Record::read(&record, self.uid, source_name)?;
+                let source_info =
+                    fstat(source.as_raw_fd()).at("inspect transcript before prefix check")?;
+                metadata.verify_prefix(&source)?;
+                before_final_check();
                 self.check_project(&project_name, &project)?;
-                return check_entry(&project, source_name, &source);
+                let current =
+                    fstat(source.as_raw_fd()).at("inspect transcript after prefix check")?;
+                if !unchanged(&current, &source_info) {
+                    return Err(RestoreError::Refused(
+                        "transcript changed during prefix check",
+                    ));
+                }
+                return check_unchanged(&project, source_name, &source_info);
             }
             (None, Some(archive), Some(record)) => (archive, record),
         };
@@ -463,7 +485,8 @@ impl ConversationLock {
         metadata.verify_prefix(&temporary)?;
         metadata.apply(&temporary)?;
         temporary.sync_all().at("sync restored transcript")?;
-        before_publish();
+        let restored = fstat(temporary.as_raw_fd()).at("inspect verified restore")?;
+        before_final_check();
         self.check_project(&project_name, &project)?;
         check_unchanged(&project, archive_name, &archive_info)?;
         check_unchanged(&project, record_name, &record_info)?;
@@ -483,9 +506,30 @@ impl ConversationLock {
         cleanup(
             &project,
             &[(archive_name, &archive_info), (record_name, &record_info)],
+            || self.check_cleanup_source(&project_name, &project, &restored),
             sync_dir,
         );
         Ok(())
+    }
+
+    fn check_cleanup_source(&self, name: &Path, project: &File, expected: &FileStat) -> Result<()> {
+        self.check_project(name, project)?;
+        if entry(project, self.names[0].as_str())
+            .at("recheck transcript before cleanup")?
+            .is_some_and(|info| {
+                identity(&info) == identity(expected)
+                    && safe_file(&info, self.uid)
+                    && info.st_size == expected.st_size
+                    && (info.st_mtime, info.st_mtime_nsec)
+                        == (expected.st_mtime, expected.st_mtime_nsec)
+            })
+        {
+            Ok(())
+        } else {
+            Err(RestoreError::Refused(
+                "transcript changed before recovery cleanup",
+            ))
+        }
     }
 }
 
@@ -569,16 +613,18 @@ fn safe_file(stat: &FileStat, uid: u32) -> bool {
         && stat.st_mode & 0o7022 == 0
 }
 
+fn unchanged(info: &FileStat, expected: &FileStat) -> bool {
+    identity(info) == identity(expected)
+        && info.st_nlink == 1
+        && info.st_size == expected.st_size
+        && (info.st_mtime, info.st_mtime_nsec) == (expected.st_mtime, expected.st_mtime_nsec)
+        && (info.st_ctime, info.st_ctime_nsec) == (expected.st_ctime, expected.st_ctime_nsec)
+}
+
 fn check_unchanged(dir: &File, name: &str, expected: &FileStat) -> Result<()> {
     if !entry(dir, name)
         .at("recheck transcript or recovery file")?
-        .is_some_and(|info| {
-            identity(&info) == identity(expected)
-                && info.st_nlink == 1
-                && info.st_size == expected.st_size
-                && (info.st_ctime, info.st_ctime_nsec)
-                    == (expected.st_ctime, expected.st_ctime_nsec)
-        })
+        .is_some_and(|info| unchanged(&info, expected))
     {
         return Err(RestoreError::Refused(
             "transcript or recovery file changed during restore",
@@ -803,13 +849,16 @@ fn decode(decoder: &Path, mut archive: &File, project: &File, bytes: u64) -> Res
 fn cleanup(
     project: &File,
     files: &[(&str, &FileStat)],
+    check_source: impl Fn() -> Result<()>,
     sync_dir: impl FnOnce(&File) -> io::Result<()>,
 ) {
     for (name, expected) in files {
-        let result = check_unchanged(project, name, expected).and_then(|()| {
+        let result = (|| {
+            check_unchanged(project, name, expected)?;
+            check_source()?;
             unlinkat(Some(project.as_raw_fd()), *name, UnlinkatFlags::NoRemoveDir)
                 .at("remove recovery file")
-        });
+        })();
         if let Err(error) = result {
             tracing::warn!(recovery_file = name, %error, "transcript recovery cleanup failed");
             break;
@@ -827,10 +876,10 @@ mod tests {
         fs::{self, File, OpenOptions},
         io::{self, BufRead, BufReader, Read, Write},
         os::{
-            fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+            fd::{AsFd, FromRawFd, OwnedFd},
             unix::{
                 fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
-                process::ExitStatusExt,
+                process::{CommandExt, ExitStatusExt},
             },
         },
         path::{Path, PathBuf},
@@ -842,10 +891,11 @@ mod tests {
         libc,
         poll::{PollFd, PollFlags, poll},
         sys::{
-            signal::{Signal, kill},
+            signal::{Signal, killpg},
             stat::Mode,
+            wait::{Id, WaitPidFlag, WaitStatus, waitid},
         },
-        unistd::{Pid, getegid, geteuid, mkfifo},
+        unistd::{Pid, getegid, geteuid, getpgid, mkfifo},
     };
     use tempfile::{TempDir, tempdir_in};
 
@@ -895,7 +945,7 @@ mod tests {
                 projects,
                 project,
             };
-            fixture.script("-t) [ \"$#\" -eq 2 ] ;;\n-d) [ \"$#\" -eq 3 ] && [ \"$3\" = -c ] && exec /bin/cat ;;\n");
+            fixture.script("-t) [ \"$#\" -eq 2 ] && exec /bin/cat >/dev/null ;;\n-d) [ \"$#\" -eq 3 ] && [ \"$3\" = -c ] && exec /bin/cat ;;\n");
             fixture
         }
 
@@ -955,6 +1005,7 @@ mod tests {
             TestChild(
                 Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", CHILD_TEST, "--nocapture"])
+                    .process_group(0)
                     .env("BC_RESTORE_TEST_CHILD", action)
                     .env("CLAUDE_CONFIG_DIR", self.projects.parent().unwrap())
                     .env("HOME", self.root.path())
@@ -964,6 +1015,7 @@ mod tests {
                     .stderr(Stdio::piped())
                     .spawn()
                     .unwrap(),
+                true,
             )
         }
     }
@@ -1097,6 +1149,72 @@ mod tests {
     }
 
     #[test]
+    fn missing_published_transcript_preserves_recovery_pair() {
+        let f = Fixture::new();
+        f.pair();
+        let before = f.snapshot();
+        let removed = Cell::new(false);
+        f.lock()
+            .prepare_with(
+                None,
+                &f.decoder,
+                || {},
+                |dir| {
+                    dir.sync_all()?;
+                    if !removed.replace(true) {
+                        fs::remove_file(&f.source)?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(removed.get());
+        assert_eq!(f.snapshot(), before);
+    }
+
+    #[test]
+    fn missing_transcript_preserves_orphan() {
+        let f = Fixture::new();
+        write_private(&f.source, SOURCE);
+        write_private(&f.archive, SOURCE);
+        f.lock()
+            .prepare_with(
+                None,
+                &f.decoder,
+                || fs::remove_file(&f.source).unwrap(),
+                File::sync_all,
+            )
+            .unwrap();
+        assert!(!f.source.exists());
+        assert_eq!(fs::read(&f.archive).unwrap(), SOURCE);
+        assert!(!f.calls.exists());
+    }
+
+    #[test]
+    fn transcript_truncated_after_prefix_hash_refuses_resume() {
+        let f = Fixture::new();
+        f.pair();
+        write_private(&f.source, SOURCE);
+        let error = f
+            .lock()
+            .prepare_with(
+                None,
+                &f.decoder,
+                || fs::write(&f.source, b"").unwrap(),
+                File::sync_all,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+        assert!(fs::read(&f.source).unwrap().is_empty());
+        assert_eq!(fs::read(&f.archive).unwrap(), SOURCE);
+        assert_eq!(
+            fs::read_to_string(&f.meta).unwrap(),
+            f.record(SOURCE.len(), DIGEST)
+        );
+        assert!(!f.calls.exists());
+    }
+
+    #[test]
     fn failed_publication_sync_preserves_recovery_pair() {
         let f = Fixture::new();
         f.pair();
@@ -1128,7 +1246,7 @@ mod tests {
         f.pair();
         f.script("-t) exit 1 ;;\n");
         f.unchanged_on_error("decoder");
-        f.script("-t) exit 0 ;;\n-d) exit 1 ;;\n");
+        f.script("-t) exec /bin/cat >/dev/null ;;\n-d) exit 1 ;;\n");
         f.unchanged_on_error("decoder");
     }
 
@@ -1258,16 +1376,16 @@ mod tests {
             .custom_flags(libc::O_NONBLOCK)
             .open(f.root.path().join("ready"))
             .unwrap();
-        f.script("-t) exit 0 ;;\n-d) exec 3<>gate; printf '%s\\n' \"$$\" > ready; read -r -t 8 -u 3 ;;\n");
+        f.script("-t) exec /bin/cat >/dev/null ;;\n-d) exec 3<>gate; printf '%s\\n' \"$$\" > ready; read -r -t 8 -u 3 ;;\n");
         let mut child = f.child("restore");
         wait_readable(&ready);
         let mut pid = String::new();
         BufReader::new(ready).read_line(&mut pid).unwrap();
         let decoder_pid = pid.trim().parse::<u32>().unwrap();
-        let decoder = DecoderChild::open(decoder_pid, child.0.id());
-        child.terminate();
+        let decoder = decoder_pidfd(decoder_pid, child.pid());
+        child.signal_group(Signal::SIGTERM).unwrap();
         assert_eq!(child.wait().signal(), Some(libc::SIGTERM));
-        drop(decoder);
+        wait_readable(&decoder);
         assert_eq!(f.snapshot(), before);
     }
 
@@ -1311,6 +1429,17 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(source).unwrap(), [SOURCE, b"appended"].concat());
         assert!(!f.calls.exists());
+    }
+
+    #[test]
+    fn long_cwd_slug_falls_back_to_one_level_scan() {
+        let f = Fixture::new();
+        f.pair();
+        let cwd = PathBuf::from(format!("/{}/{}", "a".repeat(150), "b".repeat(150)));
+        let lock =
+            ConversationLock::acquire(f.root.path(), None, &cwd, SID, geteuid().as_raw()).unwrap();
+        lock.prepare(None, &f.decoder).unwrap();
+        assert_eq!(fs::read(&f.source).unwrap(), SOURCE);
     }
 
     #[test]
@@ -1379,81 +1508,93 @@ mod tests {
         );
     }
 
-    struct TestChild(Child);
+    struct TestChild(Child, bool);
 
     impl TestChild {
-        fn terminate(&mut self) {
-            if self.0.try_wait().unwrap().is_none() {
-                kill(
-                    Pid::from_raw(self.0.id().try_into().unwrap()),
-                    Signal::SIGTERM,
-                )
-                .unwrap();
+        fn pid(&self) -> Pid {
+            Pid::from_raw(self.0.id().try_into().unwrap())
+        }
+
+        fn signal_group(&self, signal: Signal) -> nix::Result<()> {
+            let leader = self.pid();
+            // Keep the direct child unreaped so its PID and group ID cannot be reused.
+            waitid(
+                Id::Pid(leader),
+                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+            )?;
+            if getpgid(Some(leader))? != leader {
+                return Err(nix::errno::Errno::EPERM);
+            }
+            match killpg(leader, signal) {
+                Err(nix::errno::Errno::ESRCH) => Ok(()),
+                result => result,
             }
         }
 
-        fn wait(&mut self) -> std::process::ExitStatus {
-            let limit = Instant::now() + LIMIT;
+        fn wait_until_exit(&self) -> io::Result<bool> {
+            let deadline = Instant::now() + LIMIT;
             loop {
-                if let Some(exit) = self.0.try_wait().unwrap() {
-                    return exit;
+                let status = waitid(
+                    Id::Pid(self.pid()),
+                    WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+                )?;
+                if status != WaitStatus::StillAlive {
+                    return Ok(true);
                 }
-                assert!(
-                    Instant::now() < limit,
-                    "fixture child {} timed out",
-                    self.0.id()
-                );
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
                 std::thread::yield_now();
             }
+        }
+
+        fn reap(&mut self) -> std::process::ExitStatus {
+            let status = self
+                .0
+                .try_wait()
+                .unwrap()
+                .expect("fixture child exited before reap");
+            self.1 = false;
+            status
+        }
+
+        fn wait(&mut self) -> std::process::ExitStatus {
+            assert!(
+                self.wait_until_exit().unwrap(),
+                "fixture child {} timed out",
+                self.0.id()
+            );
+            self.signal_group(Signal::SIGTERM).unwrap();
+            self.reap()
         }
     }
 
     impl Drop for TestChild {
         fn drop(&mut self) {
-            self.terminate();
-            let limit = Instant::now() + LIMIT;
-            while self.0.try_wait().ok().flatten().is_none() && Instant::now() < limit {
-                std::thread::yield_now();
-            }
-            if self.0.try_wait().ok().flatten().is_none() {
-                let _ = self.0.kill();
-                let _ = self.wait();
+            if self.1 {
+                self.signal_group(Signal::SIGTERM).unwrap();
+                if !self.wait_until_exit().unwrap() {
+                    self.signal_group(Signal::SIGKILL).unwrap();
+                    assert!(
+                        self.wait_until_exit().unwrap(),
+                        "fixture child {} survived SIGKILL",
+                        self.0.id()
+                    );
+                }
+                self.reap();
             }
         }
     }
 
-    struct DecoderChild(OwnedFd);
-
-    impl DecoderChild {
-        fn open(pid: u32, parent: u32) -> Self {
-            // A pidfd ties teardown to this process even after the restore parent exits.
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-            assert!(fd >= 0, "{}", io::Error::last_os_error());
-            let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-            let info = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-            let (_, fields) = info.rsplit_once(") ").unwrap();
-            assert_eq!(
-                fields.split_ascii_whitespace().nth(1).unwrap().parse(),
-                Ok(parent)
-            );
-            Self(fd)
-        }
-    }
-
-    impl Drop for DecoderChild {
-        fn drop(&mut self) {
-            // This descriptor can signal only the decoder that sent readiness.
-            let result = unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    self.0.as_raw_fd(),
-                    libc::SIGTERM,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0,
-                )
-            };
-            assert!(result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
-            wait_readable(&self.0);
-        }
+    fn decoder_pidfd(pid: u32, group: Pid) -> OwnedFd {
+        // The pidfd stays tied to this decoder after the restore parent exits.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        assert_eq!(
+            getpgid(Some(Pid::from_raw(pid.try_into().unwrap()))),
+            Ok(group)
+        );
+        fd
     }
 }
