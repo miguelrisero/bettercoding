@@ -567,6 +567,56 @@ fn helper_pinned_pids(helper_pid: u32) -> HashSet<u32> {
         .collect()
 }
 
+#[derive(PartialEq, Eq)]
+pub enum ClaudePaneResume {
+    Unguarded,
+    Pending,
+    Confirmed,
+}
+
+/// Find the live helper in its own pane even when another pane has focus.
+/// An unreadable session cannot prove a fresh pane.
+pub async fn workspace_claude_resume(
+    target: &CliTmuxTarget,
+    native_id: Option<&str>,
+    pty: &PtyService,
+) -> Option<ClaudePaneResume> {
+    #[cfg(target_os = "linux")]
+    {
+        let output = run_cli_tmux(&[
+            "-L",
+            &target.socket,
+            "list-panes",
+            "-s",
+            "-t",
+            &target.session_name,
+            "-F",
+            "#{session_name}\t#{pane_id}\t#{pane_pid}",
+        ])
+        .await
+        .ok()?;
+        let output = String::from_utf8_lossy(&output.stdout);
+        let mut rows = output.lines().peekable();
+        rows.peek()?;
+        let mut state = ClaudePaneResume::Unguarded;
+        for row in rows {
+            let (_, pane_state) = read_claude_pane(target, row, native_id, pty)?;
+            if pane_state != ClaudePaneResume::Unguarded {
+                if state != ClaudePaneResume::Unguarded {
+                    return Some(ClaudePaneResume::Pending);
+                }
+                state = pane_state;
+            }
+        }
+        Some(state)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, native_id, pty);
+        Some(ClaudePaneResume::Unguarded)
+    }
+}
+
 /// Verify the pinned Claude in the pane that receives terminal input.
 pub async fn confirmed_claude_pane(
     target: &CliTmuxTarget,
@@ -575,7 +625,6 @@ pub async fn confirmed_claude_pane(
 ) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt;
         let output = run_cli_tmux(&[
             "-L",
             &target.socket,
@@ -588,56 +637,74 @@ pub async fn confirmed_claude_pane(
         .await
         .ok()?;
         let output = String::from_utf8_lossy(&output.stdout);
-        let mut fields = output.trim_end().split('\t');
-        if fields.next()? != target.session_name {
-            return None;
-        }
-        let pane = fields.next()?;
-        let root = fields.next()?.parse().ok()?;
-        if pane
-            .strip_prefix('%')
-            .is_none_or(|id| id.parse::<u32>().is_err())
-        {
-            return None;
-        }
-        let executable = pty
-            .resume_executable
-            .get()
-            .cloned()
-            .map_or_else(std::env::current_exe, Ok)
-            .and_then(std::fs::metadata)
-            .ok()?;
-        let workspace_id = target.workspace_id.to_string();
-        let helper_matches = |pid| {
-            process_argv(pid).is_some_and(|argv| {
-                argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
-                    && argv.get(3).is_some_and(|arg| arg == native_id)
-                    && argv.get(6) == Some(&workspace_id)
-                    && argv.get(8) == Some(&target.socket)
-                    && argv.get(9).is_some_and(|arg| arg == pane)
-            }) && std::fs::metadata(format!("/proc/{pid}/exe"))
-                .is_ok_and(|info| (info.dev(), info.ino()) == (executable.dev(), executable.ino()))
+        let (pane, state) = read_claude_pane(target, output.trim_end(), Some(native_id), pty)?;
+        (state == ClaudePaneResume::Confirmed).then(|| pane.to_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, native_id, pty);
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_claude_pane<'a>(
+    target: &CliTmuxTarget,
+    row: &'a str,
+    native_id: Option<&str>,
+    pty: &PtyService,
+) -> Option<(&'a str, ClaudePaneResume)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut fields = row.split('\t');
+    if fields.next()? != target.session_name {
+        return None;
+    }
+    let pane = fields.next()?;
+    pane.strip_prefix('%')?.parse::<u32>().ok()?;
+    let root = fields.next()?.parse().ok()?;
+    let executable = pty
+        .resume_executable
+        .get()
+        .cloned()
+        .map_or_else(std::env::current_exe, Ok)
+        .and_then(std::fs::metadata)
+        .ok()?;
+    let workspace_id = target.workspace_id.to_string();
+    let mut state = ClaudePaneResume::Unguarded;
+    for pid in std::iter::once(root).chain(descendant_pids(root)) {
+        let Some(argv) = process_argv(pid) else {
+            continue;
         };
-        for helper in std::iter::once(root)
-            .chain(descendant_pids(root))
-            .filter(|pid| helper_matches(*pid))
+        if argv.get(1).is_none_or(|arg| arg != CLAUDE_RESUME_COMMAND) {
+            continue;
+        }
+        let info = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+        if (info.dev(), info.ino()) != (executable.dev(), executable.ino()) {
+            continue;
+        }
+        if state != ClaudePaneResume::Unguarded
+            || argv.get(6) != Some(&workspace_id)
+            || argv.get(8) != Some(&target.socket)
+            || argv.get(9).is_none_or(|arg| arg != pane)
         {
-            let Some(session) = process_session(helper) else {
-                continue;
-            };
-            let descendants = descendant_pids(helper);
-            if helper_pinned_pids(helper).into_iter().any(|pid| {
-                descendants.contains(&pid)
-                    && process_session(pid) == Some(session)
-                    && is_native_claude(pid, native_id)
+            return Some((pane, ClaudePaneResume::Pending));
+        }
+        state = ClaudePaneResume::Pending;
+        if let Some(native_id) = native_id
+            && argv.get(3).is_some_and(|arg| arg == native_id)
+            && let Some(session) = process_session(pid)
+        {
+            let descendants = descendant_pids(pid);
+            if helper_pinned_pids(pid).into_iter().any(|child| {
+                descendants.contains(&child)
+                    && process_session(child) == Some(session)
+                    && is_native_claude(child, native_id)
             }) {
-                return Some(pane.to_owned());
+                state = ClaudePaneResume::Confirmed;
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (target, native_id, pty);
-    None
+    Some((pane, state))
 }
 
 impl crate::LocalDeployment {

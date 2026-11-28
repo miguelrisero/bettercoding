@@ -278,6 +278,9 @@ fi
 printf '%s\n' "$@" > "$0.args.tmp"
 mv "$0.args.tmp" "$0.args"
 if [ -f "$0.test-signals" ]; then : > "$0.signal-ready"; fi
+if [ -f .read-parked-prompt ]; then
+    while IFS= read -r line; do printf '%s\n' "$line" >> .parked-input; done < /dev/tty
+fi
 while [ "${BC_TEST_EXIT_IMMEDIATELY:-}" != 1 ] && [ ! -f "$0.exit" ]; do /bin/sleep 0.05 || :; done
 if [ -f "$0.detach" ]; then
     setsid /bin/sh -c 'printf "%s\n" "$$" > "$1"; exec /bin/sleep 60' sh "$0.grandchild" </dev/null >/dev/null 2>&1 &
@@ -713,6 +716,7 @@ fi
     .await
     .unwrap();
     let _ = fs::remove_file(fake_bin.join("claude.args"));
+    fs::write(pane_dir.join(".read-parked-prompt"), "").unwrap();
     let acknowledgement = acknowledge(pool, workspace.id).await;
     let response = app
         .clone()
@@ -743,6 +747,32 @@ fi
             .any(|arg| matches!(arg, "--continue" | "--resume")),
         "{args}"
     );
+    let prompt = "parked for the fresh pane";
+    Session::set_pending_cli_prompt(pool, fresh.id, prompt)
+        .await
+        .unwrap();
+    let response = launch_request(&app, workspace.id).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(body["data"]["launched"], false);
+    let input = pane_dir.join(".parked-input");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if fs::read_to_string(&input).is_ok_and(|text| text.contains(prompt))
+                && Session::peek_pending_cli_prompt(pool, fresh.id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Fresh Claude did not receive and clear its parked prompt");
+    fs::remove_file(pane_dir.join(".read-parked-prompt")).unwrap();
     local_deployment::pty::kill_cli_tmux_session(workspace.id, "test:fresh_cleanup").await;
     spawn_retries_executor_reservation_contention(&app, pool, workspace.id, &prefix).await;
     local_deployment::pty::kill_cli_tmux_session(workspace.id, "test:retry_cleanup").await;
@@ -1921,6 +1951,48 @@ async fn helper_owns_pending_launches(
                     .state,
                 QueuedMessageState::Queued
             );
+            if mode == "registration-error" {
+                let original = std::str::from_utf8(args[9]).unwrap();
+                let split = Command::new("tmux")
+                    .args([
+                        "-L",
+                        socket,
+                        "split-window",
+                        "-P",
+                        "-F",
+                        "#{pane_id}",
+                        "-t",
+                        original,
+                        "/bin/sh",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    split.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&split.stderr)
+                );
+                let shell = String::from_utf8(split.stdout).unwrap();
+                let name = local_deployment::pty::cli_tmux_session_name(workspace);
+                let active = Command::new("tmux")
+                    .args([
+                        "-L",
+                        socket,
+                        "display-message",
+                        "-p",
+                        "-t",
+                        &name,
+                        "#{pane_id}",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(active.status.success());
+                assert_eq!(
+                    String::from_utf8(active.stdout).unwrap().trim(),
+                    shell.trim()
+                );
+                assert_ne!(shell.trim(), original);
+            }
             let response = launch_request(app, workspace).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let body: Value =
@@ -1930,12 +2002,21 @@ async fn helper_owns_pending_launches(
             let recovered = CliPaneBinding::find_active_for_workspace(pool, workspace)
                 .await
                 .unwrap()
-                .unwrap();
+                .expect("Reattach must recover the guarded pane binding");
             assert_eq!(recovered.session_id, session.id);
             assert_eq!(
                 recovered.claude_session_id.as_deref(),
                 Some(native.as_str())
             );
+            let link = db::models::claude_session_link::ClaudeSessionLink::find_latest_for_session(
+                pool, session.id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(link.workspace_id, workspace);
+            assert_eq!(link.claude_session_id, native);
+            assert_guarded_child(workspace, &native).await;
             assert_eq!(
                 SessionQueuedMessage::find_active(pool, session.id)
                     .await
