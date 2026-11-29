@@ -191,6 +191,17 @@ jobs:
           packages/web-core/src/pages/workspaces/inputRichContent.test.ts
           --no-file-parallelism --maxWorkers 1
 
+      - name: Test Input file links in Chromium and WebKit
+        run: |
+          tools="$RUNNER_TEMP/input-file-link-playwright"
+          export PLAYWRIGHT_BROWSERS_PATH="$tools/browsers"
+          export INPUT_FILE_LINK_PLAYWRIGHT="$tools/node_modules/playwright/index.mjs"
+          export INPUT_FILE_LINK_FIXTURE_DIST="$RUNNER_TEMP/input-file-link-fixture/dist"
+          npm install --prefix "$tools" --no-audit --no-fund playwright@1.56.1
+          node "$tools/node_modules/playwright/cli.js" install --with-deps chromium webkit
+          pnpm --dir packages/local-web exec node test-fixtures/input-file-links/build.mjs
+          node scripts/test-input-file-links-browser.mjs
+
       - name: Run frontend checks
         env:
           NODE_OPTIONS: --max-old-space-size=8192

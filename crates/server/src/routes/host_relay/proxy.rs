@@ -111,6 +111,16 @@ fn upstream_api_uri(original_uri: &Uri) -> Result<Uri, ApiError> {
         .strip_prefix("/api/host/")
         .and_then(|path| path.split_once('/'))
         .ok_or_else(|| ApiError::BadRequest("Invalid rewritten relay path".to_string()))?;
+    // The upstream HTTP client normalizes literal and percent-encoded dot segments.
+    if tail.split('/').any(|segment| {
+        [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
+            .iter()
+            .any(|dot| segment.eq_ignore_ascii_case(dot))
+    }) {
+        return Err(ApiError::BadRequest(
+            "Invalid rewritten relay path".to_string(),
+        ));
+    }
     let mut uri = format!("/api/{tail}");
 
     if let Some(query) = original_uri.query() {
@@ -143,16 +153,33 @@ fn relay_http_response(response: ProxiedResponse) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::upstream_api_uri;
+    use super::{ApiError, upstream_api_uri};
+
+    const HOST_ROUTE: &str = "/api/host/00000000-0000-4000-8000-000000000001";
+    const WORKSPACE_ROUTE: &str = "/workspaces/00000000-0000-4000-8000-000000000002";
 
     #[test]
     fn upstream_uri_preserves_encoded_file_names_and_query() {
-        let uri = "/api/host/00000000-0000-4000-8000-000000000001/workspaces/00000000-0000-4000-8000-000000000002/files/preview/a%20report%23draft.html?view=a%23b"
-            .parse()
-            .unwrap();
-        assert_eq!(
-            upstream_api_uri(&uri).unwrap().to_string(),
-            "/api/workspaces/00000000-0000-4000-8000-000000000002/files/preview/a%20report%23draft.html?view=a%23b"
-        );
+        for file in ["a%20report.html", "Q1%23draft.html", "a%2eb.html", "%252e"] {
+            let tail = format!("{WORKSPACE_ROUTE}/files/preview/{file}?view=a%23b&other=%2e");
+            let uri = format!("{HOST_ROUTE}{tail}").parse().unwrap();
+            assert_eq!(
+                upstream_api_uri(&uri).unwrap().to_string(),
+                format!("/api{tail}")
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_uri_rejects_literal_and_encoded_dot_segments() {
+        for segment in [".", "..", "%2e%2e", ".%2E", "%2e", "%2E%2e", "%2e."] {
+            let uri = format!("{HOST_ROUTE}{WORKSPACE_ROUTE}/{segment}/files/preview/report.html")
+                .parse()
+                .unwrap();
+            assert!(
+                matches!(upstream_api_uri(&uri), Err(ApiError::BadRequest(_))),
+                "expected BadRequest for {segment}"
+            );
+        }
     }
 }
