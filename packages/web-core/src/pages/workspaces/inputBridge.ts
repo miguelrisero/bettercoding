@@ -95,6 +95,7 @@ export function inputEmbeddingDocument(
     version: bridge.version,
     bridge_id: bridge.id,
     content_hash: contentHash,
+    open_file_links: path.test(url.pathname),
     mermaid_source: mermaidSource,
   }).replace(/</g, '\\u003c');
   const frameSource = `${url.origin}${url.pathname}`;
@@ -106,7 +107,7 @@ let loads=0, valid=true;
 frame.addEventListener('load',()=>{
   loads++;
   if(loads>1){ valid=false; parent.postMessage({type:'bc.input.navigated',bridge_id:config.bridge_id},'*'); frame.remove(); return; }
-  frame.contentWindow.postMessage({type:'bc.input.init',protocol:1,input_id:config.input_id,version:config.version,content_hash:config.content_hash,bridge_id:config.bridge_id,mermaid_source:config.mermaid_source},'*');
+  frame.contentWindow.postMessage({type:'bc.input.init',protocol:1,input_id:config.input_id,version:config.version,content_hash:config.content_hash,bridge_id:config.bridge_id,open_file_links:config.open_file_links,mermaid_source:config.mermaid_source},'*');
   parent.postMessage({type:'bc.input.loaded',bridge_id:config.bridge_id},'*');
 });
 window.addEventListener('message',event=>{
@@ -115,7 +116,7 @@ window.addEventListener('message',event=>{
   if(!d || d.protocol!==1 || d.bridge_id!==config.bridge_id || d.input_id!==config.input_id || d.version!==config.version) return;
   if(event.source===parent && d.type==='bc.input.image') { frame.contentWindow.postMessage(d,'*'); return; }
   if(event.source!==frame.contentWindow) return;
-  if(d.type!=='bc.input.propose' && d.type!=='bc.input.image.request') return;
+  if(d.type!=='bc.input.propose' && d.type!=='bc.input.image.request' && !(config.open_file_links && d.type==='bc.input.open')) return;
   try{if(JSON.stringify(d).length>262144)return;}catch{return;}
   parent.postMessage(d,'*');
 });

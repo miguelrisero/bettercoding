@@ -36,6 +36,7 @@ import { cn } from '@/shared/lib/utils';
 import { formatDateShortWithTime, formatRelativeTime } from '@/shared/lib/date';
 import { makeLocalApiRequest } from '@/shared/lib/localApiTransport';
 import {
+  inputFileLinkUrl,
   inputImagePath,
   inputImageQueue,
   readInputImage,
@@ -793,6 +794,7 @@ function InputBody({
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [navigated, setNavigated] = useState(false);
+  const [fileLinkFallback, setFileLinkFallback] = useState<string | null>(null);
   const [undoSequence, setUndoSequence] = useState<number | null>(null);
   const answerRequest = useRef<AnswerInput | null>(null);
   const scheduleRequest = useRef<SnoozeInput | null>(null);
@@ -900,6 +902,38 @@ function InputBody({
       if (event.data?.type === 'bc.input.navigated') {
         bridge.current.valid = false;
         setNavigated(true);
+        return;
+      }
+      if (event.data?.type === 'bc.input.open') {
+        const { valid, inputId, version } = bridge.current;
+        const data = event.data;
+        const destination =
+          valid &&
+          data.protocol === 1 &&
+          data.input_id === inputId &&
+          data.version === version
+            ? inputFileLinkUrl(
+                data.url,
+                workspaceId,
+                host,
+                window.location.origin
+              )
+            : null;
+        if (!destination) {
+          console.debug('Ignored invalid Input file link');
+          return;
+        }
+        // With the noopener feature, even a successful open returns null.
+        const popup = window.open('about:blank', '_blank');
+        if (popup) {
+          popup.opener = null;
+          const link = popup.document.createElement('a');
+          link.href = destination;
+          link.rel = 'noreferrer';
+          popup.document.body.append(link);
+          link.click();
+        }
+        setFileLinkFallback(popup ? null : destination);
         return;
       }
       const image = readInputImageRequest(event.data, bridge.current);
@@ -1135,6 +1169,7 @@ function InputBody({
     bridge.current = createInputBridge(detail.input.id, detail.version.version);
     setDocument('');
     setNavigated(false);
+    setFileLinkFallback(null);
     setPageAttempt((attempt) => attempt + 1);
   };
   const canSubmit =
@@ -1172,6 +1207,16 @@ function InputBody({
         className="md:w-96 shrink-0 flex flex-col max-h-[55dvh] md:max-h-none overflow-y-auto border-t md:border-t-0 md:border-l bg-primary"
       >
         <div className="flex-1 p-base md:p-double space-y-double">
+          {!navigated && fileLinkFallback && (
+            <a
+              className={`${quietButton} inline-flex min-h-11 items-center underline`}
+              href={fileLinkFallback}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open linked page
+            </a>
+          )}
           {isOpen && availablePriorDraft && (
             <div className="rounded-md border p-base space-y-half text-sm">
               <p className="text-high">

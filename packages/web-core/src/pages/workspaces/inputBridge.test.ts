@@ -119,82 +119,106 @@ describe('Input proposal bridge', () => {
       validateInputAnswer({}, { ...contract, allow_no_answer_yet: true })
     ).toBe(true);
   });
-  it('delivers the local renderer while retaining the existing proposal handshake', () => {
-    vi.stubGlobal('window', {
-      location: { href: 'https://app.test/workspaces/w' },
-    });
-    const document = inputEmbeddingDocument(
-      '/api/workspaces/w/inputs/i/versions/1/content',
-      makeBridge(),
-      'hash'
-    );
-    const listeners: Record<string, (event?: unknown) => void> = {};
-    const sent: unknown[] = [];
-    const child = {
-      postMessage(data: unknown) {
-        sent.push(data);
-      },
-    };
-    const frame = {
-      contentWindow: child,
-      addEventListener(type: string, fn: () => void) {
-        listeners[type] = fn;
-      },
-    };
-    const parent = {
-      postMessage(data: unknown) {
-        sent.push(data);
-      },
-    };
-    runInNewContext(
-      document.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1],
-      {
-        document: {
-          createElement() {
-            return frame;
-          },
-          body: { append() {} },
+  it.each([
+    ['/api/workspaces/w/inputs/i/versions/1/content', true],
+    ['/v1/relay/h/h/s/s/api/workspaces/w/inputs/i/versions/1/content', false],
+  ])(
+    'relays Input messages for %s with file links enabled: %s',
+    (route, fileLinks) => {
+      vi.stubGlobal('window', {
+        location: { href: 'https://app.test/workspaces/w' },
+      });
+      const document = inputEmbeddingDocument(route, makeBridge(), 'hash');
+      const listeners: Record<string, (event?: unknown) => void> = {};
+      const sent: unknown[] = [];
+      const child = {
+        postMessage(data: unknown) {
+          sent.push(data);
         },
-        window: {
-          addEventListener(type: string, fn: () => void) {
-            listeners[type] = fn;
-          },
+      };
+      const frame = {
+        contentWindow: child,
+        addEventListener(type: string, fn: () => void) {
+          listeners[type] = fn;
         },
-        parent,
-      }
-    );
-    listeners.load();
-    expect(sent[0]).toMatchObject({
-      type: 'bc.input.init',
-      bridge_id: 'bridge',
-      input_id: 'input',
-      version: 1,
-    });
-    expect((sent[0] as { mermaid_source?: string }).mermaid_source).toContain(
-      'globalThis["mermaid"]'
-    );
-    listeners.message({ source: child, data: message });
-    expect(sent.at(-1)).toEqual(message);
-    const image = {
-      ...message,
-      type: 'bc.input.image.request',
-      index: 0,
-      src: '.bettercoding-uploads/a.png',
-    };
-    listeners.message({ source: child, data: image });
-    expect(sent.at(-1)).toEqual(image);
-    const reply = {
-      ...image,
-      type: 'bc.input.image',
-      src: 'data:image/png;base64,iVBORw==',
-    };
-    listeners.message({ source: parent, data: reply });
-    expect(sent.at(-1)).toEqual(reply);
-    const count = sent.length;
-    listeners.message({ source: {}, data: message });
-    expect(sent).toHaveLength(count);
-    vi.unstubAllGlobals();
-  });
+      };
+      const parent = {
+        postMessage(data: unknown) {
+          sent.push(data);
+        },
+      };
+      runInNewContext(
+        document.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1],
+        {
+          document: {
+            createElement() {
+              return frame;
+            },
+            body: { append() {} },
+          },
+          window: {
+            addEventListener(type: string, fn: () => void) {
+              listeners[type] = fn;
+            },
+          },
+          parent,
+        }
+      );
+      listeners.load();
+      expect(sent[0]).toMatchObject({
+        type: 'bc.input.init',
+        bridge_id: 'bridge',
+        input_id: 'input',
+        version: 1,
+        open_file_links: fileLinks,
+      });
+      expect((sent[0] as { mermaid_source?: string }).mermaid_source).toContain(
+        'globalThis["mermaid"]'
+      );
+      listeners.message({ source: child, data: message });
+      expect(sent.at(-1)).toEqual(message);
+      const image = {
+        ...message,
+        type: 'bc.input.image.request',
+        index: 0,
+        src: '.bettercoding-uploads/a.png',
+      };
+      listeners.message({ source: child, data: image });
+      expect(sent.at(-1)).toEqual(image);
+      const reply = {
+        ...image,
+        type: 'bc.input.image',
+        src: 'data:image/png;base64,iVBORw==',
+      };
+      listeners.message({ source: parent, data: reply });
+      expect(sent.at(-1)).toEqual(reply);
+      const open = {
+        type: 'bc.input.open',
+        protocol: 1,
+        bridge_id: 'bridge',
+        input_id: 'input',
+        version: 1,
+        url: 'https://example.test/api/workspaces/w/files/preview/a.html',
+      };
+      const beforeOpen = sent.length;
+      listeners.message({ source: child, data: open });
+      expect(sent.slice(beforeOpen)).toEqual(fileLinks ? [open] : []);
+      const count = sent.length;
+      for (const data of [
+        { ...open, protocol: 2 },
+        { ...open, bridge_id: 'old' },
+        { ...open, input_id: 'other' },
+        { ...open, version: 2 },
+        { ...open, url: 'a'.repeat(262144) },
+      ])
+        listeners.message({ source: child, data });
+      listeners.message({ source: parent, data: open });
+      listeners.message({ source: {}, data: open });
+      listeners.message({ source: {}, data: message });
+      expect(sent).toHaveLength(count);
+      vi.unstubAllGlobals();
+    }
+  );
   it('restricts the embedding frame policy to the exact content route', () => {
     vi.stubGlobal('window', {
       location: { href: 'https://app.test/workspaces/w' },

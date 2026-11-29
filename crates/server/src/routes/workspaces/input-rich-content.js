@@ -2,6 +2,34 @@
 (() => {
   let config;
   let images = [];
+  function openFileLink(event) {
+    if (!config?.open_file_links || !event.isTrusted) return;
+    if (event.button !== (event.type === "auxclick" ? 1 : 0)) return;
+    const href = event.target?.closest?.("a[href]")?.getAttribute("href");
+    if (!href || !/^(https?:\/\/|\/api\/)/i.test(href)) return;
+    let url;
+    try {
+      url = new URL(href, document.baseURI);
+    } catch {
+      return;
+    }
+    if (!/^\/api\/(?:host\/[^/]+\/)?workspaces\/[^/]+\/files\/preview\//.test(url.pathname)) return;
+    event.preventDefault();
+    parent.postMessage(
+      {
+        type: "bc.input.open",
+        protocol: 1,
+        bridge_id: config.bridge_id,
+        input_id: config.input_id,
+        version: config.version,
+        // Keep the raw path so the parent can detect segments URL parsing removes.
+        url: href.startsWith("/") ? url.origin + href : href,
+      },
+      "*",
+    );
+  }
+  window.addEventListener("click", openFileLink, true);
+  window.addEventListener("auxclick", openFileLink, true);
   window.addEventListener("message", async (event) => {
     if (event.source !== parent) return;
     const data = event.data;

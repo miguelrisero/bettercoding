@@ -555,6 +555,7 @@ mod tests {
         );
         assert!(!INPUT_CONTENT_CSP.contains("allow-same-origin"));
         assert!(!INPUT_CONTENT_CSP.contains("allow-modals"));
+        assert!(!INPUT_CONTENT_CSP.contains("allow-popups"));
     }
 
     #[tokio::test]
@@ -567,6 +568,7 @@ mod tests {
         assert!(body.starts_with(page));
         assert!(body.ends_with("</script>"));
         assert!(body.contains(include_str!("input-rich-content.js")));
+        assert!(body.contains("bc.input.open"));
         assert!(body[page.len()..].starts_with("<style>@layer bc-base{"));
     }
 

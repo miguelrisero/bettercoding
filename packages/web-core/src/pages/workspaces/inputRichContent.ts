@@ -66,25 +66,57 @@ export function inputImagePath(
     path = '/api' + path.slice(`/api/host/${hostId}`.length);
   if (path.startsWith('.bettercoding-uploads/')) path = root + path;
   if (!path.startsWith(root)) return null;
+  const parts = safeFileSegments(path.slice(root.length));
+  if (!parts || !/\.(?:png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(parts.at(-1)!))
+    return null;
+  return (
+    `/api/workspaces/${workspaceId}/files/input-image/` +
+    parts.map(encodeURIComponent).join('/')
+  );
+}
+
+function safeFileSegments(path: string): string[] | null {
   try {
-    const parts = path.slice(root.length).split('/').map(decodeURIComponent);
-    if (
-      parts.some(
-        (part) =>
-          !part ||
-          part === '.' ||
-          part === '..' ||
-          /[%\\/?#]/.test(part) ||
-          Array.from(part).some((character) => character.charCodeAt(0) < 32)
-      )
+    const parts = path.split('/').map(decodeURIComponent);
+    return parts.some(
+      (part) =>
+        !part ||
+        part === '.' ||
+        part === '..' ||
+        /[%\\/?#]/.test(part) ||
+        Array.from(part).some((character) => character.charCodeAt(0) < 32)
     )
-      return null;
-    if (!/\.(?:png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(parts.at(-1)!))
-      return null;
-    return (
-      `/api/workspaces/${workspaceId}/files/input-image/` +
-      parts.map(encodeURIComponent).join('/')
-    );
+      ? null
+      : parts;
+  } catch {
+    return null;
+  }
+}
+
+export function inputFileLinkUrl(
+  source: unknown,
+  workspaceId: string,
+  hostId: string | null,
+  origin: string
+): string | null {
+  if (typeof source !== 'string' || source.length > 8192) return null;
+  // Read the unnormalized path: URL parsing removes dot segments.
+  const match = /^https?:\/\/[^/@\\\s?#]+(\/[^\\?#]*)$/i.exec(source);
+  if (
+    !match ||
+    Array.from(source).some((character) => character.charCodeAt(0) < 32)
+  )
+    return null;
+  const root = `/api/workspaces/${workspaceId}/files/preview/`;
+  const relayRoot = hostId ? `/api/host/${hostId}${root.slice(4)}` : root;
+  const path = match[1];
+  const prefix = path.startsWith(relayRoot) ? relayRoot : root;
+  if (!path.startsWith(prefix)) return null;
+  const parts = safeFileSegments(path.slice(prefix.length));
+  if (!parts) return null;
+  try {
+    new URL(source);
+    return origin + relayRoot + parts.map(encodeURIComponent).join('/');
   } catch {
     return null;
   }
