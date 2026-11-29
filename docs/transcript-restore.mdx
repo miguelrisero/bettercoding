@@ -109,32 +109,74 @@ Keep live compression disabled until it has separate owner approval.
 ## Release check
 
 <Warning>
-  Keep the merged build off the live `:4111` server until both copies pass the real-turn check.
+  Keep the merged build off the live `:4111` server until all three transcript checks pass.
   Exclude live data and the live `:4111` server from the checks.
   Obtain separate owner approval for host installation.
   Obtain separate owner approval for compression.
 </Warning>
 
-Run the real-turn check after merge on a throwaway Linux stack with its own `BC_DATA_DIR`.
+Run the release check after merge on a throwaway Linux stack.
 Use a separate, approved Claude test account.
-Use an approved copy of a finished transcript.
+Use approved copies of finished transcripts.
+
+### Test server isolation
+
+Set these values for the test server and its child processes only.
+Use fresh private directories and a fresh socket name for each transcript check.
+Use absolute paths for the private directories.
+Start the server with a clean environment that includes these values.
+
+| Variable | Test value | Source |
+| --- | --- | --- |
+| `BC_DATA_DIR` | Private data directory | `crates/utils/src/assets.rs:23–33` |
+| `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:406–412`; `crates/executors/src/executors/claude.rs:1748–1757` |
+| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1748–1757` |
+| `BC_WORKTREE_BASE` | Private worktree directory | `crates/utils/src/path.rs:141–145` |
+| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3110–3119` |
+| `DISABLE_CLI_SESSION_REAP` | `1` | `crates/local-deployment/src/container.rs:578–580` |
+| `DISABLE_WORKTREE_CLEANUP` | `1` | `crates/local-deployment/src/container.rs:499–504` |
+| `TMPDIR` | Private directory for `$TMPDIR/bettercoding/bettercoding.port` | `crates/utils/src/port_file.rs:28–29` |
+| `HOST` | `127.0.0.1` | `crates/server/src/main.rs:137–142` |
+| `BACKEND_PORT` | Free loopback port distinct from `:4111` | `crates/server/src/main.rs:118–130` |
+| `PREVIEW_PROXY_PORT` | Different free loopback port distinct from `:4111` | `crates/server/src/main.rs:132–142` |
+
+### Transcript checks
 
 <Steps>
   <Step title="Assign the transcript">
-    Let BetterCoding discover the copy as a `.jsonl` file in the test workspace.
-    Confirm that the transcript has no existing session link.
-    Assign the copy through the unassigned view.
+    Encode the effective working directory of the test session as `<encoded cwd>`.
+    Keep ASCII letters, digits, and hyphens in the encoded directory name.
+    Replace each other character with a hyphen.
+    Place the copy at `$HOME/.claude/projects/<encoded cwd>/<uuid>.jsonl` under the private home.
+    Confirm that the copy has no existing session link.
+    Wait for the copy to appear in the unassigned view.
+    Assign the copy through that view.
     Record the copy's UID, GID, mode, nanosecond modification time, and SHA-256 digest.
     Stage the archive and its recovery record after assignment.
     Move the test `.jsonl` aside under the conversation lock after both recovery files are durable.
+
+    The discovery rules are in `crates/services/src/services/claude_transcript_ingest.rs:858–883`.
+    The directory encoding rules are in `crates/services/src/services/claude_transcript_ingest.rs:2041–2052`.
+    The assignment prerequisites are in `crates/services/src/services/claude_transcript_ingest.rs:740–756`.
   </Step>
-  <Step title="Verify the restored file before launch">
-    Verify that the restored file's UID, GID, mode, and nanosecond modification time match the recorded values.
-    Verify that its SHA-256 digest matches the recorded digest.
+  <Step title="Configure verification before Claude starts">
+    Set the absolute path of an executable test wrapper as the test profile's `base_command_override`.
+    Use a fresh launch record for each resume attempt.
+
+    ```text
+    Record wrapper entry.
+    Compare the restored UID, GID, mode, and nanosecond modification time with the recorded values.
+    Compare the restored file's SHA-256 with the recorded digest.
+    Exit with a non-zero status if any check fails.
+    Record the Claude launch attempt.
+    Exec the real Claude binary with the supplied resume arguments and external tools disabled.
+    ```
+
+    The executable override is in `crates/executors/src/command.rs:252–263`.
+    The restore and launch order is in `crates/executors/src/executors/claude.rs:2014–2028`.
   </Step>
-  <Step title="Verify one turn after launch">
-    Disable external tools before launch.
-    Resume the conversation with one prompt.
+  <Step title="Resume and verify one turn">
+    Submit one follow-up prompt through the test profile to invoke the guarded resume.
     Verify that the resumed conversation uses the same native UUID as the copy.
     Verify that the transcript starts with the exact bytes of the copy.
     Verify that the transcript contains exactly one new turn.
@@ -145,5 +187,19 @@ Use an approved copy of a finished transcript.
     Repeat the assignment and both verification steps for this copy.
     Hold activation if Claude prunes or skips the older transcript.
     Report any retention conflict to the CoC.
+  </Step>
+  <Step title="Check refusal of a corrupt archive">
+    Repeat the transcript setup with a third approved copy.
+    Preserve the staged transcript's source `.jsonl` outside the test `projects` directory.
+    Corrupt only the test archive.
+    Record the corrupt archive's SHA-256 digest before the resume attempt.
+    Attempt the same guarded resume.
+    Verify that the resume refuses the corrupt archive.
+    Verify that the launch record shows zero wrapper entries and zero Claude launch attempts.
+    Verify that the destination `.jsonl` remains absent.
+    Verify that the archive's SHA-256 digest matches the recorded digest.
+    Verify that the preserved copy keeps its exact bytes, UID, GID, mode, and nanosecond modification time.
+
+    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1080–1090`.
   </Step>
 </Steps>
