@@ -111,12 +111,14 @@ fn upstream_api_uri(original_uri: &Uri) -> Result<Uri, ApiError> {
         .strip_prefix("/api/host/")
         .and_then(|path| path.split_once('/'))
         .ok_or_else(|| ApiError::BadRequest("Invalid rewritten relay path".to_string()))?;
-    // The upstream HTTP client normalizes literal and percent-encoded dot segments.
-    if tail.split('/').any(|segment| {
-        [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
-            .iter()
-            .any(|dot| segment.eq_ignore_ascii_case(dot))
-    }) {
+    // The upstream HTTP client normalizes backslashes and dot segments.
+    if original_uri.path().contains('\\')
+        || tail.split('/').any(|segment| {
+            [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
+                .iter()
+                .any(|dot| segment.eq_ignore_ascii_case(dot))
+        })
+    {
         return Err(ApiError::BadRequest(
             "Invalid rewritten relay path".to_string(),
         ));
@@ -160,7 +162,13 @@ mod tests {
 
     #[test]
     fn upstream_uri_preserves_encoded_file_names_and_query() {
-        for file in ["a%20report.html", "Q1%23draft.html", "a%2eb.html", "%252e"] {
+        for file in [
+            "a%20report.html",
+            "Q1%23draft.html",
+            "a%2eb.html",
+            "a%5Cb.html",
+            "%252e",
+        ] {
             let tail = format!("{WORKSPACE_ROUTE}/files/preview/{file}?view=a%23b&other=%2e");
             let uri = format!("{HOST_ROUTE}{tail}").parse().unwrap();
             assert_eq!(
@@ -171,8 +179,10 @@ mod tests {
     }
 
     #[test]
-    fn upstream_uri_rejects_literal_and_encoded_dot_segments() {
-        for segment in [".", "..", "%2e%2e", ".%2E", "%2e", "%2E%2e", "%2e."] {
+    fn upstream_uri_rejects_literal_and_encoded_dot_segments_and_raw_backslashes() {
+        for segment in [
+            ".", "..", "%2e%2e", ".%2E", "%2e", "%2E%2e", "%2e.", r"x\..\y", r"..\y",
+        ] {
             let uri = format!("{HOST_ROUTE}{WORKSPACE_ROUTE}/{segment}/files/preview/report.html")
                 .parse()
                 .unwrap();
