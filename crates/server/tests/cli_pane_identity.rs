@@ -179,6 +179,9 @@ async fn pane_identity_in_scratch(root: &Path) {
         &fake_bin.join("zstd"),
         r#"#!/bin/sh
 set -eu
+if [ -f "${0%/*}/observe-rename-decoder" ]; then
+    : > "${0%/*}/rename-decoder-called"
+fi
 if [ "$2" = -t ] && [ -f "${0%/*}/headless-decoder-cwd" ]; then
     IFS= read -r cwd < "${0%/*}/headless-decoder-cwd"
     cd "$cwd"
@@ -201,6 +204,10 @@ exec /usr/bin/zstd "$@"
         &fake_bin.join("tmux"),
         r#"#!/bin/sh
 set -eu
+if [ "${3:-}" = list-clients ] && [ "${5:-}" = '#{client_activity}' ] && [ -f "${0%/*}/rename-idle-client" ]; then
+    printf '1\n'
+    exit 0
+fi
 if [ "${3:-}" = has-session ] && [ "${5:-}" = "=$(cat "${0%/*}/race-target" 2>/dev/null || :)" ]; then
     if [ ! -f "${0%/*}/race-second-probe" ] && [ -f "${0%/*}/race-first-probe" ]; then
         /usr/bin/tmux "$1" "$2" new-session -d -s "${5#=}" /bin/sh
@@ -959,6 +966,7 @@ IFS= read -r release < .headless-gate
     )
     .await;
     codex_registration_failure_closes_pane(&app, pool, root, &dirs).await;
+    rename_preserves_transcript_and_pane_delivery(&app, pool, root, &dirs, &socket.0).await;
     #[cfg(debug_assertions)]
     {
         queued_resume_preserves_control(&app, &deployment, root, &dirs, &socket.0).await;
@@ -3485,6 +3493,159 @@ async fn resume_workspace(
     (workspace.id, cwd, native)
 }
 
+async fn rename_preserves_transcript_and_pane_delivery(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+    socket: &str,
+) {
+    use tokio::io::AsyncReadExt;
+    use utils::claude_transcript_restore::{ConversationLock, RestoreError};
+
+    let bin = root.join("bin");
+    let config = root.join("claude config");
+    let idle = bin.join("rename-idle-client");
+    let observe = bin.join("observe-rename-decoder");
+    fs::File::create_new(&idle).unwrap();
+    fs::File::create_new(&observe).unwrap();
+    for mode in ["busy", "normal", "archived"] {
+        let title = format!("rename-{mode}");
+        let (workspace, cwd, native) = resume_workspace(pool, root, &title, dirs).await;
+        let project = config.join("projects").join(&title);
+        let transcript = archive_fixture_in_project(&project, &native, false);
+        let archive = transcript.with_extension("jsonl.zst");
+        let record = transcript.with_extension("jsonl.zst.meta");
+        if mode == "normal" {
+            fs::write(&record, b"invalid recovery record\n").unwrap();
+        }
+        let recovery = (fs::read(&archive).unwrap(), fs::read(&record).unwrap());
+        let original = b"fixture transcript\n";
+        if mode != "archived" {
+            fs::write(&transcript, original).unwrap();
+            fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let lock_path = config
+            .join("projects/.bettercoding-locks")
+            .join(format!("{native}.lock"));
+        let acquire = || {
+            ConversationLock::try_acquire_for_current_user(
+                &root.join("home"),
+                Some(&config),
+                &cwd,
+                &native,
+            )
+        };
+        let mut holder = if mode == "busy" {
+            drop(acquire().unwrap());
+            let mut child = tokio::process::Command::new("/usr/bin/flock")
+                .args(["-n", "-F"])
+                .arg(&lock_path)
+                .args(["/bin/sh", "-c", "printf R; read -r release"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut ready = [0];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                child.stdout.as_mut().unwrap().read_exact(&mut ready),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&ready, b"R");
+            assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));
+            Some(child)
+        } else {
+            None
+        };
+        fs::write(cwd.join(".read-parked-prompt"), b"").unwrap();
+        let pane = local_deployment::pty::cli_tmux_session_name(workspace);
+        assert!(
+            Command::new("/usr/bin/tmux")
+                .args(["-L", socket, "new-session", "-d", "-s", &pane, "-c"])
+                .arg(&cwd)
+                .arg(bin.join("claude"))
+                .args(["--resume", &native])
+                .status()
+                .unwrap()
+                .success()
+        );
+        wait_for_file(&cwd.join(".parked-reader")).await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/api/workspaces/{workspace}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"name": title}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let expected_keys = format!("/rename {title}");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !fs::read_to_string(cwd.join(".parked-input"))
+                .is_ok_and(|input| input.contains(&expected_keys))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("rename must reach the idle pane");
+
+        let sidecar =
+            server::routes::workspaces::claude_rename::custom_title_sidecar_path(&transcript)
+                .unwrap();
+        let sidecar: Value = serde_json::from_slice(&fs::read(sidecar).unwrap()).unwrap();
+        assert_eq!(sidecar["customTitle"], title);
+        match mode {
+            "busy" => assert_eq!(fs::read(&transcript).unwrap(), original),
+            "archived" => assert!(!transcript.exists()),
+            "normal" => {
+                let bytes = fs::read(&transcript).unwrap();
+                let appended = bytes.strip_prefix(original).unwrap();
+                let appended: Value = serde_json::from_slice(appended).unwrap();
+                assert_eq!(
+                    appended,
+                    serde_json::json!({"type": "custom-title", "customTitle": title, "sessionId": native})
+                );
+                assert!(lock_path.is_file());
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            (fs::read(archive).unwrap(), fs::read(record).unwrap()),
+            recovery
+        );
+        assert!(!bin.join("rename-decoder-called").exists());
+        if let Some(child) = holder.as_mut() {
+            assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));
+            use tokio::io::AsyncWriteExt;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"release\n")
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(acquire().is_ok());
+        local_deployment::pty::kill_cli_tmux_session(workspace, "test:rename_cleanup").await;
+    }
+    fs::remove_file(idle).unwrap();
+    fs::remove_file(observe).unwrap();
+}
+
 fn launch_request(
     app: &axum::Router,
     workspace: Uuid,
@@ -4707,9 +4868,12 @@ async fn listen_for_terminal(
 }
 
 fn archive_fixture(config: &Path, native_id: &str, corrupt: bool) -> PathBuf {
-    let project = config.join("projects/pane");
-    fs::create_dir_all(&project).unwrap();
-    for dir in [project.as_path(), project.parent().unwrap()] {
+    archive_fixture_in_project(&config.join("projects/pane"), native_id, corrupt)
+}
+
+fn archive_fixture_in_project(project: &Path, native_id: &str, corrupt: bool) -> PathBuf {
+    fs::create_dir_all(project).unwrap();
+    for dir in [project, project.parent().unwrap()] {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let transcript = project.join(format!("{native_id}.jsonl"));

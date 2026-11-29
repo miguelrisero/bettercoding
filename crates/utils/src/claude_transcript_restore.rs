@@ -95,6 +95,22 @@ pub struct ConversationLock {
 }
 
 impl ConversationLock {
+    /// Try to acquire the conversation lock for the effective user without waiting.
+    pub fn try_acquire_for_current_user(
+        home: &Path,
+        config_dir: Option<&Path>,
+        cwd: &Path,
+        native_id: &str,
+    ) -> Result<Self> {
+        Self::acquire(
+            home,
+            config_dir,
+            cwd,
+            native_id,
+            nix::unistd::geteuid().as_raw(),
+        )
+    }
+
     /// Pass the effective home, config directory, and working directory of the Claude child.
     pub fn acquire(
         home: &Path,
@@ -1588,6 +1604,18 @@ mod tests {
         assert!(err.to_string().contains(&pid.to_string()));
         drop(child.0.stdin.take());
         assert!(child.wait().success());
+    }
+
+    #[test]
+    fn try_acquire_for_current_user_reports_contention_and_reuses_the_lock() {
+        let f = Fixture::new();
+        let held = f.lock();
+        let acquire = || {
+            ConversationLock::try_acquire_for_current_user(f.root.path(), None, Path::new(CWD), SID)
+        };
+        assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));
+        drop(held);
+        let _lock = acquire().unwrap();
     }
 
     #[test]
