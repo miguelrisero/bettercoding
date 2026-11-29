@@ -469,7 +469,7 @@ fi
     fs::remove_file(fake_bin.join("claude.require-transcript")).unwrap();
     expired_helper_exits_125(&data, &pane_dir, &config, pool, workspace.id).await;
     helper_refuses_missing_pane(&data, &pane_dir, &config, pool, workspace.id).await;
-    old_helper_keeps_prompt_parked(&app, pool, &socket.0, root, &dirs).await;
+    old_helper_keeps_prompt_parked(&app, &deployment, &socket.0, root, &dirs).await;
     attach_race_cannot_create_pane(&app, pool, &socket.0, root, &dirs).await;
     guarded_restore_rejects_wrong_processes(&app, pool, root, &dirs).await;
     corrupt_resume_keeps_prompt(&app, pool, &socket.0, root, &dirs).await;
@@ -809,8 +809,17 @@ async fn queued_resume_preserves_control(
 ) {
     use std::os::unix::fs::MetadataExt;
 
-    use db::models::session_queued_message::{QueuedMessageSource, SessionQueuedMessage};
+    use db::models::{
+        execution_process::{
+            CreateExecutionProcess, ExecutionProcess, ExecutionProcessRunReason,
+            ExecutionProcessStatus,
+        },
+        session_queued_message::{QueuedMessageSource, SessionQueuedMessage},
+    };
     use executors::{
+        actions::{
+            ExecutorAction, ExecutorActionType, coding_agent_initial::CodingAgentInitialRequest,
+        },
         executors::{
             BaseCodingAgent,
             cli::{CliContinue, CliLaunchSpec, CliPromptArg, CliResume},
@@ -832,6 +841,10 @@ async fn queued_resume_preserves_control(
     ] {
         let (workspace, cwd, native) = resume_workspace(pool, root, name, dirs).await;
         let transcript = archive_fixture(&config, &native, corrupt);
+        let restore_gate = cwd.join(".restore-gate");
+        if corrupt {
+            fifo(&restore_gate);
+        }
         let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
             .await
             .unwrap()
@@ -868,6 +881,39 @@ async fn queued_resume_preserves_control(
         let lock =
             || ConversationLock::acquire(&root.join("home"), Some(&config), &cwd, &native, uid);
         let executor_lock = lock().unwrap();
+        db::models::claude_session_link::ClaudeSessionLink::assign_manual(
+            pool,
+            &native,
+            binding.session_id,
+            cwd.to_str().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let executor = ExecutionProcess::create(
+            pool,
+            &CreateExecutionProcess {
+                session_id: binding.session_id,
+                run_reason: ExecutionProcessRunReason::CodingAgent,
+                executor_action: ExecutorAction::new(
+                    ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
+                        prompt: "executor before handoff".into(),
+                        executor_config: ExecutorConfig::new(BaseCodingAgent::ClaudeCode),
+                        working_dir: None,
+                    }),
+                    None,
+                ),
+            },
+            Uuid::new_v4(),
+            &[],
+        )
+        .await
+        .unwrap();
+        let attach =
+            WorkspaceSpawnReservation::acquire(pool, workspace, SpawnReservationHolder::Cli)
+                .await
+                .unwrap()
+                .unwrap();
         let (client, mut output) = pty
             .create_session(
                 cwd.clone(),
@@ -907,18 +953,55 @@ async fn queued_resume_preserves_control(
         assert_eq!(fs::read(&starts_path).unwrap(), before);
         // Slice 6 supplies the executor's real group-reap and lock-drop steps here.
         drop(executor_lock);
+        ExecutionProcess::update_completion(
+            pool,
+            executor.id,
+            ExecutionProcessStatus::Completed,
+            Some(0),
+        )
+        .await
+        .unwrap();
         let finish = || {
             deployment.cli_collab().on_executor_finished(
                 binding.session_id,
-                db::models::execution_process::ExecutionProcessStatus::Completed,
+                ExecutionProcessStatus::Completed,
                 true,
             )
         };
+        assert!(!finish().await.unwrap());
+        assert!(
+            !ready.exists(),
+            "finish must wait for the attach reservation"
+        );
+        assert!(!receipts.join("gate").exists());
+        assert!(
+            WorkspaceSpawnReservation::release(pool, workspace, &attach.fence)
+                .await
+                .unwrap()
+        );
+        #[cfg(debug_assertions)]
+        deployment
+            .cli_collab()
+            .reconcile_waiting_pane_in_fixture(binding.clone())
+            .await;
+        #[cfg(not(debug_assertions))]
         assert!(!finish().await.unwrap());
         assert!(!legacy.exists());
         let blocked = receipts.join("blocked");
         let confirmed = receipts.join("confirmed");
         if corrupt || missing_helper {
+            let blocked_helper_pid = if corrupt {
+                wait_for_file(&cwd.join(".restore-ready")).await;
+                let pid = fs::read_to_string(cwd.join(".restore-pid"))
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap();
+                release_gate(&restore_gate).await;
+                Some(pid)
+            } else {
+                None
+            };
             wait_for_file(&blocked).await;
             let reason = fs::read_to_string(&blocked).unwrap();
             assert!(reason.starts_with("Claude resume blocked:"), "{reason}");
@@ -936,6 +1019,19 @@ async fn queued_resume_preserves_control(
                     .success()
             );
             wait_for_file(&shell_proof).await;
+            if let Some(pid) = blocked_helper_pid {
+                wait_process_exit(pid).await;
+            }
+            // Prove the blocked receipt alone holds a fresh service's drain.
+            fs::remove_file(receipts.join("gate")).unwrap();
+            #[cfg(debug_assertions)]
+            assert!(
+                !deployment
+                    .cli_collab()
+                    .drain_session_in_fixture(binding.session_id)
+                    .await
+                    .unwrap()
+            );
             assert!(!finish().await.unwrap());
             assert!(!ready.exists());
             let active = SessionQueuedMessage::find_active(pool, binding.session_id)
@@ -978,10 +1074,129 @@ async fn queued_resume_preserves_control(
             assert!(transcript.exists());
         }
         assert_guarded_child(workspace, &native).await;
+        let helper_and_claude = fs::read_to_string(&starts_path).unwrap();
+        let pids: Vec<u32> = helper_and_claude
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
         assert!(matches!(lock(), Err(RestoreError::Busy { .. })));
         assert!(!legacy.exists());
+        #[cfg(debug_assertions)]
+        if !corrupt && !missing_helper {
+            // A shell in the selected window must not hide the unregistered helper.
+            assert!(CliPaneBinding::release(pool, binding.id).await.unwrap());
+            assert!(
+                Command::new("tmux")
+                    .args(["-L", socket, "new-window", "-t", &session_name, "/bin/sh"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                !deployment
+                    .cli_collab()
+                    .drain_session_in_fixture(binding.session_id)
+                    .await
+                    .unwrap()
+            );
+            let row = SessionQueuedMessage::find_active(pool, binding.session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.prompt, "keep queued");
+            assert!(row.failure_reason.is_none());
+        }
         local_deployment::pty::kill_cli_tmux_session(workspace, "test:queued_resume").await;
         pty.close_session(client).await.unwrap();
+        for pid in pids {
+            wait_process_exit(pid).await;
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        use db::models::session_queued_message::QueuedMessageState;
+
+        let (workspace, cwd, native) = resume_workspace(pool, root, "queued-no-waiter", dirs).await;
+        let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+            .await
+            .unwrap()
+            .unwrap();
+        let session_name = cli_tmux_session_name(workspace);
+        assert!(
+            Command::new("tmux")
+                .args(["-L", socket, "new-session", "-d", "-s", &session_name, "-c"])
+                .arg(cwd)
+                .arg("/bin/sh")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let finish = || {
+            deployment.cli_collab().on_executor_finished(
+                binding.session_id,
+                db::models::execution_process::ExecutionProcessStatus::Completed,
+                true,
+            )
+        };
+        assert!(!finish().await.unwrap());
+        let signal = cli_resume_ready_file_path(workspace);
+        assert!(
+            !signal.exists(),
+            "an ordinary shell must not receive a resume signal"
+        );
+
+        let receipts = signal.with_extension(format!("ready.{}", binding.id));
+        fs::create_dir_all(&receipts).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        fs::File::create(receipts.join("gate"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let timestamp = old.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        fs::write(
+            &signal,
+            format!("{timestamp} {native} {} {}\n", binding.id, Uuid::new_v4()),
+        )
+        .unwrap();
+        let config =
+            serde_json::to_string(&ExecutorConfig::new(BaseCodingAgent::ClaudeCode)).unwrap();
+        SessionQueuedMessage::store(
+            pool,
+            binding.session_id,
+            "park expired",
+            Some(&config),
+            QueuedMessageSource::Ui,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !deployment
+                .cli_collab()
+                .drain_session_in_fixture(binding.session_id)
+                .await
+                .unwrap()
+        );
+        let parked = SessionQueuedMessage::find_active(pool, binding.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parked.state, QueuedMessageState::Queued);
+        assert_eq!(parked.prompt, "park expired");
+        assert_eq!(
+            parked.failure_reason.as_deref(),
+            Some(
+                "The waiting pane did not consume the Claude resume signal. Use Restart to retry."
+            )
+        );
+        assert!(receipts.join("expired").exists());
+        assert!(!receipts.join("consumed").exists());
+        local_deployment::pty::kill_cli_tmux_session(workspace, "test:queued_expired").await;
     }
 }
 
@@ -1381,7 +1596,7 @@ fn launch_request(
 
 async fn old_helper_keeps_prompt_parked(
     app: &axum::Router,
-    pool: &sqlx::SqlitePool,
+    deployment: &LocalDeployment,
     socket: &str,
     root: &Path,
     dirs: &WorkspaceDirs,
@@ -1390,6 +1605,7 @@ async fn old_helper_keeps_prompt_parked(
 
     use local_deployment::pty::{CliPromptDelivery, cli_tmux_session_name};
 
+    let pool = &deployment.db().pool;
     let (workspace, cwd, native) = resume_workspace(pool, root, "old-helper", dirs).await;
     let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
         .await
@@ -1485,7 +1701,76 @@ async fn old_helper_keeps_prompt_parked(
             .unwrap()
             .is_none()
     );
+    #[cfg(debug_assertions)]
+    {
+        use db::models::session_queued_message::{QueuedMessageSource, SessionQueuedMessage};
+        use executors::{executors::BaseCodingAgent, profile::ExecutorConfig};
+
+        // Give the lease the exact UUID and a binding. The old executable must still block it.
+        let registered = CliPaneBinding::record_launch(
+            pool,
+            workspace,
+            binding.session_id,
+            Some(&native),
+            CliPaneBoundVia::CliResume,
+        )
+        .await
+        .unwrap();
+        db::models::claude_session_link::ClaudeSessionLink::assign_manual(
+            pool,
+            &native,
+            binding.session_id,
+            cwd.to_str().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let signal = local_deployment::pty::cli_resume_ready_file_path(workspace);
+        let receipts = signal.with_extension(format!("ready.{}", registered.id));
+        fs::create_dir_all(&receipts).unwrap();
+        fs::write(receipts.join("confirmed"), format!("{helper_pid}\n")).unwrap();
+        let config =
+            serde_json::to_string(&ExecutorConfig::new(BaseCodingAgent::ClaudeCode)).unwrap();
+        SessionQueuedMessage::store(
+            pool,
+            binding.session_id,
+            prompt,
+            Some(&config),
+            QueuedMessageSource::Ui,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !deployment
+                .cli_collab()
+                .drain_session_in_fixture(binding.session_id)
+                .await
+                .unwrap()
+        );
+        let row = SessionQueuedMessage::find_active(pool, binding.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.prompt, prompt);
+        assert_eq!(
+            row.state,
+            db::models::session_queued_message::QueuedMessageState::Queued
+        );
+        assert!(row.failure_reason.is_none());
+    }
+    let (_, children) = local_deployment::pty::cli_pane_agent_processes(workspace, &["claude"])
+        .await
+        .unwrap();
+    assert!(!children.is_empty());
     local_deployment::pty::kill_cli_tmux_session(workspace, "test:old-helper").await;
+    for pid in children
+        .into_iter()
+        .map(|child| child.pid)
+        .chain([helper_pid])
+    {
+        wait_process_exit(pid).await;
+    }
 }
 
 async fn codex_registration_failure_closes_pane(

@@ -100,7 +100,23 @@ pub trait CliPasteTransport: Send + Sync {
     /// the send lock is held. `program` is the agent the lease was derived
     /// for, so the lease probe and the delivery can never disagree about
     /// which agent receives the text.
-    async fn paste_and_submit(&self, workspace_id: Uuid, program: &str, text: &str) -> bool;
+    async fn paste_and_submit(
+        &self,
+        workspace_id: Uuid,
+        program: &str,
+        native_id: Option<&str>,
+        text: &str,
+    ) -> bool;
+    async fn guarded_pane_blocks(
+        &self,
+        _workspace_id: Uuid,
+        _native_id: Option<&str>,
+    ) -> Option<bool> {
+        Some(false)
+    }
+    async fn resume_waiter_ready(&self, _workspace_id: Uuid) -> AnyhowResult<bool> {
+        Ok(false)
+    }
     async fn pane_alive(&self, workspace_id: Uuid) -> AnyhowResult<bool>;
     async fn agent_running(&self, workspace_id: Uuid) -> Option<bool>;
     async fn signal_resume_ready(
@@ -119,7 +135,11 @@ pub enum QueuedResumeState {
     Pending,
     Blocked,
     Confirmed,
+    Expired,
 }
+
+const EXPIRED_RESUME_REASON: &str =
+    "The waiting pane did not consume the Claude resume signal. Use Restart to retry.";
 
 /// Deployment-owned executor bridge. The trait lives in services so
 /// `CliCollabService` never imports local-deployment; the local implementation
@@ -262,6 +282,10 @@ impl CliCollabService {
         service
     }
 
+    pub fn wake_after_cli_reservation_release(&self) {
+        self.notify.notify_one();
+    }
+
     async fn session_lock(&self, session_id: Uuid) -> Arc<Mutex<()>> {
         let mut locks = self.session_locks.lock().await;
         locks.retain(|_, lock| lock.strong_count() > 0);
@@ -350,11 +374,33 @@ impl CliCollabService {
             Ok(state) => state.flatten(),
             Err(_) => return WriterLease::Busy,
         };
+        if resume_state == Some(QueuedResumeState::Expired) {
+            if let Err(error) = self.park_expired_resume(session.id).await {
+                tracing::warn!(%error, session_id = %session.id, "could not record expired CLI resume");
+            }
+            return WriterLease::CliAmbiguous;
+        }
         if matches!(
             resume_state,
             Some(QueuedResumeState::Blocked | QueuedResumeState::Pending)
         ) {
             return WriterLease::CliAmbiguous;
+        }
+        let guarded_sid = expected_sid.as_deref().filter(|_| {
+            report.agent_running == Some(true)
+                && report.agent_program.as_deref() == Some("claude")
+                && binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.session_id == session.id)
+        });
+        match self
+            .transport
+            .guarded_pane_blocks(session.workspace_id, guarded_sid)
+            .await
+        {
+            None => return WriterLease::Busy,
+            Some(true) => return WriterLease::CliAmbiguous,
+            Some(false) => {}
         }
         match report.agent_running {
             None => return WriterLease::Busy,
@@ -362,6 +408,15 @@ impl CliCollabService {
                 return WriterLease::Free;
             }
             Some(false) => {
+                match self
+                    .transport
+                    .resume_waiter_ready(session.workspace_id)
+                    .await
+                {
+                    Ok(true) => return WriterLease::CliAmbiguous,
+                    Err(_) => return WriterLease::Busy,
+                    Ok(false) => {}
+                }
                 let handoff_pending = match binding.as_ref() {
                     Some(binding) => self
                         .resume_signaled_bindings
@@ -730,7 +785,12 @@ impl CliCollabService {
         };
         if self
             .transport
-            .paste_and_submit(session.workspace_id, program, &claimed.prompt)
+            .paste_and_submit(
+                session.workspace_id,
+                program,
+                claude_session_id,
+                &claimed.prompt,
+            )
             .await
         {
             if !SessionQueuedMessage::mark_pasted(
@@ -1007,6 +1067,17 @@ impl CliCollabService {
         .await?)
     }
 
+    async fn park_expired_resume(&self, session_id: Uuid) -> Result<(), CliCollabError> {
+        if let Some(row) = SessionQueuedMessage::find_active(&self.db.pool, session_id).await?
+            && row.state == QueuedMessageState::Queued
+            && row.failure_reason.as_deref() != Some(EXPIRED_RESUME_REASON)
+        {
+            SessionQueuedMessage::set_failure_reason(&self.db.pool, row.id, EXPIRED_RESUME_REASON)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn hold_or_resume_bound_pane_locked(
         &self,
         session: &Session,
@@ -1035,6 +1106,10 @@ impl CliCollabService {
                     workspace_id: session.workspace_id,
                     source,
                 })?;
+        if resume_state == Some(QueuedResumeState::Expired) {
+            self.park_expired_resume(session.id).await?;
+            return Ok(true);
+        }
         if matches!(
             resume_state,
             Some(QueuedResumeState::Blocked | QueuedResumeState::Pending)
@@ -1066,6 +1141,25 @@ impl CliCollabService {
             .contains(&binding.id)
         {
             return Ok(true);
+        }
+
+        // The attach registers the binding before releasing its CLI reservation.
+        if WorkspaceSpawnReservation::find(&self.db.pool, session.workspace_id)
+            .await?
+            .is_some_and(|reservation| reservation.expires_at > Utc::now())
+        {
+            return Ok(true);
+        }
+        let waiter = self
+            .transport
+            .resume_waiter_ready(session.workspace_id)
+            .await
+            .map_err(|source| CliCollabError::Transport {
+                workspace_id: session.workspace_id,
+                source,
+            })?;
+        if !waiter {
+            return Ok(false);
         }
 
         let sid = match binding.claude_session_id.as_ref() {
@@ -1154,6 +1248,40 @@ impl CliCollabService {
         if self.routing_disabled {
             return Ok(false);
         }
+        self.drain_session_once(session_id).await
+    }
+
+    /// Exercise the real probe and transport without automatic routing or cached state.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn drain_session_in_fixture(&self, session_id: Uuid) -> Result<bool, CliCollabError> {
+        assert!(
+            self.routing_disabled,
+            "fixture requires disabled automatic routing"
+        );
+        Self::spawn(
+            self.db.clone(),
+            self.probe.clone(),
+            self.transport.clone(),
+            self.dispatcher.clone(),
+            None,
+            self.shutdown.child_token(),
+        )
+        .drain_session_once(session_id)
+        .await
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn reconcile_waiting_pane_in_fixture(&self, binding: CliPaneBinding) {
+        assert!(
+            self.routing_disabled,
+            "fixture requires disabled automatic routing"
+        );
+        self.reconcile_waiting_panes(vec![binding]).await;
+    }
+
+    async fn drain_session_once(&self, session_id: Uuid) -> Result<bool, CliCollabError> {
         let lock = self.session_lock(session_id).await;
         let _guard = lock.lock().await;
         let Some(row) = SessionQueuedMessage::find_active(&self.db.pool, session_id).await? else {
@@ -1427,7 +1555,15 @@ impl CliCollabService {
             let writer_released_after_binding = processes
                 .iter()
                 .any(|process| process.writer_released_after(binding.created_at));
-            if !writer_released_after_binding {
+            // A real waiter can register just after its executor completes.
+            if !writer_released_after_binding
+                && !matches!(
+                    self.transport
+                        .resume_waiter_ready(binding.workspace_id)
+                        .await,
+                    Ok(true)
+                )
+            {
                 continue;
             }
             let session = match Session::find_by_id(&self.db.pool, session_id).await {
@@ -1608,7 +1744,13 @@ mod tests {
 
     #[async_trait]
     impl CliPasteTransport for FakeTransport {
-        async fn paste_and_submit(&self, _workspace_id: Uuid, _program: &str, _text: &str) -> bool {
+        async fn paste_and_submit(
+            &self,
+            _workspace_id: Uuid,
+            _program: &str,
+            _native_id: Option<&str>,
+            _text: &str,
+        ) -> bool {
             true
         }
 
@@ -1646,7 +1788,13 @@ mod tests {
 
     #[async_trait]
     impl CliPasteTransport for RecordingTransport {
-        async fn paste_and_submit(&self, _workspace_id: Uuid, program: &str, text: &str) -> bool {
+        async fn paste_and_submit(
+            &self,
+            _workspace_id: Uuid,
+            program: &str,
+            _native_id: Option<&str>,
+            text: &str,
+        ) -> bool {
             let state = SessionQueuedMessage::find_active(&self.db.pool, self.session_id)
                 .await
                 .unwrap()
@@ -1685,7 +1833,13 @@ mod tests {
 
     #[async_trait]
     impl CliPasteTransport for SlowPasteTransport {
-        async fn paste_and_submit(&self, _workspace_id: Uuid, _program: &str, _text: &str) -> bool {
+        async fn paste_and_submit(
+            &self,
+            _workspace_id: Uuid,
+            _program: &str,
+            _native_id: Option<&str>,
+            _text: &str,
+        ) -> bool {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
                 self.started.notify_one();
@@ -1716,6 +1870,7 @@ mod tests {
     struct ResumeTransportState {
         signals: Vec<(Uuid, String)>,
         failures_remaining: u32,
+        waiter_gone: bool,
     }
 
     struct ResumeRecordingTransport {
@@ -1724,7 +1879,17 @@ mod tests {
 
     #[async_trait]
     impl CliPasteTransport for ResumeRecordingTransport {
-        async fn paste_and_submit(&self, _workspace_id: Uuid, _program: &str, _text: &str) -> bool {
+        async fn resume_waiter_ready(&self, _: Uuid) -> AnyhowResult<bool> {
+            Ok(!self.state.lock().unwrap().waiter_gone)
+        }
+
+        async fn paste_and_submit(
+            &self,
+            _workspace_id: Uuid,
+            _program: &str,
+            _native_id: Option<&str>,
+            _text: &str,
+        ) -> bool {
             true
         }
 
@@ -1756,7 +1921,7 @@ mod tests {
 
     #[async_trait]
     impl CliPasteTransport for BlockedResumeTransport {
-        async fn paste_and_submit(&self, _: Uuid, _: &str, _: &str) -> bool {
+        async fn paste_and_submit(&self, _: Uuid, _: &str, _: Option<&str>, _: &str) -> bool {
             panic!("a blocked pane must receive no prompt")
         }
 
@@ -2373,6 +2538,7 @@ mod tests {
                 program: "claude".to_string(),
             }
         );
+        transport_state.lock().unwrap().waiter_gone = true;
         *probe.0.lock().unwrap() = report(true, Some(false), SidEvidence::Unknown);
         assert_eq!(service.derive_lease(&session).await, WriterLease::Free);
     }
@@ -2572,6 +2738,7 @@ mod tests {
         let transport_state = Arc::new(StdMutex::new(ResumeTransportState {
             signals: Vec::new(),
             failures_remaining: 2,
+            waiter_gone: false,
         }));
         let transport = Arc::new(ResumeRecordingTransport {
             state: transport_state.clone(),
@@ -2613,6 +2780,7 @@ mod tests {
         let transport_state = Arc::new(StdMutex::new(ResumeTransportState {
             signals: Vec::new(),
             failures_remaining: RESUME_SIGNAL_ATTEMPTS,
+            waiter_gone: false,
         }));
         let transport = Arc::new(ResumeRecordingTransport {
             state: transport_state.clone(),

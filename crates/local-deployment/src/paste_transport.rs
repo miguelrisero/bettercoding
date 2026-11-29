@@ -5,12 +5,18 @@ use uuid::Uuid;
 
 use crate::pty;
 
-#[derive(Debug, Clone, Default)]
-pub struct LocalCliPasteTransport;
+#[derive(Clone)]
+pub struct LocalCliPasteTransport(pub(crate) pty::PtyService);
 
 #[async_trait]
 impl CliPasteTransport for LocalCliPasteTransport {
-    async fn paste_and_submit(&self, workspace_id: Uuid, program: &str, text: &str) -> bool {
+    async fn paste_and_submit(
+        &self,
+        workspace_id: Uuid,
+        program: &str,
+        native_id: Option<&str>,
+        text: &str,
+    ) -> bool {
         // Close the lease-to-paste TOCTOU window with a fresh pane-subtree
         // check under the send lock, immediately before the irreversible
         // keystroke injection. Only the agent the lease was derived for may
@@ -22,9 +28,31 @@ impl CliPasteTransport for LocalCliPasteTransport {
         let Some(target) = pty::locate_cli_tmux_target(workspace_id).await else {
             return false;
         };
-        pty::send_cli_keys_to_live_agent(&target, &[program], text)
-            .await
-            .is_some_and(pty::CliSendResult::delivered)
+        pty::send_collaboration_keys(&target, &self.0, program, native_id, text).await
+    }
+
+    async fn guarded_pane_blocks(
+        &self,
+        workspace_id: Uuid,
+        native_id: Option<&str>,
+    ) -> Option<bool> {
+        let target = pty::locate_cli_tmux_target(workspace_id).await?;
+        match pty::workspace_claude_resume(&target, native_id, &self.0).await? {
+            pty::ClaudePaneResume::Unguarded => Some(false),
+            pty::ClaudePaneResume::Pending => Some(true),
+            pty::ClaudePaneResume::Confirmed => Some(
+                pty::confirmed_claude_pane(&target, native_id?, &self.0)
+                    .await
+                    .is_none(),
+            ),
+        }
+    }
+
+    async fn resume_waiter_ready(&self, workspace_id: Uuid) -> anyhow::Result<bool> {
+        let Some(target) = pty::locate_cli_tmux_target(workspace_id).await else {
+            return Ok(false);
+        };
+        Ok(pty::ready_resume_waiter(&target).await?.is_some())
     }
 
     async fn pane_alive(&self, workspace_id: Uuid) -> anyhow::Result<bool> {
@@ -44,10 +72,17 @@ impl CliPasteTransport for LocalCliPasteTransport {
         sid: &str,
         attempt: Uuid,
     ) -> anyhow::Result<()> {
+        let target = pty::locate_cli_tmux_target(workspace_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("CLI pane disappeared"))?;
+        let waiter = pty::ready_resume_waiter(&target)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("CLI resume waiter disappeared"))?;
         Ok(pty::write_cli_resume_ready_file(
             workspace_id,
             sid,
             attempt,
+            waiter,
         )?)
     }
 
@@ -58,7 +93,20 @@ impl CliPasteTransport for LocalCliPasteTransport {
             Some(QueuedResumeState::Blocked)
         } else if directory.join("confirmed").try_exists()? {
             Some(QueuedResumeState::Confirmed)
+        } else if directory.join("expired").try_exists()? {
+            Some(QueuedResumeState::Expired)
         } else if directory.join("gate").try_exists()? {
+            let expired = directory
+                .join("gate")
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age.as_secs() > pty::RESUME_READY_TTL_SECS);
+            if expired && !directory.join("consumed").try_exists()? {
+                // The pane also checks the signal timestamp before consuming it.
+                std::fs::File::create(directory.join("expired"))?;
+                return Ok(Some(QueuedResumeState::Expired));
+            }
             Some(QueuedResumeState::Pending)
         } else {
             None

@@ -907,7 +907,11 @@ async fn spawn_cli_terminal(
             Ok(false) if result.is_ok() => Some(ApiError::Conflict(
                 "CLI writer reservation expired or changed owner".into(),
             )),
-            Ok(_) => None,
+            Ok(true) => {
+                deployment.cli_collab().wake_after_cli_reservation_release();
+                None
+            }
+            Ok(false) => None,
         };
         if let Some(error) = error {
             if let Ok((spawned, _)) = &result {
