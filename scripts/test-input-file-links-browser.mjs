@@ -6,10 +6,16 @@ import { pathToFileURL } from 'node:url';
 
 const dist = process.env.INPUT_FILE_LINK_FIXTURE_DIST;
 const playwrightPath = process.env.INPUT_FILE_LINK_PLAYWRIGHT;
-assert.ok(dist && playwrightPath, 'Set fixture dist and Playwright entry paths');
+assert.ok(
+  dist && playwrightPath,
+  'Set fixture dist and Playwright entry paths'
+);
 const { chromium, webkit } = await import(pathToFileURL(playwrightPath).href);
 const runtime = readFileSync(
-  new URL('../crates/server/src/routes/workspaces/input-rich-content.js', import.meta.url),
+  new URL(
+    '../crates/server/src/routes/workspaces/input-rich-content.js',
+    import.meta.url
+  ),
   'utf8'
 );
 const inputsRs = readFileSync(
@@ -58,17 +64,30 @@ const server = createServer((request, response) => {
     response.end(body);
   };
   const html = (body) => send('text/html; charset=utf-8', body);
-  const json = (data) => send('application/json', JSON.stringify({ success: true, data }));
+  const json = (data) =>
+    send('application/json', JSON.stringify({ success: true, data }));
   const { pathname } = new URL(request.url, 'http://127.0.0.1');
   if (request.method === 'GET') {
     if (pathname === '/') {
-      response.setHeader('Content-Security-Policy', "connect-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:");
+      response.setHeader(
+        'Content-Security-Policy',
+        "connect-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+      );
       return html(readFileSync(join(dist, fixture)));
     }
     if (/^\/assets\/[\w.-]+\.(css|js)$/.test(pathname)) {
-      return send(pathname.endsWith('.css') ? 'text/css' : 'text/javascript', readFileSync(join(dist, pathname)));
+      return send(
+        pathname.endsWith('.css') ? 'text/css' : 'text/javascript',
+        readFileSync(join(dist, pathname))
+      );
     }
-    if (pathname === api) return json({ inputs: [detail], pending_count: 1, awaiting_agent_count: 0, next_cursor: null });
+    if (pathname === api)
+      return json({
+        inputs: [detail],
+        pending_count: 1,
+        awaiting_agent_count: 0,
+        next_cursor: null,
+      });
     if (pathname === `${api}/${id}`) return json(detail);
     if (pathname === contentPath) {
       response.setHeader('Content-Security-Policy', csp);
@@ -103,7 +122,10 @@ const origin = `http://127.0.0.1:${server.address().port}`;
 const destination = origin + previewPath;
 const cases = [
   ['desktop', { viewport: { width: 1200, height: 800 } }],
-  ['phone', { viewport: { width: 390, height: 665 }, isMobile: true, hasTouch: true }],
+  [
+    'phone',
+    { viewport: { width: 390, height: 665 }, isMobile: true, hasTouch: true },
+  ],
 ];
 
 async function verify(browser, viewport, forceBlock) {
@@ -111,10 +133,15 @@ async function verify(browser, viewport, forceBlock) {
   context.setDefaultTimeout(10000);
   try {
     await context.route('**/*', (route) =>
-      route.request().url().startsWith(`${origin}/`) ? route.continue() : route.abort()
+      route.request().url().startsWith(`${origin}/`)
+        ? route.continue()
+        : route.abort()
     );
     const page = await context.newPage();
-    if (forceBlock) await page.addInitScript(() => { window.open = () => null; });
+    if (forceBlock)
+      await page.addInitScript(() => {
+        window.open = () => null;
+      });
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     page.on('console', (message) => {
@@ -137,7 +164,10 @@ async function verify(browser, viewport, forceBlock) {
       });
       throw error;
     }
-    assert.equal(await content.owner().getAttribute('sandbox'), 'allow-scripts');
+    assert.equal(
+      await content.owner().getAttribute('sandbox'),
+      'allow-scripts'
+    );
     const firstOutcome = Promise.race([
       context.waitForEvent('page').then((popup) => ({ popup })),
       fallback.waitFor().then(() => ({ popup: null })),
@@ -151,7 +181,10 @@ async function verify(browser, viewport, forceBlock) {
       assert.equal(await fallback.getAttribute('href'), destination);
       assert.equal(await fallback.getAttribute('target'), '_blank');
       assert.equal(await fallback.getAttribute('rel'), 'noopener noreferrer');
-      [popup] = await Promise.all([context.waitForEvent('page'), use(fallback)]);
+      [popup] = await Promise.all([
+        context.waitForEvent('page'),
+        use(fallback),
+      ]);
     }
     await popup.waitForURL(destination);
     await popup.getByRole('heading', { name: 'Synthetic report' }).waitFor();
@@ -169,7 +202,9 @@ async function verify(browser, viewport, forceBlock) {
     if (!forceBlock) {
       const reply = page.getByRole('textbox', { name: 'Reply' });
       await use(reply);
-      assert.ok(await reply.evaluate((element) => document.activeElement === element));
+      assert.ok(
+        await reply.evaluate((element) => document.activeElement === element)
+      );
       await page.evaluate(() => {
         const open = window.open;
         window.fixtureOpenAttempts = 0;
@@ -178,8 +213,22 @@ async function verify(browser, viewport, forceBlock) {
           return open.apply(window, args);
         };
       });
-      await report.evaluate(() => window.dispatchEvent(new Event('fixture-open')));
+      await report.evaluate(() =>
+        window.dispatchEvent(new Event('fixture-open'))
+      );
       await page.locator(`a[href="${destination}.forged"]`).waitFor();
+      assert.equal(await page.evaluate(() => window.fixtureOpenAttempts), 0);
+      assert.equal(context.pages().length, 1);
+
+      // A recent interaction in the parent requires the trusted fallback even with frame focus.
+      await use(reply);
+      await use(report);
+      await page.locator(`a[href="${destination}"]`).waitFor();
+      assert.ok(
+        await viewer
+          .owner()
+          .evaluate((frame) => frame === document.activeElement)
+      );
       assert.equal(await page.evaluate(() => window.fixtureOpenAttempts), 0);
       assert.equal(context.pages().length, 1);
     }
@@ -199,14 +248,17 @@ try {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch({
       // Keep each engine's native popup blocker active.
-      ignoreDefaultArgs: engine === chromium ? ['--disable-popup-blocking'] : undefined,
+      ignoreDefaultArgs:
+        engine === chromium ? ['--disable-popup-blocking'] : undefined,
     });
     try {
       for (const [name, viewport] of cases) {
         const observed = await verify(browser, viewport, false);
-        if (engine === chromium) assert.equal(observed, 'direct');
+        assert.equal(observed, 'direct');
         await verify(browser, viewport, true);
-        console.log(`${engine.name()} ${name}: ${observed}; forced block: fallback`);
+        console.log(
+          `${engine.name()} ${name}: ${observed}; forced block: fallback`
+        );
       }
     } finally {
       await browser.close();

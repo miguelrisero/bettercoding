@@ -79,6 +79,8 @@ const focusRing =
 const iconButton = `inline-flex items-center justify-center size-9 shrink-0 rounded-md text-low hover:text-high hover:bg-secondary disabled:opacity-40 disabled:pointer-events-none ${focusRing}`;
 const selectControl = `min-h-9 rounded border bg-primary px-half text-high ${focusRing}`;
 const quietButton = `text-sm text-low hover:text-high underline-offset-2 hover:underline disabled:opacity-50 ${focusRing}`;
+// Transient browser activation can last about five seconds.
+const PARENT_ACTIVATION_WINDOW_MS = 5000;
 
 function selectedInput(): string | null {
   const value = new URLSearchParams(window.location.hash.slice(1)).get('input');
@@ -278,6 +280,18 @@ export function WorkspaceInputViewer({ workspaceId }: { workspaceId: string }) {
   const [notice, setNotice] = useState<string | null>(null);
   const content = useRef<HTMLDivElement>(null);
   const drafts = useRef(new Map<string, InputAnswer>()).current;
+  const lastParentInteraction = useRef(-Infinity);
+  useEffect(() => {
+    const recordParentInteraction = (event: Event) => {
+      if (event.isTrusted) lastParentInteraction.current = performance.now();
+    };
+    window.addEventListener('pointerdown', recordParentInteraction, true);
+    window.addEventListener('keydown', recordParentInteraction, true);
+    return () => {
+      window.removeEventListener('pointerdown', recordParentInteraction, true);
+      window.removeEventListener('keydown', recordParentInteraction, true);
+    };
+  }, []);
   // Bumped whenever the owner closes or moves, so a late answer cannot advance.
   const session = useRef(0);
   useEffect(() => {
@@ -394,6 +408,7 @@ export function WorkspaceInputViewer({ workspaceId }: { workspaceId: string }) {
               key={`${host}:${workspaceId}:${selected}`}
               workspaceId={workspaceId}
               inputId={selected}
+              lastParentInteraction={lastParentInteraction}
               drafts={drafts}
               notice={notice}
               position={
@@ -466,6 +481,7 @@ function InputsDone() {
 function InputViewer({
   workspaceId,
   inputId,
+  lastParentInteraction,
   drafts,
   notice,
   position,
@@ -474,6 +490,7 @@ function InputViewer({
 }: {
   workspaceId: string;
   inputId: string;
+  lastParentInteraction: { readonly current: number };
   drafts: Map<string, InputAnswer>;
   notice: string | null;
   position: {
@@ -720,6 +737,7 @@ function InputViewer({
           key={detail.data.version.version}
           workspaceId={workspaceId}
           detail={detail.data}
+          lastParentInteraction={lastParentInteraction}
           drafts={drafts}
           busy={busy}
           actionPending={actionPending}
@@ -750,6 +768,7 @@ function InputViewer({
 function InputBody({
   workspaceId,
   detail,
+  lastParentInteraction,
   drafts,
   busy,
   actionPending,
@@ -761,6 +780,7 @@ function InputBody({
 }: {
   workspaceId: string;
   detail: InputDetail;
+  lastParentInteraction: { readonly current: number };
   drafts: Map<string, InputAnswer>;
   busy: boolean;
   actionPending: { current: boolean };
@@ -918,7 +938,9 @@ function InputBody({
         }
         // With the noopener feature, even a successful open returns null.
         const popup =
-          window.document.activeElement === frame.current
+          window.document.activeElement === frame.current &&
+          performance.now() - lastParentInteraction.current >=
+            PARENT_ACTIVATION_WINDOW_MS
             ? window.open('about:blank', '_blank')
             : null;
         if (popup) {
@@ -1007,6 +1029,7 @@ function InputBody({
     detail.version.contract,
     drafts,
     key,
+    lastParentInteraction,
     workspaceId,
     host,
     pageAttempt,
