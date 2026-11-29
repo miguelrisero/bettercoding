@@ -1073,13 +1073,27 @@ mod cli_launch_tests {
             "env": {"CLAUDE_CONFIG_DIR": config, "HOME": cwd.join("home")},
         }));
         let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+        use crate::{
+            actions::{
+                ExecutorAction, ExecutorActionType,
+                coding_agent_follow_up::CodingAgentFollowUpRequest,
+            },
+            approvals::NoopExecutorApprovalService,
+            executors::{BaseCodingAgent, ExecutorError},
+            profile::ExecutorConfig,
+        };
         let budget = std::time::Duration::from_millis(150);
-        env.claude_resume_budget = Some(budget);
-        let parts = claude
-            .build_command_builder()
-            .unwrap()
-            .build_follow_up(&["--resume".into(), native.into()])
-            .unwrap();
+        env.claude_fixture = Some((claude, decoder));
+        let action = ExecutorAction::new(
+            ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
+                prompt: "fixture".into(),
+                session_id: native.into(),
+                reset_to_message_id: None,
+                executor_config: ExecutorConfig::new(BaseCodingAgent::ClaudeCode),
+                working_dir: None,
+            }),
+            None,
+        );
         let (mut ready_r, mut ready_w) = UnixStream::pair().unwrap();
         ready_r
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -1106,7 +1120,8 @@ mod cli_launch_tests {
                 std::thread::yield_now();
             }
         });
-        let launch = claude.spawn_resume(&cwd, "fixture", native, parts, &env, decoder);
+        let approvals = std::sync::Arc::new(NoopExecutorApprovalService {});
+        let launch = action.spawn_with_budget(&cwd, approvals.clone(), &env, budget, None, None);
         let release = async {
             tokio::task::spawn_blocking(move || ready_r.read_exact(&mut [0]))
                 .await
@@ -1121,8 +1136,17 @@ mod cli_launch_tests {
         let (child, ()) = tokio::join!(launch, release);
         let mut child = child.unwrap();
         assert!(child.child.wait().await.unwrap().success());
+        drop(child);
         assert!(cwd.join("started").exists());
         assert_eq!(std::fs::read(transcript).unwrap(), b"fixture transcript\n");
+        env.stall_claude_launch = true;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            action.spawn_with_budget(&cwd, approvals, &env, budget, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(ExecutorError::LaunchTimeout)));
     }
 
     #[test]
@@ -1350,10 +1374,17 @@ impl StandardCodingAgentExecutor for ClaudeCode {
         let command_parts = command_builder.build_follow_up(&args)?;
         #[cfg(target_os = "linux")]
         {
-            let decoder = workspace_utils::shell::resolve_executable_path("zstd")
-                .await
-                .filter(|path| path.is_absolute())
-                .unwrap_or_default();
+            let decoder = async {
+                #[cfg(test)]
+                if let Some((_, decoder)) = &env.claude_fixture {
+                    return decoder.clone();
+                }
+                workspace_utils::shell::resolve_executable_path("zstd")
+                    .await
+                    .filter(|path| path.is_absolute())
+                    .unwrap_or_default()
+            }
+            .await;
             self.spawn_resume(current_dir, prompt, session_id, command_parts, env, decoder)
                 .await
         }
@@ -1650,6 +1681,7 @@ async fn prepare_claude_resume(
     }
     let native_id = native_id.to_owned();
     let hint = env.claude_inventory_hint.clone();
+    let cancel = env.claude_start_cancel.clone().unwrap_or_default();
     let result = tokio::task::spawn_blocking(move || {
         let cwd = std::path::absolute(cwd).map_err(|source| RestoreError::Io {
             operation: "resolve Claude working directory",
@@ -1666,12 +1698,15 @@ async fn prepare_claude_resume(
             Err(RestoreError::NoStore) if hint.is_none() => return Ok(None),
             Err(error) => return Err(error),
         };
-        lock.prepare(hint.as_deref(), &decoder)?;
+        lock.prepare_cancellable(hint.as_deref(), &decoder, &cancel)?;
         Ok(Some(lock))
     })
     .await
     .map_err(|error| ExecutorError::ClaudeTranscriptRestore(error.to_string()))?;
-    result.map_err(|error| ExecutorError::ClaudeTranscriptRestore(error.to_string()))
+    result.map_err(|error| match error {
+        RestoreError::Cancelled => ExecutorError::ClaudeResumeCancelled,
+        error => ExecutorError::ClaudeTranscriptRestore(error.to_string()),
+    })
 }
 
 impl ClaudeCode {
@@ -1712,7 +1747,19 @@ impl ClaudeCode {
         >,
     ) -> Result<SpawnedChild, ExecutorError> {
         let launch = async {
+            #[cfg(all(test, target_os = "linux"))]
+            if env.stall_claude_launch {
+                std::future::pending::<()>().await;
+            }
             let (program_path, args) = command_parts.into_resolved().await?;
+            #[cfg(target_os = "linux")]
+            if env
+                .claude_start_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(ExecutorError::ClaudeResumeCancelled);
+            }
             let mut command = Command::new(program_path);
             command
                 .kill_on_drop(true)

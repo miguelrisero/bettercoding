@@ -83,6 +83,8 @@ pub enum ExecutorError {
     ClaudeTranscriptRestore(String),
     #[error("Process took more than 30 seconds to start")]
     LaunchTimeout,
+    #[error("Claude resume was stopped during startup")]
+    ClaudeResumeCancelled,
 }
 
 #[enum_dispatch]

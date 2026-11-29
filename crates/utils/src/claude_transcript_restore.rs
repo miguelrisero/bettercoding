@@ -32,6 +32,8 @@ const SAFE_READ: OFlag = OFlag::O_RDONLY.union(OFlag::O_NOATIME);
 pub enum RestoreError {
     #[error("Claude projects directory is absent")]
     NoStore,
+    #[error("transcript restore was cancelled")]
+    Cancelled,
     #[error("conversation lock is busy ({})", holder_message(.holder_pids))]
     Busy { holder_pids: Vec<u32> },
     #[error("{0}")]
@@ -221,7 +223,20 @@ impl ConversationLock {
     /// Check the transcript and restore a complete archive pair when necessary.
     /// The inventory hint, if present, is an absolute path to the UUID's `.jsonl`.
     pub fn prepare(&self, inventory_hint: Option<&Path>, decoder: &Path) -> Result<()> {
-        self.prepare_with(inventory_hint, decoder, || {}, File::sync_all)
+        self.prepare_cancellable(
+            inventory_hint,
+            decoder,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+    }
+
+    pub fn prepare_cancellable(
+        &self,
+        inventory_hint: Option<&Path>,
+        decoder: &Path,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        self.prepare_with_cancel(inventory_hint, decoder, || {}, File::sync_all, cancel)
     }
 
     /// Open an existing, safe transcript for append without restoring or cleaning recovery files.
@@ -409,6 +424,7 @@ impl ConversationLock {
         Ok(())
     }
 
+    #[cfg(test)]
     fn prepare_with(
         &self,
         hint: Option<&Path>,
@@ -416,6 +432,24 @@ impl ConversationLock {
         before_final_check: impl FnOnce(),
         sync_dir: impl Fn(&File) -> io::Result<()>,
     ) -> Result<()> {
+        self.prepare_with_cancel(
+            hint,
+            decoder,
+            before_final_check,
+            sync_dir,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+    }
+
+    fn prepare_with_cancel(
+        &self,
+        hint: Option<&Path>,
+        decoder: &Path,
+        before_final_check: impl FnOnce(),
+        sync_dir: impl Fn(&File) -> io::Result<()>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        check_cancel(cancel)?;
         let Some((project_name, project)) = self.locate(hint)? else {
             return Ok(());
         };
@@ -480,7 +514,7 @@ impl ConversationLock {
         let record_info =
             fstat(record.as_raw_fd()).at("inspect recovery record before decoding")?;
         let metadata = Record::read(&record, self.uid, source_name)?;
-        let mut temporary = decode(decoder, &archive, &project, metadata.bytes)?;
+        let mut temporary = decode(decoder, &archive, &project, metadata.bytes, cancel)?;
         temporary.rewind().at("rewind decoded transcript")?;
         metadata.verify_prefix(&temporary)?;
         metadata.apply(&temporary)?;
@@ -490,6 +524,7 @@ impl ConversationLock {
         self.check_project(&project_name, &project)?;
         check_unchanged(&project, archive_name, &archive_info)?;
         check_unchanged(&project, record_name, &record_info)?;
+        check_cancel(cancel)?;
         match linkat(
             None,
             proc_fd(&temporary).as_path(),
@@ -798,7 +833,68 @@ fn decimal<T: std::str::FromStr>(value: &str) -> Option<T> {
     digits(value).then(|| value.parse().ok()).flatten()
 }
 
-fn decode(decoder: &Path, mut archive: &File, project: &File, bytes: u64) -> Result<File> {
+fn check_cancel(cancel: &tokio_util::sync::CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(RestoreError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn stop_decoder<T>(child: &mut std::process::Child) -> Result<T> {
+    if child.try_wait().at("check transcript decoder")?.is_none() {
+        // The unreaped direct child pins the PID through both signals.
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(child.id() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .or_else(|error| {
+            if error == Errno::ESRCH {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+        .at("terminate transcript decoder")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if child.try_wait().at("reap transcript decoder")?.is_some() {
+                return Err(RestoreError::Cancelled);
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child.kill().at("kill transcript decoder")?;
+        child.wait().at("reap transcript decoder")?;
+    }
+    Err(RestoreError::Cancelled)
+}
+
+fn wait_decoder(
+    child: &mut std::process::Child,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait().at("wait for transcript decoder")? {
+            check_cancel(cancel)?;
+            return Ok(status);
+        }
+        if cancel.is_cancelled() {
+            return stop_decoder(child);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn decode(
+    decoder: &Path,
+    mut archive: &File,
+    project: &File,
+    bytes: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<File> {
     if !decoder.is_absolute() {
         return Err(RestoreError::Refused(
             "decoder must be an absolute executable path",
@@ -811,12 +907,12 @@ fn decode(decoder: &Path, mut archive: &File, project: &File, bytes: u64) -> Res
             .stderr(Stdio::null());
         Ok(cmd)
     };
-    if !command(archive, &["-q", "-t"])?
+    check_cancel(cancel)?;
+    let mut test = command(archive, &["-q", "-t"])?
         .stdout(Stdio::null())
-        .status()
-        .at("run decoder archive test")?
-        .success()
-    {
+        .spawn()
+        .at("run decoder archive test")?;
+    if !wait_decoder(&mut test, cancel)?.success() {
         return Err(RestoreError::Refused("decoder archive test failed"));
     }
     archive.rewind().at("rewind tested archive")?;
@@ -827,14 +923,41 @@ fn decode(decoder: &Path, mut archive: &File, project: &File, bytes: u64) -> Res
         .spawn()
         .at("start transcript decoder")?;
     let mut output = child.stdout.take().expect("piped decoder stdout");
-    let result = (|| -> io::Result<(u64, bool)> {
-        let copied = io::copy(&mut (&mut output).take(bytes), &mut temporary)?;
-        Ok((copied, copied == bytes && output.read(&mut [0])? != 0))
+    let result = (|| -> Result<(u64, bool)> {
+        let mut copied = 0;
+        let mut buffer = [0; 8192];
+        loop {
+            if cancel.is_cancelled() {
+                return stop_decoder(&mut child);
+            }
+            let mut fd = libc::pollfd {
+                fd: output.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: The decoder stdout owns this descriptor until the poll returns.
+            match unsafe { libc::poll(&mut fd, 1, 10) } {
+                0 => continue,
+                -1 if Errno::last() == Errno::EINTR => continue,
+                -1 => return Err(io::Error::last_os_error()).at("poll transcript decoder"),
+                _ => {}
+            }
+            let limit = (bytes - copied).min(buffer.len() as u64).max(1) as usize;
+            let count = output
+                .read(&mut buffer[..limit])
+                .at("read transcript decoder")?;
+            if count == 0 || copied == bytes {
+                return Ok((copied, count != 0));
+            }
+            std::io::Write::write_all(&mut temporary, &buffer[..count])
+                .at("write anonymous transcript")?;
+            copied += count as u64;
+        }
     })();
     // Close the pipe before waiting so a decoder with excess output can exit.
     drop(output);
-    let status = child.wait().at("wait for transcript decoder")?;
-    let (copied, extra) = result.at("write anonymous transcript")?;
+    let status = wait_decoder(&mut child, cancel)?;
+    let (copied, extra) = result?;
     if extra || (status.success() && copied != bytes) {
         return Err(RestoreError::Refused(
             "decoded transcript size differs from the recovery record",
@@ -1429,6 +1552,42 @@ mod tests {
             wait_readable(&decoder);
         }
         assert!(exited, "decoder survived fixture drop");
+    }
+
+    #[test]
+    fn cancelled_restore_reaps_decoder_and_preserves_archive_pair() {
+        let f = Fixture::new();
+        f.pair();
+        let before = f.snapshot();
+        for name in ["ready", "gate"] {
+            mkfifo(&f.root.path().join(name), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        }
+        let ready = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(f.root.path().join("ready"))
+            .unwrap();
+        let ready_path = f.root.path().join("ready");
+        let gate_path = f.root.path().join("gate");
+        f.script(&format!("-t) exec /bin/cat >/dev/null ;;\n-d) exec 3<>{}; printf '%s\\n' \"$$\" > {}; read -r -t 8 -u 3 ;;\n", gate_path.display(), ready_path.display()));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| f.lock().prepare_cancellable(None, &f.decoder, &cancel));
+            wait_readable(&ready);
+            let mut pid = String::new();
+            BufReader::new(ready).read_line(&mut pid).unwrap();
+            let pid: u32 = pid.trim().parse().unwrap();
+            assert!(Path::new(&format!("/proc/{pid}/stat")).exists());
+            cancel.cancel();
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(RestoreError::Cancelled)
+            ));
+            assert!(!Path::new(&format!("/proc/{pid}/stat")).exists());
+        });
+        assert_eq!(f.snapshot(), before);
+        let _lock = f.lock();
     }
 
     #[test]

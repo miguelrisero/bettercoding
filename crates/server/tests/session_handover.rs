@@ -1294,7 +1294,7 @@ async fn exercise_permit(
         if before_start {
             assert!(read().await.fallback_started_at.is_none());
         } else {
-            bounded_until(|| {
+            bounded_until(scenario, "replacement Claude PID", || {
                 fs::read_to_string(cwd.join("agent-pid"))
                     .is_ok_and(|pid| pid.parse::<u32>().is_ok() && pid != before)
             })
@@ -1326,8 +1326,10 @@ async fn exercise_permit(
         }
         writer.write_all(b"go\n").await.unwrap();
         if before_start {
-            bounded_until(|| std::path::Path::new(attempt["exit"].as_str().unwrap()).exists())
-                .await;
+            bounded_until(scenario, "attempt exit receipt after server exit", || {
+                std::path::Path::new(attempt["exit"].as_str().unwrap()).exists()
+            })
+            .await;
             assert_eq!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
             fs::remove_file(before_gate).unwrap();
         }
@@ -1439,13 +1441,26 @@ async fn exercise_permit(
                 .unwrap();
             writer.write_all(b"go\n").await.unwrap();
             let result = std::path::Path::new(helper["result"].as_str().unwrap());
-            bounded_until(|| {
-                result.with_file_name("confirmed").exists()
-                    || result.with_file_name("finished").exists()
-                    || local_deployment::pty::handover_process_exited(pid, start).unwrap()
-            })
+            bounded_until(
+                scenario,
+                "helper confirmation, finished receipt, or exit",
+                || {
+                    result.with_file_name("confirmed").exists()
+                        || result.with_file_name("finished").exists()
+                        || local_deployment::pty::handover_process_exited(pid, start).unwrap()
+                },
+            )
             .await;
             assert!(!local_deployment::pty::handover_process_exited(pid, start).unwrap());
+            assert_eq!(
+                fs::read_to_string(result.with_file_name("confirmed"))
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap(),
+                pid
+            );
+            assert_eq!(read().await.phase, "awaiting_confirmation");
             let (status, _) = request(
                 app,
                 "POST",
@@ -1458,13 +1473,19 @@ async fn exercise_permit(
             reconcile_with_windows(deployment, Utc::now(), windows)
                 .await
                 .unwrap();
-            assert_eq!(read().await.phase, "rolled_back");
+            let recovered = read().await;
+            assert_eq!(recovered.phase, "rolled_back");
+            assert_eq!(recovered.fallback_pid, Some(i64::from(child)));
+            assert!(!local_deployment::pty::handover_process_exited(pid, start).unwrap());
             assert!(std::path::Path::new(&format!("/proc/{child}/exe")).exists());
             return;
         }
         assert_eq!(journal["fallback_attempt"]["cleanup"], "launch_timeout");
         writer.write_all(b"go\n").await.unwrap();
-        bounded_until(|| local_deployment::pty::handover_process_exited(pid, start).unwrap()).await;
+        bounded_until(scenario, "helper exit after launch timeout", || {
+            local_deployment::pty::handover_process_exited(pid, start).unwrap()
+        })
+        .await;
         reconcile_with_windows(deployment, Utc::now(), windows)
             .await
             .unwrap();
@@ -1480,7 +1501,12 @@ async fn exercise_permit(
         assert!(read().await.failure.unwrap().contains("restore deadline"));
         assert!(!permit.exists());
         gate.write_all(b"go\n").await.unwrap();
-        bounded_until(|| std::path::Path::new(attempt["exit"].as_str().unwrap()).exists()).await;
+        bounded_until(
+            scenario,
+            "attempt exit receipt after restore deadline",
+            || std::path::Path::new(attempt["exit"].as_str().unwrap()).exists(),
+        )
+        .await;
         assert_eq!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
         assert!(!std::path::Path::new(&format!("/proc/{decoder}")).exists());
         return;
@@ -1518,7 +1544,12 @@ async fn exercise_permit(
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         gate.write_all(b"go\n").await.unwrap();
-        bounded_until(|| std::path::Path::new(attempt["exit"].as_str().unwrap()).exists()).await;
+        bounded_until(
+            scenario,
+            "attempt exit receipt after permit cancellation",
+            || std::path::Path::new(attempt["exit"].as_str().unwrap()).exists(),
+        )
+        .await;
         assert_eq!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
         let recovered = LocalDeployment::new(CancellationToken::new())
             .await
@@ -1590,14 +1621,14 @@ async fn exercise_permit(
     assert_eq!(read().await.phase, "rolled_back");
 }
 
-async fn bounded_until(mut condition: impl FnMut() -> bool) {
+async fn bounded_until(scenario: &str, event: &str, mut condition: impl FnMut() -> bool) {
     tokio::time::timeout(std::time::Duration::from_secs(4), async {
         while !condition() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("{scenario}: timed out waiting for {event}"));
 }
 
 async fn adoption_contract(

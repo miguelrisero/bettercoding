@@ -90,6 +90,12 @@ fn queued_action_type(
 
 const WORKSPACE_TOUCH_DEBOUNCE: Duration = Duration::from_mins(2);
 
+#[derive(Clone, Default)]
+struct PendingClaudeStart {
+    cancel: CancellationToken,
+    done: CancellationToken,
+}
+
 struct TrackedChild {
     spawned: executors::executors::SpawnedChild,
     reaped: bool,
@@ -142,6 +148,7 @@ pub struct LocalContainerService {
     workspace_manager: WorkspaceManager,
     child_store: Arc<RwLock<HashMap<Uuid, Arc<RwLock<TrackedChild>>>>>,
     cancellation_tokens: Arc<RwLock<HashMap<Uuid, CancellationToken>>>,
+    pending_claude: Arc<RwLock<HashMap<Uuid, PendingClaudeStart>>>,
     msg_stores: Arc<RwLock<HashMap<Uuid, Arc<MsgStore>>>>,
     /// Tracks background tasks that stream logs to the database.
     /// When stopping execution, we await these to ensure logs are fully persisted.
@@ -183,6 +190,7 @@ impl LocalContainerService {
             workspace_manager,
             child_store,
             cancellation_tokens,
+            pending_claude: Default::default(),
             msg_stores,
             db_stream_handles,
             exit_monitor_handles,
@@ -1931,23 +1939,81 @@ impl ContainerService for LocalContainerService {
         };
         #[cfg(not(target_os = "linux"))]
         let inventory_hint = None;
-        let spawned = executor_action
+        let id = execution_process.id;
+        #[cfg(target_os = "linux")]
+        let pending = if executor_action.claude_resume_id().is_some() {
+            let pending = PendingClaudeStart::default();
+            self.pending_claude
+                .write()
+                .await
+                .insert(id, pending.clone());
+            Some(pending)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let pending: Option<PendingClaudeStart> = None;
+        let _done = pending
+            .as_ref()
+            .map(|start| start.done.clone().drop_guard());
+        let result = executor_action
             .spawn_with_budget(
                 &current_dir,
                 approvals_service,
                 &env,
                 Duration::from_secs(30),
                 inventory_hint,
+                pending.as_ref().map(|start| start.cancel.clone()),
             )
-            .await?;
+            .await;
+        let spawned = match result {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                if let Some(pending) = pending {
+                    let mut starts = self.pending_claude.write().await;
+                    starts.remove(&id);
+                    if pending.cancel.is_cancelled() {
+                        return Err(
+                            executors::executors::ExecutorError::ClaudeResumeCancelled.into()
+                        );
+                    }
+                }
+                return Err(error.into());
+            }
+        };
         let mut tracked = TrackedChild {
             spawned,
             reaped: false,
         };
+        let mut starts = if pending.is_some() {
+            Some(self.pending_claude.write().await)
+        } else {
+            None
+        };
+        if pending
+            .as_ref()
+            .is_some_and(|start| start.cancel.is_cancelled())
+        {
+            if tracked.is_guarded() {
+                tracked
+                    .reap_guarded()
+                    .await
+                    .map_err(ContainerError::KillFailed)?;
+            } else {
+                command::kill_process_group(&mut tracked.spawned.child).await?;
+            }
+            if let Some(starts) = &mut starts {
+                starts.remove(&id);
+            }
+            return Err(executors::executors::ExecutorError::ClaudeResumeCancelled.into());
+        }
         if let Err(error) = self
             .track_child_msgs_in_store(execution_process.id, &mut tracked.spawned.child)
             .await
         {
+            if let Some(starts) = &mut starts {
+                starts.remove(&id);
+            }
             if tracked.is_guarded() {
                 if let Err(reap_error) = tracked.reap_guarded().await {
                     self.add_child_to_store(execution_process.id, tracked).await;
@@ -1972,6 +2038,9 @@ impl ContainerService for LocalContainerService {
         // Spawn unified exit monitor: watches OS exit and optional executor signal
         let hn = self.spawn_exit_monitor(&execution_process.id, exit_signal);
         self.add_exit_monitor_handle(execution_process.id, hn).await;
+        if let Some(starts) = &mut starts {
+            starts.remove(&id);
+        }
 
         Ok(())
     }
@@ -1981,6 +2050,34 @@ impl ContainerService for LocalContainerService {
         execution_process: &ExecutionProcess,
         status: ExecutionProcessStatus,
     ) -> Result<(), ContainerError> {
+        let pending = {
+            let starts = self.pending_claude.read().await;
+            starts.get(&execution_process.id).map(|start| {
+                start.cancel.cancel();
+                start.done.clone()
+            })
+        };
+        if let Some(done) = pending {
+            done.cancelled().await;
+            self.pending_claude
+                .write()
+                .await
+                .remove(&execution_process.id);
+            if self
+                .get_child_from_store(&execution_process.id)
+                .await
+                .is_none()
+            {
+                ExecutionProcess::update_completion(
+                    &self.db.pool,
+                    execution_process.id,
+                    status,
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
         let child = self
             .get_child_from_store(&execution_process.id)
             .await
@@ -2921,6 +3018,7 @@ mod tests {
             workspace_manager: WorkspaceManager::new(db.clone()),
             child_store: Arc::new(RwLock::new(HashMap::new())),
             cancellation_tokens: Arc::new(RwLock::new(HashMap::new())),
+            pending_claude: Default::default(),
             msg_stores: Arc::new(RwLock::new(HashMap::new())),
             db_stream_handles: Arc::new(RwLock::new(HashMap::new())),
             exit_monitor_handles: Arc::new(RwLock::new(HashMap::new())),

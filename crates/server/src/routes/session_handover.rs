@@ -797,6 +797,7 @@ async fn launch_fallback(
         match saved {
             Ok(result) if result.rows_affected() == 1 => (),
             other => {
+                // EOF preserves a spawned Claude for reconciliation. Revoke only after the cleanup write.
                 tracing::warn!(operation_id = %op.operation_id, error = ?other.err(), "could not persist fallback cleanup; leaving the operation pending");
                 return Ok(true);
             }

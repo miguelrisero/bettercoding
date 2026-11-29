@@ -84,15 +84,32 @@ impl ExecutorAction {
         env: &ExecutionEnv,
         budget: std::time::Duration,
         inventory_hint: Option<std::path::PathBuf>,
+        start_cancel: Option<crate::executors::CancellationToken>,
     ) -> Result<SpawnedChild, ExecutorError> {
         #[cfg(target_os = "linux")]
         if self.claude_resume_id().is_some() {
             let mut env = env.clone();
             env.claude_resume_budget = Some(budget);
             env.claude_inventory_hint = inventory_hint;
+            env.claude_start_cancel = start_cancel;
+            #[cfg(test)]
+            if let Some((claude, _)) = &env.claude_fixture
+                && let ExecutorActionType::CodingAgentFollowUpRequest(request) = self.typ()
+            {
+                use crate::executors::StandardCodingAgentExecutor;
+                return claude
+                    .spawn_follow_up(
+                        &request.effective_dir(current_dir),
+                        &request.prompt,
+                        &request.session_id,
+                        request.reset_to_message_id.as_deref(),
+                        &env,
+                    )
+                    .await;
+            }
             return self.spawn(current_dir, approvals, &env).await;
         }
-        let _ = inventory_hint;
+        let _ = (inventory_hint, start_cancel);
         tokio::time::timeout(budget, self.spawn(current_dir, approvals, env))
             .await
             .map_err(|_| ExecutorError::LaunchTimeout)?

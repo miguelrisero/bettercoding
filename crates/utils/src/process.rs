@@ -29,6 +29,81 @@ pub fn process_exit_status(
     })
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn proc_stat_accepts_non_utf8_comm() {
+    let stat = b"123 (worker)\xff) Z 1 123 123 0 0 0 0 0 0 0 0 0 0 0 0 0 2 0 456";
+    let mut fields = proc_stat_fields(stat).unwrap();
+    assert_eq!(fields.next(), Some("Z"));
+    assert_eq!(fields.nth(1), Some("123"));
+    assert_eq!(fields.nth(16), Some("456"));
+}
+
+#[cfg(target_os = "linux")]
+fn proc_stat_fields(stat: &[u8]) -> std::io::Result<std::str::SplitWhitespace<'_>> {
+    let end = stat
+        .iter()
+        .rposition(|&byte| byte == b')')
+        .ok_or_else(|| std::io::Error::other("process stat has no comm terminator"))?;
+    Ok(std::str::from_utf8(&stat[end + 1..])
+        .map_err(std::io::Error::other)?
+        .split_whitespace())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn zombie_leader_does_not_hide_live_group_worker() {
+    let fixture =
+        tempfile::tempdir_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+            .unwrap();
+    let root = fixture.path();
+    std::fs::create_dir_all(root.join("task/124")).unwrap();
+    std::fs::write(root.join("stat"), b"123 (leader) Z 1 123 123").unwrap();
+    let worker = root.join("task/124/stat");
+    std::fs::write(&worker, b"124 (worker) S 1 123 123").unwrap();
+    assert!(live_group_task(root, 123).unwrap());
+    std::fs::write(worker, b"124 (worker) Z 1 123 123").unwrap();
+    assert!(!live_group_task(root, 123).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+fn live_group_task(path: &std::path::Path, group: i32) -> std::io::Result<bool> {
+    let no_task = |error: &std::io::Error| {
+        error.kind() == std::io::ErrorKind::NotFound
+            || error.raw_os_error() == Some(nix::libc::ESRCH)
+    };
+    let stat = match std::fs::read(path.join("stat")) {
+        Ok(stat) => stat,
+        Err(error) if no_task(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut fields = proc_stat_fields(&stat)?;
+    let state = fields.next();
+    if fields.nth(1).and_then(|field| field.parse::<i32>().ok()) != Some(group) {
+        return Ok(false);
+    }
+    if !matches!(state, Some("Z" | "X")) {
+        return Ok(true);
+    }
+    // A thread-group leader can be a zombie while its workers still write.
+    let tasks = match std::fs::read_dir(path.join("task")) {
+        Ok(tasks) => tasks,
+        Err(error) if no_task(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for task in tasks {
+        let stat = match std::fs::read(task?.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if no_task(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        if !matches!(proc_stat_fields(&stat)?.next(), Some("Z" | "X")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(target_os = "linux")]
 pub async fn reap_guarded_process_group(child: &mut AsyncGroupChild) -> std::io::Result<()> {
     use command_group::{Signal, UnixChildExt};
@@ -39,9 +114,9 @@ pub async fn reap_guarded_process_group(child: &mut AsyncGroupChild) -> std::io:
         .ok_or_else(|| std::io::Error::other("process group leader missing"))? as i32;
     let leader = Pid::from_raw(pid);
     let identity = || -> std::io::Result<String> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
-        stat.rsplit_once(')')
-            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+        proc_stat_fields(&stat)?
+            .nth(19)
             .map(str::to_owned)
             .ok_or_else(|| std::io::Error::other("process start identity missing"))
     };
@@ -72,28 +147,8 @@ pub async fn reap_guarded_process_group(child: &mut AsyncGroupChild) -> std::io:
             {
                 continue;
             }
-            let stat = match std::fs::read(entry.path().join("stat")) {
-                Ok(stat) => stat,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) if error.raw_os_error() == Some(Errno::ESRCH as i32) => continue,
-                Err(error) => return Err(error),
-            };
-            if let Some(end) = stat.iter().rposition(|&byte| byte == b')') {
-                let mut fields = std::str::from_utf8(&stat[end + 1..])
-                    .map_err(std::io::Error::other)?
-                    .split_whitespace();
-                if !matches!(fields.next(), Some("Z" | "X"))
-                    && fields.nth(1).and_then(|group| group.parse::<i32>().ok()) == Some(pid)
-                {
-                    return Ok(true);
-                }
+            if live_group_task(&entry.path(), pid)? {
+                return Ok(true);
             }
         }
         Ok(false)

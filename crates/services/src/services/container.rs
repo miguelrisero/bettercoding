@@ -1389,11 +1389,18 @@ pub trait ContainerService {
                 .write()
                 .await
                 .remove(&execution_process.id);
-            // Mark process as failed
+            let status = if matches!(
+                start_error,
+                ContainerError::ExecutorError(ExecutorError::ClaudeResumeCancelled)
+            ) {
+                ExecutionProcessStatus::Killed
+            } else {
+                ExecutionProcessStatus::Failed
+            };
             if let Err(update_error) = ExecutionProcess::update_completion(
                 &self.db().pool,
                 execution_process.id,
-                ExecutionProcessStatus::Failed,
+                status,
                 None,
             )
             .await

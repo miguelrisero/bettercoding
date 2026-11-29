@@ -179,8 +179,13 @@ async fn pane_identity_in_scratch(root: &Path) {
         &fake_bin.join("zstd"),
         r#"#!/bin/sh
 set -eu
+if [ "$2" = -t ] && [ -f "${0%/*}/headless-decoder-cwd" ]; then
+    IFS= read -r cwd < "${0%/*}/headless-decoder-cwd"
+    cd "$cwd"
+fi
 if [ "$2" = -t ] && [ -p .restore-gate ]; then
     printf '%s\n' "$PPID" > .restore-pid
+    printf '%s\n' "$$" > .decoder-pid
     : > .restore-ready
     IFS= read -r release < .restore-gate
 fi
@@ -306,7 +311,12 @@ fi
         &headless,
         r#"#!/bin/sh
 set -eu
+IFS= read -r stat < /proc/$$/stat
+printf '%s\n' "$stat" > .headless-owner
 printf '%s\n' "$$" "$HOME" "$CLAUDE_CONFIG_DIR" "$@" > .headless-args
+if [ -f .with-descendant ]; then
+    /bin/sh -c 'trap "" TERM; IFS= read -r stat < /proc/$$/stat; printf "%s\n" "$stat" > .headless-descendant; exec /bin/sleep 60' &
+fi
 printf '%s\n' "$$" > .headless-ready
 IFS= read -r release < .headless-gate
 "#,
@@ -896,7 +906,9 @@ IFS= read -r release < .headless-gate
     queued_resume_preserves_control(&app, &deployment, root, &dirs, &socket.0).await;
     #[cfg(debug_assertions)]
     headless_finish_dispatches_same_conversation(&deployment, root, &dirs).await;
-    corrupt_headless_resume_preserves_queue(&app, &deployment, root, &dirs).await;
+    tracking_failure_reaps_headless_child(&deployment, root, &dirs).await;
+    corrupt_headless_resume_preserves_queue(&app, &deployment, root, &dirs, false).await;
+    corrupt_headless_resume_preserves_queue(&app, &deployment, root, &dirs, true).await;
     shutdown.cancel();
     let paths = dirs
         .0
@@ -982,7 +994,11 @@ async fn headless_finish_dispatches_same_conversation(
     );
     let gate = cwd.join(".headless-gate");
     fifo(&gate);
-    let guard = FixtureHeadlessChild { gate };
+    let guard = FixtureHeadlessChild {
+        gate,
+        cwd: cwd.clone(),
+    };
+    fs::write(cwd.join(".with-descendant"), "").unwrap();
     let container = deployment.container();
     let first = container
         .start_execution(
@@ -998,6 +1014,11 @@ async fn headless_finish_dispatches_same_conversation(
         .unwrap();
     wait_for_file(&cwd.join(".headless-ready")).await;
     let first_pid = fs::read_to_string(cwd.join(".headless-ready")).unwrap();
+    wait_for_file(&cwd.join(".headless-descendant")).await;
+    let descendant_stat = fs::read_to_string(cwd.join(".headless-descendant")).unwrap();
+    let (descendant, group, _) = fixture_identity(&descendant_stat).unwrap();
+    assert_eq!(group, first_pid.trim().parse::<u32>().unwrap());
+    fs::remove_file(cwd.join(".with-descendant")).unwrap();
     SessionQueuedMessage::store(
         pool,
         session.id,
@@ -1013,6 +1034,20 @@ async fn headless_finish_dispatches_same_conversation(
         .drain_on_executor_finish_in_fixture(session.id)
         .await;
     release_gate(&guard.gate).await;
+    let config_dir = root.join("claude config");
+    let acquire = || {
+        utils::claude_transcript_restore::ConversationLock::acquire(
+            &root.join("home"),
+            Some(&config_dir),
+            &cwd,
+            &native,
+            std::os::unix::fs::MetadataExt::uid(&fs::metadata(&cwd).unwrap()),
+        )
+    };
+    assert!(matches!(
+        acquire(),
+        Err(utils::claude_transcript_restore::RestoreError::Busy { .. })
+    ));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if fs::read_to_string(cwd.join(".headless-ready"))
@@ -1026,6 +1061,7 @@ async fn headless_finish_dispatches_same_conversation(
     .await
     .expect("finish hook did not start the follow-up on its first attempt");
     assert!(!Path::new(&format!("/proc/{}", first_pid.trim())).exists());
+    wait_process_exit(descendant).await;
     let args = fs::read_to_string(cwd.join(".headless-args")).unwrap();
     assert!(args.contains(&format!("--resume\n{native}\n")));
     release_gate(&guard.gate).await;
@@ -1049,6 +1085,7 @@ async fn corrupt_headless_resume_preserves_queue(
     deployment: &LocalDeployment,
     root: &Path,
     dirs: &WorkspaceDirs,
+    cancelled: bool,
 ) {
     use db::models::{
         coding_agent_turn::{CodingAgentTurn, CreateCodingAgentTurn},
@@ -1069,7 +1106,12 @@ async fn corrupt_headless_resume_preserves_queue(
     };
 
     let pool = &deployment.db().pool;
-    let (workspace, cwd, native) = resume_workspace(pool, root, "corrupt-headless", dirs).await;
+    let name = if cancelled {
+        "cancel-headless"
+    } else {
+        "corrupt-headless"
+    };
+    let (workspace, cwd, native) = resume_workspace(pool, root, name, dirs).await;
     let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
         .await
         .unwrap()
@@ -1091,7 +1133,7 @@ async fn corrupt_headless_resume_preserves_queue(
     )
     .await
     .unwrap();
-    archive_fixture(&root.join("claude config"), &native, true);
+    let transcript = archive_fixture(&root.join("claude config"), &native, !cancelled);
     let executor_config = ExecutorConfig {
         variant: Some("FIXTURE_HEADLESS".into()),
         ..ExecutorConfig::new(BaseCodingAgent::ClaudeCode)
@@ -1138,14 +1180,84 @@ async fn corrupt_headless_resume_preserves_queue(
     )
     .await
     .unwrap();
-    let response = app.clone().oneshot(Request::post(format!("/api/sessions/{}/follow-up", binding.session_id))
+    let request = Request::post(format!("/api/sessions/{}/follow-up", binding.session_id))
         .header("content-type", "application/json")
-        .body(Body::from(serde_json::json!({"prompt": "keep this prompt", "executor_config": executor_config}).to_string())).unwrap()).await.unwrap();
+        .body(Body::from(
+            serde_json::json!({"prompt": "keep this prompt", "executor_config": executor_config})
+                .to_string(),
+        ))
+        .unwrap();
+    let archive = transcript.with_extension("jsonl.zst");
+    let record = transcript.with_extension("jsonl.zst.meta");
+    let before = (fs::read(&archive).unwrap(), fs::read(&record).unwrap());
+    if cancelled {
+        fifo(&cwd.join(".restore-gate"));
+        fs::write(
+            root.join("bin/headless-decoder-cwd"),
+            format!("{}\n", cwd.display()),
+        )
+        .unwrap();
+    }
+    let response = tokio::spawn(app.clone().oneshot(request));
+    if cancelled {
+        use services::services::container::ContainerService;
+        wait_for_file(&cwd.join(".restore-ready")).await;
+        let decoder: u32 = fs::read_to_string(cwd.join(".decoder-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let current = ExecutionProcess::find_by_session_id(pool, binding.session_id, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|process| process.id != previous.id)
+            .unwrap();
+        assert_eq!(current.status, ExecutionProcessStatus::Running);
+        deployment
+            .container()
+            .stop_execution(&current, ExecutionProcessStatus::Killed)
+            .await
+            .unwrap();
+        assert!(!Path::new(&format!("/proc/{decoder}/stat")).exists());
+        assert_eq!(
+            ExecutionProcess::find_by_id(pool, current.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ExecutionProcessStatus::Killed
+        );
+    }
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let status = response.status();
     let body = to_bytes(response.into_body(), 16_384).await.unwrap();
     let body = String::from_utf8_lossy(&body);
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert!(body.contains("decoder archive test failed"), "{body}");
+    if cancelled {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            ExecutionProcess::find_by_session_id(pool, binding.session_id, false)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|process| process.id != previous.id)
+                .unwrap()
+                .status,
+            ExecutionProcessStatus::Killed
+        );
+        assert_eq!(
+            (fs::read(&archive).unwrap(), fs::read(&record).unwrap()),
+            before
+        );
+        assert!(!transcript.exists());
+    } else {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("decoder archive test failed"), "{body}");
+    }
     assert!(!cwd.join(".headless-args").exists());
     let queued = SessionQueuedMessage::find_active(pool, binding.session_id)
         .await
@@ -1162,18 +1274,173 @@ async fn corrupt_headless_resume_preserves_queue(
     .unwrap();
 }
 
+async fn tracking_failure_reaps_headless_child(
+    deployment: &LocalDeployment,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+) {
+    use db::models::execution_process::{
+        CreateExecutionProcess, ExecutionProcess, ExecutionProcessRunReason,
+    };
+    use executors::{
+        actions::{
+            ExecutorAction, ExecutorActionType, coding_agent_follow_up::CodingAgentFollowUpRequest,
+        },
+        executors::BaseCodingAgent,
+        profile::ExecutorConfig,
+    };
+    use services::services::container::ContainerService;
+    let pool = &deployment.db().pool;
+    let (workspace, cwd, native) = resume_workspace(pool, root, "tracking-failure", dirs).await;
+    let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+        .await
+        .unwrap()
+        .unwrap();
+    let workspace = Workspace::find_by_id(pool, workspace)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = root.join("claude config");
+    let action = ExecutorAction::new(
+        ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
+            prompt: "tracking fixture".into(),
+            session_id: native.clone(),
+            reset_to_message_id: None,
+            executor_config: ExecutorConfig {
+                variant: Some("FIXTURE_HEADLESS".into()),
+                ..ExecutorConfig::new(BaseCodingAgent::ClaudeCode)
+            },
+            working_dir: None,
+        }),
+        None,
+    );
+    let process = ExecutionProcess::create(
+        pool,
+        &CreateExecutionProcess {
+            session_id: binding.session_id,
+            executor_action: action.clone(),
+            run_reason: ExecutionProcessRunReason::CodingAgent,
+        },
+        Uuid::new_v4(),
+        &[],
+    )
+    .await
+    .unwrap();
+    let gate = cwd.join(".headless-gate");
+    fifo(&gate);
+    let _cleanup = FixtureHeadlessChild {
+        gate,
+        cwd: cwd.clone(),
+    };
+    let container = deployment.container();
+    // Hold the read in track_child_msgs_in_store, then let it observe the missing store.
+    let stores = container.msg_stores().write().await;
+    let start = container.start_execution_inner(&workspace, &process, &action);
+    let observe = async {
+        wait_for_file(&cwd.join(".headless-ready")).await;
+        let pid = fs::read_to_string(cwd.join(".headless-ready")).unwrap();
+        let acquire = || {
+            utils::claude_transcript_restore::ConversationLock::acquire(
+                &root.join("home"),
+                Some(&config),
+                &cwd,
+                &native,
+                std::os::unix::fs::MetadataExt::uid(&fs::metadata(&cwd).unwrap()),
+            )
+        };
+        assert!(matches!(
+            acquire(),
+            Err(utils::claude_transcript_restore::RestoreError::Busy { .. })
+        ));
+        drop(stores);
+        pid
+    };
+    let (result, pid) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(start, observe)
+    })
+    .await
+    .unwrap();
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("MsgStore not found")
+    );
+    assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
+    let _lock = utils::claude_transcript_restore::ConversationLock::acquire(
+        &root.join("home"),
+        Some(&config),
+        &cwd,
+        &native,
+        std::os::unix::fs::MetadataExt::uid(&fs::metadata(&cwd).unwrap()),
+    )
+    .unwrap();
+}
+
 struct FixtureHeadlessChild {
     gate: PathBuf,
+    cwd: PathBuf,
+}
+
+fn fixture_identity(stat: &str) -> Option<(u32, u32, &str)> {
+    let (name, tail) = stat.rsplit_once(')')?;
+    let pid = name.split_whitespace().next()?.parse().ok()?;
+    let mut fields = tail.split_whitespace();
+    let group = fields.nth(2)?.parse().ok()?;
+    Some((pid, group, fields.nth(16)?))
 }
 
 impl Drop for FixtureHeadlessChild {
     fn drop(&mut self) {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(0o4000)
-            .open(&self.gate)
-            .and_then(|mut gate| gate.write_all(b"go\n"));
+        let records = [".headless-owner", ".headless-descendant"]
+            .map(|name| fs::read_to_string(self.cwd.join(name)).unwrap_or_default());
+        let owned = |pid, group, start| {
+            fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                fixture_identity(&stat) == Some((pid, group, start))
+                    && stat.rsplit_once(')').is_some_and(|(_, fields)| {
+                        !matches!(fields.split_whitespace().next(), Some("Z" | "X"))
+                    })
+            })
+        };
+        let Some((leader, group, _)) = fixture_identity(&records[0]) else {
+            return;
+        };
+        if leader != group {
+            return;
+        }
+        for signal in ["-TERM", "-KILL"] {
+            let mut sent = false;
+            for record in &records {
+                if let Some((pid, member, start)) = fixture_identity(record)
+                    && member == group
+                    && owned(pid, group, start)
+                {
+                    sent = true;
+                    let _ = Command::new("/bin/kill")
+                        .args([signal, &pid.to_string()])
+                        .status();
+                }
+            }
+            if sent && signal == "-TERM" {
+                std::thread::park_timeout(std::time::Duration::from_secs(2));
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for record in &records {
+            if let Some((pid, member, start)) = fixture_identity(record)
+                && member == group
+            {
+                while owned(pid, group, start) && std::time::Instant::now() < deadline {
+                    std::thread::park_timeout(std::time::Duration::from_millis(10));
+                }
+                if !std::thread::panicking() {
+                    assert!(
+                        !owned(pid, group, start),
+                        "fixture process {pid} survived teardown"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1317,6 +1584,10 @@ async fn queued_resume_preserves_control(
         fs::create_dir(&headless_cwd).unwrap();
         let gate = headless_cwd.join(".headless-gate");
         fifo(&gate);
+        let headless_child = FixtureHeadlessChild {
+            gate,
+            cwd: headless_cwd.clone(),
+        };
         container
             .start_execution_inner(&workspace_row, &executor, &action)
             .await
@@ -1325,7 +1596,6 @@ async fn queued_resume_preserves_control(
         let args = fs::read_to_string(headless_cwd.join(".headless-args")).unwrap();
         let mut args = args.lines();
         let headless_pid: u32 = args.next().unwrap().parse().unwrap();
-        let headless_child = FixtureHeadlessChild { gate };
         assert_eq!(args.next(), root.join("home").to_str());
         assert_eq!(args.next(), config.to_str());
         let args: Vec<_> = args.collect();

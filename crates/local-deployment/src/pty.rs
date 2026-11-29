@@ -1141,7 +1141,12 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                     };
                     let mut byte = 0;
                     let result = match stream.read(std::slice::from_mut(&mut byte)) {
-                        Ok(0) if spawned => ready,
+                        // After durable consumption and spawn, a disconnected server leaves
+                        // the verified child for reconciliation. Only an explicit revocation kills it.
+                        Ok(0) if spawned => {
+                            grant.take();
+                            return Ok(ready);
+                        }
                         Ok(1) if ready && byte == b'+' => true,
                         Ok(1) => anyhow::bail!("handover launch permit revoked"),
                         Ok(_) => {
@@ -1276,7 +1281,9 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                                 "{}",
                                 std::process::id()
                             )?;
-                            finish_resume_receipts(attempt_dir);
+                            if permit.is_none() {
+                                finish_resume_receipts(attempt_dir);
+                            }
                         }
                         Ok(())
                     },
@@ -1296,6 +1303,12 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
         tracing::warn!(%error, "could not release the Claude helper reservation");
     }
     let status = run?;
+    if confirmed && permit.is_some() {
+        let attempt_dir = Path::new(result)
+            .parent()
+            .expect("validated attempt directory");
+        finish_resume_receipts(attempt_dir);
+    }
     anyhow::ensure!(
         confirmed || diagnostic,
         "the helper exited before confirming Claude in the pane"
