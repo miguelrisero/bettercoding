@@ -14,6 +14,7 @@ function publication(version: number): InputDetail {
       status: 'open',
       priority: 'P2',
       sequence: version,
+      expires_at: null,
       show_at: null,
       created_at: '2026-11-01T00:00:00Z',
       updated_at: '2026-11-01T00:00:00Z',
@@ -30,6 +31,8 @@ function publication(version: number): InputDetail {
       },
     },
     answers: [],
+    thread: [],
+    awaiting_agent: false,
   };
 }
 

@@ -1,5 +1,6 @@
-import type { InputDetail } from 'shared/types';
+import type { InputAnswer, InputDetail } from 'shared/types';
 import type { InputSort } from '@/shared/stores/useUiPreferencesStore';
+import { TAP_SLOP_PX } from '@/shared/lib/terminalTouchGestures';
 
 const RECOMMENDED = /\s*\(recommended\)\s*$/i;
 
@@ -29,27 +30,15 @@ export function compareInputs(
 export function nextOpenInput(
   inputs: InputDetail[],
   current: InputDetail,
-  sort: InputSort,
-  closeOrder?: readonly string[]
+  sort: InputSort
 ): string | null {
-  if (!closeOrder)
-    current = inputs.find((d) => d.input.id === current.input.id) ?? current;
-  const open = inputs.filter(
-    (d) => d.input.status === 'open' && d.input.id !== current.input.id
-  );
-  const index = closeOrder?.indexOf(current.input.id) ?? -1;
-  if (closeOrder && index >= 0) {
-    const pending = new Set(open.map((d) => d.input.id));
-    const earlier = closeOrder.slice(0, index).reverse();
-    const neighbor =
-      closeOrder.slice(index + 1).find((id) => pending.has(id)) ??
-      earlier.find((id) => pending.has(id));
-    if (neighbor) return neighbor;
-  }
-  open.sort((a, b) => compareInputs(a, b, sort));
+  current = inputs.find((d) => d.input.id === current.input.id) ?? current;
+  const open = inputs
+    .filter((d) => d.input.status === 'open' && d.input.id !== current.input.id)
+    .sort((a, b) => compareInputs(a, b, sort));
   return (
     open.find((d) => compareInputs(d, current, sort) > 0)?.input.id ??
-    (closeOrder ? open.at(-1) : open[0])?.input.id ??
+    open[0]?.input.id ??
     null
   );
 }
@@ -70,4 +59,48 @@ export function inputNavigationIsCurrent(
   selectedId: string | null
 ): boolean {
   return started === current && selectedId === fromId;
+}
+
+// Use the app's touch slop so taps and small movements cannot change cards.
+export function inputSwipeStep(dx: number, dy: number): -1 | 1 | null {
+  if (Math.abs(dx) <= TAP_SLOP_PX || Math.abs(dx) <= Math.abs(dy)) return null;
+  return dx < 0 ? 1 : -1;
+}
+
+export function readInputDraft(
+  storage: Pick<Storage, 'getItem'>,
+  key: string,
+  followUpKey: string,
+  useSavedMessage: boolean
+): InputAnswer {
+  const saved: InputAnswer | null = JSON.parse(storage.getItem(key) ?? 'null');
+  return {
+    choice_id: saved?.choice_id ?? null,
+    text:
+      saved?.text || (useSavedMessage ? storage.getItem(followUpKey) : null),
+  };
+}
+
+export type PriorInputDraft = { key: string; answer: InputAnswer };
+
+export function consumeInputDraft(
+  drafts: Map<string, InputAnswer>,
+  key: string,
+  submitted: InputAnswer
+): InputAnswer | null {
+  if (drafts.get(key) !== submitted) return null;
+  // A newer version may still hold a copy of the submitted draft.
+  const empty = { choice_id: null, text: null };
+  drafts.set(key, empty);
+  return empty;
+}
+
+export function availablePriorInputDraft(
+  prior: PriorInputDraft | null,
+  drafts: ReadonlyMap<string, InputAnswer>,
+  busy: boolean
+): InputAnswer | null {
+  if (busy || !prior) return null;
+  const answer = drafts.get(prior.key) ?? prior.answer;
+  return answer.choice_id || answer.text ? answer : null;
 }

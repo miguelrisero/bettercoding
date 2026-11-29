@@ -156,6 +156,26 @@ describe('Input status actions', () => {
       })
     );
   });
+  it('posts a follow-up with explicit host routing and no answer', async () => {
+    const request = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ success: true, data: { sequence: 2 } }))
+    );
+    setLocalApiTransport({ request, openWebSocket: vi.fn() });
+    const body = {
+      request_id: 'follow-up',
+      expected_sequence: 1,
+      text: 'Do not act yet',
+    };
+    await inputsApi.followUp('workspace', 'remote-host', 'input', body);
+    expect(request).toHaveBeenCalledWith(
+      '/api/host/remote-host/workspaces/workspace/inputs/input/follow-up',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(body) })
+    );
+    expect(
+      JSON.parse(String(request.mock.calls[0][1]?.body))
+    ).not.toHaveProperty('answer');
+  });
   it('loads every pending page for the panel and navigation', async () => {
     const request = vi
       .fn()
@@ -193,7 +213,7 @@ describe('Input status actions', () => {
       expect.anything()
     );
   });
-  it('requests only open Inputs for Pending and all terminal statuses for Done', async () => {
+  it('requests only open Inputs for Pending and includes expired Inputs in Done', async () => {
     const request = vi.fn(
       async () => new Response(JSON.stringify({ success: true, data: {} }))
     );
@@ -294,34 +314,6 @@ describe('Input status actions', () => {
       })
     );
   });
-  it('records acknowledgment through the owner close route', async () => {
-    const request = vi.fn(
-      async () => new Response(JSON.stringify({ success: true, data: {} }))
-    );
-    setLocalApiTransport({ request, openWebSocket: vi.fn() });
-    await inputsApi.status(
-      'workspace',
-      null,
-      'input',
-      7,
-      false,
-      'seen-request',
-      'marked_as_seen'
-    );
-    expect(request).toHaveBeenCalledOnce();
-    expect(request).toHaveBeenCalledWith(
-      '/api/workspaces/workspace/inputs/input/close',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({
-          expected_sequence: 7,
-          request_id: 'seen-request',
-          status: 'closed',
-          reason: 'marked_as_seen',
-        }),
-      })
-    );
-  });
   it('keeps conflict errors visible to the status caller', async () => {
     setLocalApiTransport({
       request: vi.fn(
@@ -360,4 +352,25 @@ describe('Input status actions', () => {
       JSON.parse(String(request.mock.calls[0][1]?.body))
     ).not.toHaveProperty('actor_kind');
   });
+  it.each(['close', 'keep_open'] as const)(
+    'sends the reply and disposition together through the answer route: %s',
+    async (disposition) => {
+      const request = vi.fn(
+        async () => new Response(JSON.stringify({ success: true, data: {} }))
+      );
+      setLocalApiTransport({ request, openWebSocket: vi.fn() });
+      const body = {
+        request_id: 'reply',
+        expected_sequence: 3,
+        version: 2,
+        answer: { choice_id: null, text: 'More context' },
+        disposition,
+      };
+      await inputsApi.answer('workspace', null, 'input', body);
+      expect(request).toHaveBeenCalledExactlyOnceWith(
+        '/api/workspaces/workspace/inputs/input/answer',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify(body) })
+      );
+    }
+  );
 });

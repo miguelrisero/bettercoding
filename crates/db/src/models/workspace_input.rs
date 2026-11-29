@@ -1,5 +1,11 @@
 //! Application-enforced history. A process with SQLite write access can rewrite this ledger.
+use std::{borrow::Cow, cell::Cell};
+
 use chrono::{DateTime, Datelike, SecondsFormat, Timelike, Utc};
+use html5ever::tokenizer::{
+    BufferQueue, StartTag, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer, states::RawKind,
+};
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,6 +20,12 @@ fn required_nullable<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {
     Option::<String>::deserialize(deserializer)
+}
+fn serialize_allow_text<S: serde::Serializer>(
+    allow_text: &Option<bool>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_bool(allow_text.unwrap_or(true))
 }
 fn utc_string(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Nanos, true)
@@ -44,7 +56,10 @@ pub struct InputChoice {
 #[serde(deny_unknown_fields)]
 pub struct InputContract {
     pub choices: Vec<InputChoice>,
-    pub allow_text: bool,
+    // Always store a Boolean so older releases can still read new Inputs.
+    #[serde(default, serialize_with = "serialize_allow_text")]
+    #[ts(optional)]
+    pub allow_text: Option<bool>,
     pub allow_no_answer_yet: bool,
 }
 
@@ -135,6 +150,13 @@ pub struct SnoozeInput {
     pub show_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerDisposition {
+    Close,
+    KeepOpen,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnswerInput {
@@ -144,6 +166,19 @@ pub struct AnswerInput {
     #[ts(type = "number")]
     pub version: i64,
     pub answer: InputAnswer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub disposition: Option<AnswerDisposition>,
+}
+
+/// An owner message on an open Input. It records no answer and keeps the status open.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct FollowUpInput {
+    pub request_id: String,
+    #[ts(type = "number")]
+    pub expected_sequence: i64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, schemars::JsonSchema)]
@@ -189,6 +224,12 @@ pub struct InputDetail {
     pub input: WorkspaceInput,
     pub version: InputVersion,
     pub answers: Vec<InputEvent>,
+    /// Owner `follow_up_posted` events and `version_published` events in sequence
+    /// order. Version payloads omit `content.html`; read the version for the page.
+    pub thread: Vec<InputEvent>,
+    /// True while the Input is open and an owner follow-up is newer than the
+    /// creator agent's last published version.
+    pub awaiting_agent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
@@ -232,6 +273,9 @@ pub struct InputPage {
     pub next_cursor: Option<String>,
     #[ts(type = "number")]
     pub pending_count: i64,
+    /// Open Inputs whose newest owner follow-up has no later agent version.
+    #[ts(type = "number")]
+    pub awaiting_agent_count: i64,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -287,6 +331,7 @@ pub enum InputWrite {
     Status(InputStatusWrite),
     Undo(InputStatusWrite),
     Snooze(SnoozeInput),
+    FollowUp(FollowUpInput),
 }
 impl InputWrite {
     fn write_key(&self) -> (&str, i64) {
@@ -295,6 +340,7 @@ impl InputWrite {
             Self::Publish(v) => (&v.request_id, v.expected_sequence),
             Self::Answer(v) => (&v.request_id, v.expected_sequence),
             Self::Snooze(v) => (&v.request_id, v.expected_sequence),
+            Self::FollowUp(v) => (&v.request_id, v.expected_sequence),
             Self::Status(v) | Self::Undo(v) => (&v.request_id, v.expected_sequence),
         }
     }
@@ -336,9 +382,7 @@ fn event_hash(event: &InputEvent) -> String {
 impl InputContract {
     fn validate(&self) -> Result<()> {
         let mut ids = std::collections::HashSet::new();
-        if self.choices.len() > 100
-            || (!self.allow_text && self.choices.is_empty() && !self.allow_no_answer_yet)
-        {
+        if self.choices.len() > 100 {
             return Err(InputError::Code("SCHEMA_INVALID"));
         }
         for choice in &self.choices {
@@ -361,7 +405,6 @@ impl InputContract {
             .choice_id
             .as_ref()
             .is_some_and(|id| !self.choices.iter().any(|c| &c.id == id))
-            || (answer.text.as_ref().is_some_and(|text| !text.is_empty()) && !self.allow_text)
         {
             return Err(InputError::Code("ANSWER_INVALID"));
         }
@@ -374,15 +417,170 @@ impl InputContract {
     }
 }
 impl InputContent {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, workspace: Uuid) -> Result<()> {
         if self.html.len() > MAX_HTML_BYTES {
             return Err(InputError::Code("PAYLOAD_TOO_LARGE"));
         }
         if self.title.trim().is_empty() || self.title.len() > 512 {
             return Err(InputError::Code("SCHEMA_INVALID"));
         }
-        self.contract.validate()
+        self.contract.validate()?;
+        validate_image_sources(&self.html, workspace)
     }
+}
+
+fn validate_image_sources(html: &str, workspace: Uuid) -> Result<()> {
+    struct Images {
+        preview: String,
+        svg_depth: Cell<usize>,
+        invalid: Cell<bool>,
+    }
+    impl TokenSink for Images {
+        type Handle = ();
+
+        fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+            let TagToken(tag) = token else {
+                return TokenSinkResult::Continue;
+            };
+            let name: &str = &tag.name;
+            // shortcut: track SVG nesting only; use a tree builder if namespace recovery matters.
+            if name == "svg" {
+                let depth = self.svg_depth.get();
+                if tag.kind != StartTag {
+                    self.svg_depth.set(depth.saturating_sub(1));
+                } else if !tag.self_closing {
+                    self.svg_depth.set(depth + 1);
+                }
+            }
+            if tag.kind != StartTag {
+                return TokenSinkResult::Continue;
+            }
+            let attribute = |name: &str| {
+                tag.attrs
+                    .iter()
+                    .find(|attr| attr.name.local.as_ref() == name)
+                    .map(|attr| attr.value.as_ref())
+            };
+            let invalid = match name {
+                "img" => attribute("src").is_some_and(|source| {
+                    !is_embedded_raster(source)
+                        && workspace_image_path(source, &self.preview).is_none()
+                }),
+                "image" if self.svg_depth.get() > 0 => attribute("href")
+                    .or_else(|| attribute("xlink:href"))
+                    .is_some_and(|source| {
+                        !source.starts_with("blob:")
+                            && !source
+                                .get(..11)
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/"))
+                    }),
+                "script" | "style" if tag.self_closing && self.svg_depth.get() > 0 => {
+                    return TokenSinkResult::Continue;
+                }
+                "script" => return TokenSinkResult::RawData(RawKind::ScriptData),
+                "style" => return TokenSinkResult::RawData(RawKind::Rawtext),
+                _ if self.svg_depth.get() > 0 => return TokenSinkResult::Continue,
+                "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
+                    return TokenSinkResult::RawData(RawKind::Rawtext);
+                }
+                "title" | "textarea" => return TokenSinkResult::RawData(RawKind::Rcdata),
+                "plaintext" => return TokenSinkResult::Plaintext,
+                _ => return TokenSinkResult::Continue,
+            };
+            if invalid {
+                self.invalid.set(true);
+            }
+            TokenSinkResult::Continue
+        }
+
+        fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+            self.svg_depth.get() > 0
+        }
+    }
+
+    let input = BufferQueue::default();
+    input.push_back(html.into());
+    let tokenizer = Tokenizer::new(
+        Images {
+            preview: format!("workspaces/{workspace}/files/preview/"),
+            svg_depth: Cell::new(0),
+            invalid: Cell::new(false),
+        },
+        Default::default(),
+    );
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    if tokenizer.sink.invalid.get() {
+        return Err(InputError::Code("IMAGE_SOURCE_INVALID"));
+    }
+    Ok(())
+}
+
+// Match the embedded image pattern in input-rich-content.js.
+fn is_embedded_raster(source: &str) -> bool {
+    let Some((kind, data)) = source
+        .strip_prefix("data:image/")
+        .and_then(|source| source.split_once(";base64,"))
+    else {
+        return false;
+    };
+    matches!(
+        kind,
+        "png" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "x-icon"
+    ) && !data.is_empty()
+        && data.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '+' | '/' | '=')
+                // JavaScript's \s includes BOM but excludes NEL.
+                || (c.is_whitespace() && c != '\u{85}')
+                || c == '\u{feff}'
+        })
+}
+
+// Match inputImagePath; the server cannot check the browser's origin or host ID.
+fn workspace_image_path(source: &str, preview: &str) -> Option<()> {
+    let parsed;
+    let mut path = if source.starts_with("http://") || source.starts_with("https://") {
+        parsed = url::Url::parse(source).ok()?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some_and(|query| !query.is_empty())
+            || parsed
+                .fragment()
+                .is_some_and(|fragment| !fragment.is_empty())
+        {
+            return None;
+        }
+        parsed.path()
+    } else {
+        source
+    };
+    if !path.starts_with(".bettercoding-uploads/") {
+        let mut route = path.strip_prefix("/api/")?;
+        if let Some(host) = route.strip_prefix("host/") {
+            let (id, rest) = host.split_once('/')?;
+            image_path_segment(id)?;
+            route = rest;
+        }
+        path = route.strip_prefix(preview)?;
+    }
+    let mut segments = path.rsplit('/');
+    let last = image_path_segment(segments.next()?)?;
+    let (_, ext) = last.rsplit_once('.')?;
+    (matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico"
+    ) && segments.all(|segment| image_path_segment(segment).is_some()))
+    .then_some(())
+}
+
+fn image_path_segment(segment: &str) -> Option<Cow<'_, str>> {
+    let decoded = percent_decode_str(segment).decode_utf8().ok()?;
+    (!decoded.is_empty()
+        && !matches!(decoded.as_ref(), "." | "..")
+        && !decoded.contains(['%', '\\', '/', '?', '#'])
+        && !decoded.bytes().any(|b| b < 32))
+    .then_some(decoded)
 }
 
 fn validate_priority(priority: &str) -> Result<()> {
@@ -398,6 +596,10 @@ fn title_priority(title: &str) -> Option<String> {
     let level = rest.chars().next().filter(|c| ('0'..='4').contains(c))?;
     rest[1..].starts_with(" · ").then(|| format!("P{level}"))
 }
+
+/// Counts open Inputs by the `InputDetail::awaiting_agent` rule. Scheduled Inputs
+/// count too, because the agent still owes them a reply.
+const AWAITING_AGENT_COUNT: &str = "SELECT count(*) FROM workspace_inputs i WHERE i.workspace_id=? AND i.status='open' AND coalesce((SELECT max(e.sequence) FROM workspace_input_events e WHERE e.workspace_id=i.workspace_id AND e.input_id=i.id AND e.event_type='follow_up_posted' AND e.actor_kind='owner_ui'),0) > coalesce((SELECT max(e.sequence) FROM workspace_input_events e WHERE e.workspace_id=i.workspace_id AND e.input_id=i.id AND e.event_type='version_published' AND e.actor_kind='agent_mcp'),0)";
 
 impl WorkspaceInput {
     pub async fn set_priority(
@@ -463,6 +665,18 @@ impl WorkspaceInput {
             .ok_or(InputError::Code("NOT_FOUND"))?;
         let answers = sqlx::query_as("SELECT * FROM workspace_input_events WHERE workspace_id=? AND input_id=? AND event_type='answer_submitted' ORDER BY sequence")
             .bind(workspace).bind(id).fetch_all(&mut *connection).await?;
+        let thread: Vec<InputEvent> = sqlx::query_as("SELECT cursor,id,workspace_id,input_id,sequence,actor_kind,actor,event_type,version,json_remove(payload,'$.content.html') AS payload,request_id,request_hash,created_at,prev_hash,hash FROM workspace_input_events WHERE workspace_id=? AND input_id=? AND event_type IN ('follow_up_posted','version_published') ORDER BY sequence")
+            .bind(workspace).bind(id).fetch_all(&mut *connection).await?;
+        let last = |event_type: &str, actor_kind: &str| {
+            thread
+                .iter()
+                .filter(|e| e.event_type == event_type && e.actor_kind == actor_kind)
+                .map(|e| e.sequence)
+                .max()
+                .unwrap_or(0)
+        };
+        let awaiting_agent = input.status == "open"
+            && last("follow_up_posted", "owner_ui") > last("version_published", "agent_mcp");
         Ok(InputDetail {
             input,
             version: InputVersion {
@@ -473,6 +687,8 @@ impl WorkspaceInput {
                 content_hash,
             },
             answers,
+            thread,
+            awaiting_agent,
         })
     }
     pub async fn list(
@@ -508,11 +724,16 @@ impl WorkspaceInput {
         .bind(&now)
         .fetch_one(&mut *tx)
         .await?;
+        let (awaiting_agent_count,): (i64,) = sqlx::query_as(AWAITING_AGENT_COUNT)
+            .bind(workspace)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(InputPage {
             inputs,
             next_cursor,
             pending_count,
+            awaiting_agent_count,
         })
     }
     pub async fn events(
@@ -613,7 +834,7 @@ impl WorkspaceInput {
                 if request.external_key.is_empty() || request.external_key.len() > 256 {
                     return Err(InputError::Code("SCHEMA_INVALID"));
                 }
-                request.content.validate()?;
+                request.content.validate(workspace)?;
                 if let Some(priority) = &request.priority {
                     validate_priority(priority)?;
                 }
@@ -686,7 +907,7 @@ impl WorkspaceInput {
                         if !["open", "answered"].contains(&input.status.as_str()) {
                             return Err(InputError::Code("INVALID_TRANSITION"));
                         }
-                        request.content.validate()?;
+                        request.content.validate(workspace)?;
                         if let Some(priority) = request
                             .priority
                             .clone()
@@ -724,6 +945,21 @@ impl WorkspaceInput {
                         new_generation = true;
                         ("snoozed", json!({"show_at":input.show_at}))
                     }
+                    InputWrite::FollowUp(request) => {
+                        if !matches!(actor_kind, InputActorKind::OwnerUi) {
+                            return Err(InputError::Code("FORBIDDEN"));
+                        }
+                        if input.status != "open" {
+                            return Err(InputError::Code("INVALID_TRANSITION"));
+                        }
+                        if request.text.len() > MAX_ANSWER_BYTES {
+                            return Err(InputError::Code("PAYLOAD_TOO_LARGE"));
+                        }
+                        if request.text.trim().is_empty() {
+                            return Err(InputError::Code("SCHEMA_INVALID"));
+                        }
+                        ("follow_up_posted", json!({"text":request.text}))
+                    }
                     InputWrite::Answer(request) => {
                         if !matches!(actor_kind, InputActorKind::OwnerUi) {
                             return Err(InputError::Code("FORBIDDEN"));
@@ -737,13 +973,21 @@ impl WorkspaceInput {
                         let (contract, hash): (String, String) = sqlx::query_as("SELECT contract,content_hash FROM workspace_input_versions WHERE workspace_id=? AND input_id=? AND version=?").bind(workspace).bind(id).bind(input.current_version).fetch_one(&mut *tx).await?;
                         let no_answer = serde_json::from_str::<InputContract>(&contract)?
                             .validate_answer(&request.answer)?;
-                        if !no_answer {
-                            input.status = "answered".into();
+                        let mut payload = json!({"answer":request.answer,"no_answer_yet":no_answer,"content_hash":hash});
+                        if let Some(disposition) = request.disposition {
+                            payload["disposition"] = json!(disposition);
                         }
-                        (
-                            "answer_submitted",
-                            json!({"answer":request.answer,"no_answer_yet":no_answer,"content_hash":hash}),
-                        )
+                        match request.disposition {
+                            Some(AnswerDisposition::Close) => {
+                                payload["prior_status"] =
+                                    json!(if no_answer { "open" } else { "answered" });
+                                input.status = "closed".into();
+                            }
+                            Some(AnswerDisposition::KeepOpen) => {}
+                            None if !no_answer => input.status = "answered".into(),
+                            None => {}
+                        }
+                        ("answer_submitted", payload)
                     }
                     InputWrite::Status(request) => {
                         if !["closed", "cancelled"].contains(&request.status.as_str())
@@ -774,7 +1018,9 @@ impl WorkspaceInput {
                             return Err(InputError::Code("INVALID_TRANSITION"));
                         }
                         let last: InputEvent = sqlx::query_as("SELECT * FROM workspace_input_events WHERE workspace_id=? AND input_id=? ORDER BY sequence DESC LIMIT 1").bind(workspace).bind(id).fetch_one(&mut *tx).await?;
-                        if last.event_type != "closed"
+                        let closed_by_answer = last.event_type == "answer_submitted"
+                            && last.payload["disposition"] == json!(AnswerDisposition::Close);
+                        if (last.event_type != "closed" && !closed_by_answer)
                             || last.actor_kind != "owner_ui"
                             || last.actor != actor
                         {
@@ -1171,11 +1417,12 @@ mod tests {
                 include_str!("../../migrations/20261027090000_workspace_inputs.sql"),
                 include_str!("../../migrations/20261028120000_workspace_input_priority.sql"),
                 include_str!("../../migrations/20261030120000_workspace_input_schedule.sql"),
+                include_str!("../../migrations/20261122090000_workspace_input_follow_up.sql"),
             ] {
                 sqlx::raw_sql(migration).execute(&pool).await.unwrap();
             }
             if retain_rows {
-                sqlx::raw_sql("INSERT INTO workspace_inputs VALUES ('legacy',X'01','key','agent',1,'open',1,'old','old','P2',NULL,'event'); INSERT INTO workspace_input_versions VALUES (X'01','legacy',1,'title','html','{}','content-hash'); INSERT INTO workspace_input_events VALUES (7,'event',X'01','legacy',1,'agent_mcp','agent','created',1,'{}','request','request-hash','old','','hash'); INSERT INTO workspace_input_availability VALUES ('event',X'01','legacy','event','token','until','finished');").execute(&pool).await.unwrap();
+                sqlx::raw_sql("INSERT INTO workspace_inputs VALUES ('legacy',X'01','key','agent',1,'open',2,'old','old','P2',NULL,'event'); INSERT INTO workspace_input_versions VALUES (X'01','legacy',1,'title','html','{}','content-hash'); INSERT INTO workspace_input_events VALUES (7,'event',X'01','legacy',1,'agent_mcp','agent','created',1,'{}','request','request-hash','old','','hash'); INSERT INTO workspace_input_events VALUES (8,'follow-up',X'01','legacy',2,'owner_ui','owner','follow_up_posted',1,'{}','reply','reply-hash','old','hash','follow-up-hash'); INSERT INTO workspace_input_availability VALUES ('event',X'01','legacy','event','token','until','finished');").execute(&pool).await.unwrap();
             }
             sqlx::raw_sql("DELETE FROM sqlite_sequence WHERE name='workspace_input_events'; INSERT INTO sqlite_sequence(name,seq) VALUES ('workspace_input_events',77);").execute(&pool).await.unwrap();
             let tables = [
@@ -1197,7 +1444,7 @@ mod tests {
             let objects: Vec<(String,)> = sqlx::query_as("SELECT name FROM sqlite_master WHERE (name LIKE 'workspace_input%') AND type IN ('index','trigger') ORDER BY name").fetch_all(&pool).await.unwrap();
             let mut tx = pool.begin().await.unwrap();
             sqlx::raw_sql(include_str!(
-                "../../migrations/20261111090000_workspace_input_expiry.sql"
+                "../../migrations/20261122090001_workspace_input_expiry.sql"
             ))
             .execute(&mut *tx)
             .await
@@ -1251,10 +1498,39 @@ mod tests {
                     .execute(&pool)
                     .await
                     .unwrap();
-                let inserted = sqlx::query("INSERT INTO workspace_input_events(id,workspace_id,input_id,sequence,actor_kind,actor,event_type,version,payload,request_id,request_hash,created_at,prev_hash,hash) VALUES ('expiry',X'01','legacy',2,'system','input_expiry','expired',1,'{}','expiry','rh','now','hash','h2')").execute(&pool).await.unwrap();
+                let inserted = sqlx::query("INSERT INTO workspace_input_events(id,workspace_id,input_id,sequence,actor_kind,actor,event_type,version,payload,request_id,request_hash,created_at,prev_hash,hash) VALUES ('expiry',X'01','legacy',3,'system','input_expiry','expired',1,'{}','expiry','rh','now','follow-up-hash','h2')").execute(&pool).await.unwrap();
                 assert_eq!(inserted.last_insert_rowid(), 78);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn expiry_migration_accepts_follow_up_and_expiry_events() {
+        let (pool, workspace) = setup().await;
+        let id = seed(&pool, workspace).await.input_id;
+        let reply = WorkspaceInput::write(
+            &pool,
+            workspace,
+            Some(&id),
+            InputActorKind::OwnerUi,
+            "owner",
+            follow_up(1, "Keep this open"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.event.event_type, "follow_up_posted");
+        sqlx::query("UPDATE workspace_inputs SET expires_at=? WHERE id=?")
+            .bind("2000-01-01T00:00:00.000000000Z")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let events = WorkspaceInput::events(&pool, workspace, Some(&id), reply.event.cursor, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.events.len(), 1);
+        assert_eq!(events.events[0].event_type, "expired");
+        assert_eq!(events.events[0].prev_hash, reply.event.hash);
     }
 
     #[tokio::test]
@@ -1266,6 +1542,7 @@ mod tests {
             expected_sequence: 1,
             version: 1,
             answer: InputAnswer::default(),
+            disposition: None,
         });
         WorkspaceInput::write(
             &pool,
@@ -1609,6 +1886,109 @@ mod tests {
     }
 
     #[test]
+    fn accepts_embedded_images_and_workspace_raster_paths() {
+        let workspace = Uuid::from_u128(1);
+        let root = format!("/api/workspaces/{workspace}/files/preview");
+        let mut content = content();
+        for html in [
+            r#"<img src="data:image/png;base64,iVBORw0KGgo=">"#.into(),
+            r#"<img src="data:image/png;base64,iVBO&#10;Rw0KGgo=">"#.into(),
+            r#"<img src=".bettercoding-uploads/a/b.png">"#.into(),
+            format!(r#"<img src="{root}/x.png">"#),
+            format!(r#"<img src="https://host{root}/x.png">"#),
+            format!(r#"<img src="https://host{root}/a/%2e%2e/b.png">"#),
+            format!(r#"<img src="https://host{root}/x.png?">"#),
+            format!(r#"<img src="https://host{root}/x.png#">"#),
+            format!(r#"<img src="/api/host/relay/workspaces/{workspace}/files/preview/a%20b.JPEG">"#),
+            r#"<svg><image xlink:href="blob:example"/></svg>"#.into(),
+            r#"<svg><image href="data:image/png;base64,iVBORw0KGgo=" xlink:href="chart.png"/></svg>"#.into(),
+        ] {
+            content.html = html;
+            assert!(content.validate(workspace).is_ok(), "{}", content.html);
+        }
+    }
+
+    #[test]
+    fn rejects_image_sources_the_frame_cannot_load() {
+        let workspace = Uuid::from_u128(1);
+        let root = format!("/api/workspaces/{workspace}/files/preview");
+        let mut content = content();
+        for html in [
+            format!(
+                r#"<img src="/api/workspaces/{}/files/preview/x.png">"#,
+                Uuid::from_u128(2)
+            ),
+            r#"<img src="https://example.com/x.png">"#.into(),
+            r#"<img src=".bettercoding-uploads/a/../b.png">"#.into(),
+            r#"<IMG SRC="DATA:IMAGE/PNG;base64,iVBORw0KGgo=">"#.into(),
+            r#"<img src="blob:example">"#.into(),
+            r#"<img src="data:image/svg+xml;base64,PHN2Zy8+">"#.into(),
+            r#"<img src="data:image/jpg;base64,iVBORw0KGgo=">"#.into(),
+            r#"<img src="data:image/png;base64,">"#.into(),
+            r#"<img src="data:image/png;base64,iVBO%20Rw0KGgo=">"#.into(),
+            format!(r#"<img src="{root}/a%2fb.png">"#),
+            format!(r#"<img src="{root}/a%25b.png">"#),
+            format!(r#"<img src="{root}/a%00b.png">"#),
+            format!(r#"<img src="{root}//b.png">"#),
+            format!(r#"<img src="{root}/x.svg">"#),
+            format!(r#"<img src="https://user@host{root}/x.png">"#),
+            format!(r#"<img src="https://host{root}/x.png?size=1">"#),
+            format!(r#"<img src="https://host{root}/x.png#fragment">"#),
+            r#"<svg><image href="x.png"/></svg>"#.into(),
+            r#"<svg><image xlink:href=".bettercoding-uploads/x.png"/></svg>"#.into(),
+            r#"<img src="">"#.into(),
+        ] {
+            content.html = html;
+            assert!(
+                matches!(
+                    content.validate(workspace),
+                    Err(InputError::Code("IMAGE_SOURCE_INVALID"))
+                ),
+                "{}",
+                content.html
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_image_markup_in_text_and_ignores_srcset() {
+        let mut content = content();
+        content.html = r#"
+            <script>const html = '<img src="x.png">';</script>
+            <style>/* <img src="x.png"> */</style>
+            <!-- <img src="x.png"> -->
+            <p>&lt;img src="x.png"&gt;</p>
+            <textarea><img src="x.png"></textarea>
+            <img srcset="https://example.com/x.png 1x">
+        "#
+        .into();
+        assert!(content.validate(Uuid::from_u128(1)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn publishing_an_input_rejects_invalid_image_sources() {
+        let (pool, workspace) = setup().await;
+        let created = seed(&pool, workspace).await;
+        let InputWrite::Publish(mut request) = publish(created.sequence) else {
+            unreachable!()
+        };
+        request.content.html = r#"<img src="https://example.com/x.png">"#.into();
+        let result = WorkspaceInput::write(
+            &pool,
+            workspace,
+            Some(&created.input_id),
+            InputActorKind::AgentMcp,
+            "requester",
+            InputWrite::Publish(request),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(InputError::Code("IMAGE_SOURCE_INVALID"))
+        ));
+    }
+
+    #[test]
     fn schedule_presence_and_timestamp_contract() {
         let legacy =
             json!({"external_key":"k","request_id":"r","expected_sequence":0,"content":content()});
@@ -1866,6 +2246,7 @@ mod tests {
                 expected_sequence: 1,
                 version: 1,
                 answer: InputAnswer::default(),
+                disposition: None,
             }),
         )
         .await
@@ -2254,6 +2635,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261122090000_workspace_input_follow_up.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         let after: (i64, String, String, String) =
             sqlx::query_as("SELECT cursor,payload,request_hash,hash FROM workspace_input_events")
                 .fetch_one(&pool)
@@ -2272,7 +2659,7 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
         sqlx::raw_sql(include_str!(
-            "../../migrations/20261111090000_workspace_input_expiry.sql"
+            "../../migrations/20261122090001_workspace_input_expiry.sql"
         ))
         .execute(&pool)
         .await
@@ -2407,7 +2794,13 @@ mod tests {
         .await
         .unwrap();
         sqlx::raw_sql(include_str!(
-            "../../migrations/20261111090000_workspace_input_expiry.sql"
+            "../../migrations/20261122090000_workspace_input_follow_up.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261122090001_workspace_input_expiry.sql"
         ))
         .execute(&pool)
         .await
@@ -2666,7 +3059,7 @@ mod tests {
                     id: "ship".into(),
                     label: "Ship".into(),
                 }],
-                allow_text: true,
+                allow_text: Some(true),
                 allow_no_answer_yet: true,
             },
         }
@@ -2703,6 +3096,7 @@ mod tests {
                 choice_id: Some("ship".into()),
                 text: Some("Go".into()),
             },
+            disposition: None,
         })
     }
     fn status(sequence: i64, status: &str) -> InputWrite {
@@ -2723,6 +3117,155 @@ mod tests {
             content: content(),
             request_answer: true,
         })
+    }
+
+    fn follow_up(sequence: i64, text: &str) -> InputWrite {
+        InputWrite::FollowUp(FollowUpInput {
+            request_id: format!("follow-up-{sequence}"),
+            expected_sequence: sequence,
+            text: text.into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn follow_up_keeps_input_open_and_agent_edit_keeps_thread_and_bumps_version() {
+        let (pool, workspace) = setup().await;
+        let id = seed(&pool, workspace).await.input_id;
+        let write = |actor_kind, actor: &'static str, change| {
+            WorkspaceInput::write(&pool, workspace, Some(&id), actor_kind, actor, change)
+        };
+
+        // An agent cannot post a follow-up, and blank text is refused.
+        assert!(matches!(
+            write(InputActorKind::AgentMcp, "requester", follow_up(1, "x")).await,
+            Err(InputError::Code("FORBIDDEN"))
+        ));
+        assert!(matches!(
+            write(InputActorKind::OwnerUi, "owner", follow_up(1, "  ")).await,
+            Err(InputError::Code("SCHEMA_INVALID"))
+        ));
+
+        let receipt = write(
+            InputActorKind::OwnerUi,
+            "owner",
+            follow_up(1, "Do not act yet, I am checking"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.status, "open");
+        assert_eq!(receipt.version, 1);
+        assert_eq!(receipt.event.event_type, "follow_up_posted");
+        assert_eq!(receipt.event.actor_kind, "owner_ui");
+        assert_eq!(
+            receipt.event.payload["text"],
+            "Do not act yet, I am checking"
+        );
+
+        // Agents see the follow-up typed as a follow-up, never as an answer.
+        let detail = WorkspaceInput::detail(&pool, workspace, &id, None, false)
+            .await
+            .unwrap();
+        assert_eq!(detail.input.status, "open");
+        assert!(detail.answers.is_empty());
+        assert!(detail.awaiting_agent);
+        assert_eq!(detail.thread.len(), 1);
+        assert_eq!(detail.thread[0].event_type, "follow_up_posted");
+        let page = WorkspaceInput::list(&pool, workspace, Some("open"), "", 50)
+            .await
+            .unwrap();
+        assert_eq!(page.pending_count, 1);
+        assert_eq!(page.awaiting_agent_count, 1);
+        assert!(page.inputs[0].awaiting_agent);
+        let events = WorkspaceInput::events(&pool, workspace, Some(&id), 0, 100)
+            .await
+            .unwrap()
+            .events;
+        assert_eq!(events.last().unwrap().event_type, "follow_up_posted");
+
+        // A stale agent edit fails, so the agent must read the follow-up first.
+        let mut edit = match publish(1) {
+            InputWrite::Publish(r) => r,
+            _ => unreachable!(),
+        };
+        edit.request_answer = false;
+        assert!(matches!(
+            write(
+                InputActorKind::AgentMcp,
+                "requester",
+                InputWrite::Publish(edit.clone())
+            )
+            .await,
+            Err(InputError::Sequence(2))
+        ));
+        edit.expected_sequence = 2;
+        edit.request_id = "publish-2".into();
+        edit.content.title = "Adapted rollout".into();
+        let receipt = write(
+            InputActorKind::AgentMcp,
+            "requester",
+            InputWrite::Publish(edit),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.status, "open");
+        assert_eq!(receipt.version, 2);
+
+        let detail = WorkspaceInput::detail(&pool, workspace, &id, None, false)
+            .await
+            .unwrap();
+        assert_eq!(detail.input.status, "open");
+        assert_eq!(detail.input.current_version, 2);
+        assert_eq!(detail.version.title, "Adapted rollout");
+        assert!(!detail.awaiting_agent);
+        let kinds: Vec<_> = detail
+            .thread
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect();
+        assert_eq!(kinds, ["follow_up_posted", "version_published"]);
+        assert!(detail.thread[1].payload["content"].get("html").is_none());
+        assert_eq!(
+            detail.thread[1].payload["content"]["title"],
+            "Adapted rollout"
+        );
+        assert_eq!(
+            WorkspaceInput::list(&pool, workspace, Some("open"), "", 50)
+                .await
+                .unwrap()
+                .awaiting_agent_count,
+            0
+        );
+
+        // A second follow-up reopens the agent's turn; the ledger stays valid.
+        write(InputActorKind::OwnerUi, "owner", follow_up(3, "Now go"))
+            .await
+            .unwrap();
+        let detail = WorkspaceInput::detail(&pool, workspace, &id, None, false)
+            .await
+            .unwrap();
+        assert!(detail.awaiting_agent);
+        assert_eq!(detail.thread.len(), 3);
+        assert!(
+            WorkspaceInput::verify(&pool, workspace, &id)
+                .await
+                .unwrap()
+                .valid
+        );
+
+        // Follow-ups need an open Input.
+        write(InputActorKind::OwnerUi, "owner", answer(4, 2))
+            .await
+            .unwrap();
+        assert!(matches!(
+            write(InputActorKind::OwnerUi, "owner", follow_up(5, "late")).await,
+            Err(InputError::Code("INVALID_TRANSITION"))
+        ));
+        assert!(
+            !WorkspaceInput::detail(&pool, workspace, &id, None, false)
+                .await
+                .unwrap()
+                .awaiting_agent
+        );
     }
 
     #[tokio::test]
@@ -3166,6 +3709,7 @@ mod tests {
             expected_sequence: 1,
             version: 1,
             answer: InputAnswer::default(),
+            disposition: None,
         });
         let result = WorkspaceInput::write(
             &pool,
@@ -3187,7 +3731,7 @@ mod tests {
         assert_eq!(pending.inputs[0].input.id, created.input_id);
         let contract = InputContract {
             choices: vec![],
-            allow_text: false,
+            allow_text: Some(false),
             allow_no_answer_yet: false,
         };
         assert!(contract.validate_answer(&InputAnswer::default()).is_err());
@@ -3199,15 +3743,234 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_contract_and_answer_serialization_stays_compatible() {
+        for allow_text in [true, false] {
+            let contract =
+                json!({"choices":[],"allow_text":allow_text,"allow_no_answer_yet":false});
+            let legacy: InputContract = serde_json::from_value(contract.clone()).unwrap();
+            assert_eq!(serde_json::to_value(legacy).unwrap(), contract);
+        }
+
+        let (pool, workspace) = setup().await;
+        let contract = json!({"choices":[],"allow_no_answer_yet":false});
+        let text_only: InputContract = serde_json::from_value(contract.clone()).unwrap();
+        let InputWrite::Create(mut request) = create() else {
+            unreachable!()
+        };
+        request.content.contract = text_only;
+        let created = WorkspaceInput::write(
+            &pool,
+            workspace,
+            None,
+            InputActorKind::AgentMcp,
+            "requester",
+            InputWrite::Create(request.clone()),
+        )
+        .await
+        .unwrap();
+        let stored: (String,) = sqlx::query_as("SELECT contract FROM workspace_input_versions WHERE workspace_id=? AND input_id=? AND version=1")
+            .bind(workspace)
+            .bind(&created.input_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored.0).unwrap(),
+            json!({"choices":[],"allow_text":true,"allow_no_answer_yet":false})
+        );
+
+        let mut explicit_null = contract;
+        explicit_null["allow_text"] = Value::Null;
+        request.content.contract = serde_json::from_value(explicit_null).unwrap();
+        let replay = WorkspaceInput::write(
+            &pool,
+            workspace,
+            None,
+            InputActorKind::AgentMcp,
+            "requester",
+            InputWrite::Create(request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.event.id, created.event.id);
+
+        let answer = json!({
+            "request_id":"answer", "expected_sequence":1, "version":1,
+            "answer":{"choice_id":null,"text":"Go"}
+        });
+        let body: AnswerInput = serde_json::from_value(answer.clone()).unwrap();
+        let legacy_hash = digest(&canonical(&json!({
+            "input_id":created.input_id, "actor_kind":"owner_ui", "actor":"owner",
+            "write":{"operation":"answer","body":answer}
+        })));
+        let submitted = WorkspaceInput::write(
+            &pool,
+            workspace,
+            Some(&created.input_id),
+            InputActorKind::OwnerUi,
+            "owner",
+            InputWrite::Answer(body.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(submitted.status, "answered");
+        assert_eq!(submitted.event.request_hash, legacy_hash);
+        let replay = WorkspaceInput::write(
+            &pool,
+            workspace,
+            Some(&created.input_id),
+            InputActorKind::OwnerUi,
+            "owner",
+            InputWrite::Answer(body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.event.id, submitted.event.id);
+    }
+
+    #[tokio::test]
+    async fn explicit_answers_keep_or_close_the_input_and_preserve_the_note() {
+        let (pool, workspace) = setup().await;
+        let InputWrite::Create(mut request) = create() else {
+            unreachable!()
+        };
+        request.content.contract.allow_text = Some(false);
+        let created = WorkspaceInput::write(
+            &pool,
+            workspace,
+            None,
+            InputActorKind::AgentMcp,
+            "requester",
+            InputWrite::Create(request),
+        )
+        .await
+        .unwrap();
+        let id = &created.input_id;
+        let write = |disposition, expected_sequence, request_id: &str, choice_id, text: &str| {
+            InputWrite::Answer(AnswerInput {
+                request_id: request_id.into(),
+                expected_sequence,
+                version: 1,
+                answer: InputAnswer {
+                    choice_id,
+                    text: Some(text.into()),
+                },
+                disposition: Some(disposition),
+            })
+        };
+        let keep = || write(AnswerDisposition::KeepOpen, 1, "keep", None, "More context");
+        let kept = WorkspaceInput::write(
+            &pool,
+            workspace,
+            Some(id),
+            InputActorKind::OwnerUi,
+            "owner",
+            keep(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept.status, "open");
+        assert_eq!(kept.event.event_type, "answer_submitted");
+        assert_eq!(kept.event.payload["no_answer_yet"], false);
+        assert_eq!(kept.event.payload["disposition"], "keep_open");
+        let pending = WorkspaceInput::list(&pool, workspace, Some("open"), "", 50)
+            .await
+            .unwrap();
+        assert_eq!(pending.pending_count, 1);
+        assert_eq!(
+            pending.inputs[0].answers[0].payload["answer"]["text"],
+            "More context"
+        );
+
+        let close = || {
+            write(
+                AnswerDisposition::Close,
+                2,
+                "submit-close",
+                Some("ship".into()),
+                "Go",
+            )
+        };
+        let closed = WorkspaceInput::write(
+            &pool,
+            workspace,
+            Some(id),
+            InputActorKind::OwnerUi,
+            "owner",
+            close(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(closed.status, "closed");
+        assert_eq!(closed.event.event_type, "answer_submitted");
+        assert_eq!(
+            closed.event.payload["answer"],
+            json!({"choice_id":"ship","text":"Go"})
+        );
+        let replayed = WorkspaceInput::write(
+            &pool,
+            workspace,
+            Some(id),
+            InputActorKind::OwnerUi,
+            "owner",
+            close(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed.event.id, closed.event.id);
+        assert!(matches!(
+            WorkspaceInput::write(
+                &pool,
+                workspace,
+                Some(id),
+                InputActorKind::OwnerUi,
+                "owner",
+                write(
+                    AnswerDisposition::KeepOpen,
+                    2,
+                    "submit-close",
+                    Some("ship".into()),
+                    "Go"
+                ),
+            )
+            .await,
+            Err(InputError::Code("IDEMPOTENCY_CONFLICT"))
+        ));
+        let pending = WorkspaceInput::list(&pool, workspace, Some("open"), "", 50)
+            .await
+            .unwrap();
+        assert_eq!(pending.pending_count, 0);
+        let undone = WorkspaceInput::write(
+            &pool,
+            workspace,
+            Some(id),
+            InputActorKind::OwnerUi,
+            "owner",
+            InputWrite::Undo(InputStatusWrite {
+                request_id: "undo-answer-close".into(),
+                expected_sequence: closed.sequence,
+                status: "closed".into(),
+                reason: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(undone.status, "answered");
+        let detail = WorkspaceInput::detail(&pool, workspace, id, None, false)
+            .await
+            .unwrap();
+        assert_eq!(detail.answers.len(), 2);
         assert!(
-            contract
-                .validate_answer(&InputAnswer {
-                    choice_id: None,
-                    text: Some("yes".into())
-                })
-                .is_err()
+            WorkspaceInput::verify(&pool, workspace, id)
+                .await
+                .unwrap()
+                .valid
         );
     }
+
     #[tokio::test]
     async fn workspace_deletion_retains_verifiable_history_and_refuses_every_write() {
         let (pool, workspace) = setup().await;

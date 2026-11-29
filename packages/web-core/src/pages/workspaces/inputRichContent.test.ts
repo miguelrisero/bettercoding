@@ -1,10 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
+  inputFileLinkUrl,
   inputImagePath,
+  inputPreviewPrefixes,
   readInputImage,
   readInputImageRequest,
+  readInputOpenUrl,
   inputImageQueue,
 } from './inputRichContent';
 
@@ -119,6 +122,56 @@ describe('Input image boundary', () => {
   });
 });
 
+describe('Input file link boundary', () => {
+  it('rejects a lone surrogate in both file selectors', () => {
+    expect(
+      inputImagePath('.bettercoding-uploads/\uD800.png', 'w', null, origin)
+    ).toBeNull();
+    expect(
+      inputFileLinkUrl(`${origin}${route}\uD800.png`, 'w', null, origin)
+    ).toBeNull();
+  });
+
+  it('reads an open URL only from the current bridge', () => {
+    const bridge = { id: 'b', inputId: 'i', version: 1, valid: true, loads: 1 };
+    const data = {
+      type: 'bc.input.open',
+      protocol: 1,
+      bridge_id: 'b',
+      input_id: 'i',
+      version: 1,
+      url: `${origin}${route}report.html`,
+    };
+    expect(readInputOpenUrl(data, bridge)).toBe(data.url);
+    for (const invalid of [
+      { ...data, type: 'bc.input.image.request' },
+      { ...data, protocol: 2 },
+      { ...data, bridge_id: 'old' },
+      { ...data, input_id: 'other' },
+      { ...data, version: 2 },
+      { ...data, url: 1 },
+    ])
+      expect(readInputOpenUrl(invalid, bridge)).toBeNull();
+    expect(readInputOpenUrl(data, { ...bridge, valid: false })).toBeNull();
+  });
+  it('rebuilds a local preview link on the current origin', () => {
+    expect(
+      inputFileLinkUrl(
+        `https://another.test${route}report.html`,
+        'w',
+        null,
+        origin
+      )
+    ).toBe(`${origin}${route}report.html`);
+  });
+
+  it('rejects a wire URL with an unescaped tab', () => {
+    expect(
+      inputFileLinkUrl(`${origin}${route}report\t.html`, 'w', 'h', origin)
+    ).toBeNull();
+  });
+});
+
 // Execute the exact trusted script appended by the backend. DOM stand-ins keep
 // this suite allocation-free; the browser suite verifies Mermaid SVG layout.
 function runtime(blocks: string[], source = '') {
@@ -140,11 +193,14 @@ function runtime(blocks: string[], source = '') {
       this.innerHTML = String(value);
     },
   }));
-  const parent = { postMessage: vi.fn() };
-  const doc = {
-    addEventListener(type: string, fn: (event: unknown) => void) {
-      listeners[type] = fn;
+  const messages: unknown[] = [];
+  const parent = {
+    postMessage(data: unknown) {
+      messages.push(data);
     },
+  };
+  const doc = {
+    baseURI: 'https://app.test/api/workspaces/w/inputs/i/versions/1/content',
     querySelectorAll(selector: string) {
       return selector === 'img' ? images : nodes;
     },
@@ -174,9 +230,9 @@ function runtime(blocks: string[], source = '') {
       },
     },
     document: doc,
-    URL,
     parent,
     mermaid,
+    URL,
   });
   const init = {
     type: 'bc.input.init',
@@ -186,202 +242,147 @@ function runtime(blocks: string[], source = '') {
     version: 1,
     mermaid_source: source,
   };
-  return { nodes, listeners, parent, init, images };
+  return { nodes, listeners, parent, init, images, messages };
 }
 
 describe('trusted Input rich content runtime', () => {
-  it('opens dynamic nested HTTP links through the native user activation', () => {
-    const page = runtime([]);
-    for (const type of ['click', 'auxclick']) {
-      for (const href of [
-        'https://example.com/report',
-        'http://example.com/',
-      ]) {
-        const preventDefault = vi.fn();
-        const attributes: Record<string, string> = { href, target: '_top' };
-        const anchor = {
-          getAttribute: (name: string) => attributes[name],
-          setAttribute: (name: string, value: string) => {
-            attributes[name] = value;
-          },
-        };
-        page.listeners[type]({
-          type,
-          button: type === 'auxclick' ? 1 : 0,
-          isTrusted: true,
-          target: { parentElement: { closest: () => anchor } },
-          preventDefault,
-        });
-        expect(preventDefault).not.toHaveBeenCalled();
-        expect(attributes.target).toBe('_blank');
-        expect(attributes.rel).toBe('noopener noreferrer');
-      }
-    }
-    expect(page.parent.postMessage).not.toHaveBeenCalled();
-  });
   it.each([
-    ['area', { href: 'https://example.com/map' }, '_blank'],
-    ['area', { href: 'javascript:alert(1)' }, null],
-    ['area', { href: '#section' }, '_self'],
-    ['a', { 'xlink:href': 'https://example.com/svg' }, '_blank'],
-    ['a', { 'xlink:href': 'javascript:alert(1)' }, null],
-    ['a', { 'xlink:href': '#section' }, '_self'],
-    [
-      'a',
-      { href: 'https://example.com/primary', 'xlink:href': 'javascript:bad()' },
-      '_blank',
-    ],
-    [
-      'a',
-      {
-        href: 'javascript:bad()',
-        'xlink:href': 'https://example.com/fallback',
+    ['click', 0, route],
+    ['auxclick', 1, '/api/host/h/workspaces/w/files/preview/'],
+  ])('opens a preview on %s with button %i at %s', (type, button, prefix) => {
+    const page = runtime([]);
+    page.listeners.message({
+      source: page.parent,
+      data: { ...page.init, preview_prefixes: [prefix] },
+    });
+    const url = `${origin}${prefix}Q1%23draft%3F100%25.html`;
+    let prevented = false;
+    page.listeners[type]({
+      type,
+      isTrusted: true,
+      button,
+      target: { closest: () => ({ getAttribute: () => url }) },
+      preventDefault: () => {
+        prevented = true;
       },
+    });
+    expect(prevented).toBe(true);
+    expect(page.messages).toEqual([
+      {
+        type: 'bc.input.open',
+        protocol: 1,
+        bridge_id: 'b',
+        input_id: 'i',
+        version: 1,
+        url,
+      },
+    ]);
+  });
+
+  const relayRoute = '/api/host/h/workspaces/w/files/preview/';
+  const report = `${origin}${route}report.html`;
+  const maxUrl =
+    origin + route + 'a'.repeat(8192 - origin.length - route.length);
+  const links: [href: string, file: string | null, wireUrl?: string][] = [
+    [`${origin}${route}folder/a%20b.html`, 'folder/a%20b.html'],
+    [`https://another.test${route}report.html`, 'report.html'],
+    [`http://relay.test${relayRoute}report.html`, 'report.html'],
+    [`https://files.test${route}Q1%23draft.html`, 'Q1%23draft.html'],
+    [`https://files.test${route}a%3Fb.html`, 'a%3Fb.html'],
+    [`https://files.test${route}100%25.html`, '100%25.html'],
+    [` ${report}`, 'report.html', report],
+    [`\u0000\r\n${origin}${route}re\tport.html `, 'report.html', report],
+    [`${route}report.html`, 'report.html', report],
+    [maxUrl, maxUrl.slice(origin.length + route.length)],
+    [`${maxUrl}a`, null],
+    [
+      'https://another.test/api/workspaces/other/files/preview/report.html',
       null,
     ],
-    ['a', { href: '', 'xlink:href': 'https://example.com/fallback' }, null],
-  ] as const)('validates %s link attributes %j', (tag, initial, target) => {
-    const page = runtime([]);
-    const original: Record<string, string> = initial;
-    const attributes: Record<string, string> = { ...original, target: '_top' };
-    const preventDefault = vi.fn();
-    const anchor = {
-      getAttribute: (name: string) => attributes[name] ?? null,
-      setAttribute: (name: string, value: string) => {
-        attributes[name] = value;
-      },
-      removeAttribute: (name: string) => {
-        delete attributes[name];
-      },
-    };
-    const closest = vi.fn((selector: string) =>
-      selector
-        .split(', ')
-        .some((part) =>
-          Object.keys(initial).some(
-            (name) =>
-              part === `${tag}[${name.replace(':', '\\:')}]` ||
-              part === `${tag}[*|${name.split(':').at(-1)}]`
-          )
-        )
-        ? anchor
-        : null
-    );
-    page.listeners.click({
-      type: 'click',
-      isTrusted: true,
-      target: { closest },
-      preventDefault,
-    });
-    expect(closest).toHaveBeenCalledWith('a[href], area[href], a[*|href]');
-    if (target === null) {
-      expect(preventDefault).toHaveBeenCalledOnce();
-    } else {
-      expect(preventDefault).not.toHaveBeenCalled();
-      expect(attributes.target).toBe(target);
-      expect(attributes.href).toBe(original.href ?? original['xlink:href']);
-      expect(attributes).not.toHaveProperty('xlink:href');
-      if (target === '_blank')
-        expect(attributes.rel).toBe('noopener noreferrer');
-    }
-  });
-  it.each([
-    'javascript:alert(1)',
-    'data:text/html,x',
-    'mailto:owner@example.com',
-    '/report',
-    '//example.com',
-    'report.html',
-    'https://user:secret@example.com',
-    'https://example.com/\\path',
-    'https://example.com/\npath',
-    'https://example.com/\u007fpath',
-    'https://example.com/' + 'x'.repeat(8192),
-    '#section\n',
-    '',
-  ])('blocks the unsupported link destination %s', (href) => {
-    const page = runtime([]);
-    const preventDefault = vi.fn();
-    page.listeners.click({
-      type: 'click',
-      isTrusted: true,
-      target: {
-        closest: () => ({
-          getAttribute: (name: string) => (name === 'href' ? href : null),
-        }),
-      },
-      preventDefault,
-    });
-    expect(preventDefault).toHaveBeenCalledOnce();
-    expect(page.parent.postMessage).not.toHaveBeenCalled();
-  });
-  it('keeps fragments in the same frame despite an authored base target', () => {
-    const page = runtime([]);
-    const attributes: Record<string, string> = {
-      href: '#section',
-      target: '_blank',
-    };
-    const preventDefault = vi.fn();
-    page.listeners.click({
-      type: 'click',
-      isTrusted: true,
-      target: {
-        closest: () => ({
-          getAttribute: (name: string) => attributes[name],
-          setAttribute: (name: string, value: string) => {
-            attributes[name] = value;
-          },
-          removeAttribute: (name: string) => {
-            delete attributes[name];
-          },
-        }),
-      },
-      preventDefault,
-    });
-    expect(preventDefault).not.toHaveBeenCalled();
-    expect(attributes.target).toBe('_self');
-  });
-  it('accepts a bounded link and blocks an oversized normalized URL', () => {
-    const page = runtime([]);
-    for (const [href, blocked] of [
-      ['https://example.com/' + 'x'.repeat(8172), false],
-      ['https://example.com/' + 'é'.repeat(2000), true],
-    ] as const) {
-      const preventDefault = vi.fn();
-      const attributes: Record<string, string> = { href };
+    [
+      'https://relay.test/api/host/other/workspaces/w/files/preview/report.html',
+      null,
+    ],
+    [`${origin}${route}folder/../report.html`, null],
+    [`${origin}${route}folder/%2e%2e/report.html`, null],
+    [`${origin}${route}folder//report.html`, null],
+    [`${origin}${route}a%00b.html`, null],
+    [`${origin}${route}a%2Fb.html`, null],
+    [`${origin}${route}a%5Cb.html`, null],
+    [`${origin}${route}\uD800.png`, null],
+    [`https://user:secret@app.test${route}report.html`, null],
+    [`https://@app.test${route}report.html`, null],
+    [`${report}?x=1`, null],
+    [`${report}?`, null],
+    [`${report}#section`, null],
+    [`${report}#`, null],
+    [`${origin}${route}`, null],
+    ['javascript:void(0)', null],
+    ['data:text/plain,report', null],
+    [`${origin}/plain.html`, null],
+    [`${origin}/api/workspaces/w/files/input-image/a.png`, null],
+  ];
+
+  it.each(links)(
+    'agrees with the parent for URL case %#',
+    (href, file, wireUrl) => {
+      const page = runtime([]);
+      page.listeners.message({
+        source: page.parent,
+        data: {
+          ...page.init,
+          preview_prefixes: inputPreviewPrefixes('w', 'h'),
+        },
+      });
+      let prevented = false;
       page.listeners.click({
         type: 'click',
         isTrusted: true,
-        target: {
-          closest: () => ({
-            getAttribute: (name: string) => attributes[name],
-            setAttribute: (name: string, value: string) => {
-              attributes[name] = value;
-            },
-          }),
+        button: 0,
+        target: { closest: () => ({ getAttribute: () => href }) },
+        preventDefault: () => {
+          prevented = true;
         },
-        preventDefault,
       });
-      expect(preventDefault.mock.calls.length).toBe(blocked ? 1 : 0);
-      if (!blocked) expect(attributes.target).toBe('_blank');
+      const url = wireUrl ?? href;
+      const destination = inputFileLinkUrl(url, 'w', 'h', origin);
+      expect(destination).toBe(
+        file === null ? null : origin + relayRoute + file
+      );
+      expect(prevented).toBe(destination !== null);
+      expect(page.messages).toEqual(
+        prevented
+          ? [
+              {
+                type: 'bc.input.open',
+                protocol: 1,
+                bridge_id: 'b',
+                input_id: 'i',
+                version: 1,
+                url,
+              },
+            ]
+          : []
+      );
     }
-  });
-  it('blocks script-generated link activation', () => {
+  );
+
+  it('keeps default navigation without preview prefixes', () => {
     const page = runtime([]);
-    const preventDefault = vi.fn();
+    page.listeners.message({
+      source: page.parent,
+      data: { ...page.init, preview_prefixes: [] },
+    });
     page.listeners.click({
       type: 'click',
-      isTrusted: false,
-      target: {
-        closest: () => ({
-          getAttribute: (name: string) =>
-            name === 'href' ? 'https://example.com/' : null,
-        }),
+      isTrusted: true,
+      button: 0,
+      target: { closest: () => ({ getAttribute: () => report }) },
+      preventDefault: () => {
+        throw new Error('Default click must remain intact');
       },
-      preventDefault,
     });
-    expect(preventDefault).toHaveBeenCalledOnce();
-    expect(page.parent.postMessage).not.toHaveBeenCalled();
+    expect(page.messages).toHaveLength(0);
   });
   it('renders HTML and fenced Mermaid blocks while preserving malformed source', async () => {
     const page = runtime([

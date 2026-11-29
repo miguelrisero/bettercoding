@@ -14,7 +14,7 @@ use executors::executors::cli::{CliContinue, CliLaunchSpec, CliPromptArg, CliRes
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use thiserror::Error;
 use tokio::sync::mpsc;
-use utils::shell::get_interactive_shell;
+use utils::{env::PARENT_CLAUDE_SESSION_ENV, shell::get_interactive_shell};
 use uuid::Uuid;
 
 /// What to run on the PTY.
@@ -225,11 +225,14 @@ fn cli_bootstrap_with_exit(
     };
 
     // Agent environment first, so it applies to every launch form below (and
-    // to the fallback shell the pane drops into).
-    let mut env: String = cli_launch_env(&spec.program)
-        .iter()
-        .map(|(key, value)| format!("export {key}={}; ", shell_single_quote(value)))
-        .collect();
+    // to the fallback shell the pane drops into). The parent session's values
+    // go before BetterCoding's own exports.
+    let mut env = clear_parent_claude_session_env();
+    env.extend(
+        cli_launch_env(&spec.program)
+            .iter()
+            .map(|(key, value)| format!("export {key}={}; ", shell_single_quote(value))),
+    );
     if let Some(path) = &spec.short_tmp {
         env.push_str(&format!(
             "export BC_SHORT_TMP={}; ",
@@ -247,6 +250,14 @@ fn cli_bootstrap_with_exit(
     format!(
         r#"{env}if command -v {prog} >/dev/null 2>&1; then {launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
     )
+}
+
+/// Shell prefix that unsets a parent Claude Code session's variables
+/// ([`PARENT_CLAUDE_SESSION_ENV`]) in the pane. The pane inherits the tmux
+/// server's environment, which is the BetterCoding server's own when it
+/// started tmux, and that server may itself run inside a Claude Code session.
+fn clear_parent_claude_session_env() -> String {
+    format!("unset {}; ", PARENT_CLAUDE_SESSION_ENV.join(" "))
 }
 
 /// Largest prompt (bytes) baked into the launch command via the temp-file
@@ -1196,6 +1207,11 @@ unbind-key -n MouseDown3Pane
 
 fn cli_tmux_conf(client_flags_supported: bool) -> String {
     let mut conf = CLI_TMUX_CONF.to_string();
+    // New windows and splits inherit the server's global environment, which
+    // the bootstrap's `unset` never reaches.
+    for name in PARENT_CLAUDE_SESSION_ENV {
+        conf.push_str(&format!("set-environment -gu {name}\n"));
+    }
     if client_flags_supported {
         conf.push_str("set -g window-size smallest\n");
     }
@@ -1228,6 +1244,17 @@ fn ensure_cli_tmux_server_options_on(socket: &str, client_flags_supported: bool)
             .stderr(std::process::Stdio::null())
             .output()
     };
+
+    // A server started before the strip keeps the parent session's variables
+    // in its global environment; drop them so new windows start clean.
+    let mut unset = Vec::new();
+    for name in PARENT_CLAUDE_SESSION_ENV {
+        if !unset.is_empty() {
+            unset.push(";");
+        }
+        unset.extend(["set-environment", "-gu", name]);
+    }
+    let _ = tmux(&unset);
 
     // default-shell governs how each NEW window command string (our POSIX-sh
     // launch bootstrap) is parsed; apply unconditionally (idempotent, no-op
@@ -1667,21 +1694,79 @@ async fn pane_process_listing(target: &CliTmuxTarget) -> Option<(u32, String)> {
         .parse::<u32>()
         .ok()?;
 
-    // One process snapshot, walked in-process: a single `ps` instead of an
+    // One process snapshot, walked in-process: a single snapshot instead of an
     // unbounded fan-out of `pgrep -P` calls, and a consistent view of the tree.
+    Some((pane_pid, process_listing().await?))
+}
+
+/// The `pid ppid comm` lines of `ps -eo pid=,ppid=,comm=`, read from `/proc`
+/// so frequent pane probes do not each spawn a `ps` that scans every process.
+#[cfg(target_os = "linux")]
+async fn process_listing() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        let mut listing = String::new();
+        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            // The process may have exited since the directory read.
+            let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            // The kernel cuts comm at 15 bytes, even inside a UTF-8 character.
+            if let Some((ppid, comm)) = parse_proc_stat(&String::from_utf8_lossy(&stat)) {
+                listing.push_str(&format!("{pid} {ppid} {comm}\n"));
+            }
+        }
+        Some(listing)
+    })
+    .await
+    .ok()?
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn process_listing() -> Option<String> {
     let snapshot = tokio::process::Command::new("ps")
         .args(["-eo", "pid=,ppid=,comm="])
         .stderr(std::process::Stdio::null())
         .output()
         .await
         .ok()?;
-    if !snapshot.status.success() {
-        return None;
-    }
+    snapshot
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&snapshot.stdout).into_owned())
+}
+
+/// `(ppid, comm)` from a `/proc/<pid>/stat` line. `comm` sits in the outermost
+/// parentheses and may itself hold spaces or `)`; control characters become
+/// `?` as in `ps`, so one process stays on one listing line. A zombie gets the
+/// ` <defunct>` suffix `ps` adds, so an unreaped agent never matches a program.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_stat(stat: &str) -> Option<(u32, String)> {
+    let (head, rest) = stat.rsplit_once(')')?;
+    let comm = printable(head.split_once('(')?.1);
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
     Some((
-        pane_pid,
-        String::from_utf8_lossy(&snapshot.stdout).into_owned(),
+        ppid,
+        if state == "Z" {
+            format!("{comm} <defunct>")
+        } else {
+            comm
+        },
     ))
+}
+
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 /// One matching process from the live pane subtree. The PID is exposed so the
@@ -1720,17 +1805,25 @@ async fn cli_pane_agent_processes_at<'a>(
     };
     let mut processes = Vec::new();
     for pid in pane_subtree_program_pids(&listing, pane_pid, program) {
-        let output = tokio::process::Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "args="])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .await
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let cmdline = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let argv = process_argv(pid);
+        let cmdline = match &argv {
+            // `ps -o args=` text, without spawning `ps`.
+            Some(argv) => printable(&argv.join(" ")).trim().to_string(),
+            // No readable argument vector (exited, zombie, or not Linux): ask
+            // `ps`, which fails or reports `[comm]` as before.
+            None => {
+                let output = tokio::process::Command::new("ps")
+                    .args(["-p", &pid.to_string(), "-o", "args="])
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .await
+                    .ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            }
+        };
         processes.push(CliPaneAgentProcess { pid, cmdline, argv });
     }
     Some((Some(program), processes))
@@ -2968,6 +3061,13 @@ impl PtyService {
             } else {
                 let mut cmd = CommandBuilder::new(&shell);
                 cmd.cwd(&working_dir);
+                // A `claude` typed here must start even when the server runs
+                // inside a Claude Code session.
+                for name in utils::env::parent_claude_session_vars(
+                    std::env::vars_os().map(|(name, _)| name),
+                ) {
+                    cmd.env_remove(name);
+                }
 
                 // Configure shell-specific options
                 let shell_name = shell
@@ -3414,6 +3514,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proc_stat_comm_keeps_spaces_and_parentheses() {
+        assert_eq!(
+            parse_proc_stat("42 (node) S 7 42 42 0 -1"),
+            Some((7, "node".to_string()))
+        );
+        assert_eq!(
+            parse_proc_stat("42 (a b) c)) R 9 42 42 0 -1"),
+            Some((9, "a b) c)".to_string()))
+        );
+        assert_eq!(
+            parse_proc_stat("42 (x\ny) S 3 42"),
+            Some((3, "x?y".to_string()))
+        );
+        assert_eq!(
+            parse_proc_stat("42 (claude) Z 7 42 42"),
+            Some((7, "claude <defunct>".to_string()))
+        );
+        assert!(!comm_matches_program("claude <defunct>", "claude"));
+        assert_eq!(
+            parse_proc_stat(&String::from_utf8_lossy(b"42 (wrapper-\xC3) S 7 42")),
+            Some((7, "wrapper-\u{FFFD}".to_string()))
+        );
+        assert_eq!(parse_proc_stat("42 node S 7"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn proc_listing_reports_this_process_and_its_parent() {
+        let listing = process_listing().await.expect("readable /proc");
+        let (comm_by_pid, children) = parse_ps_tree(&listing);
+        let pid = std::process::id();
+        assert!(comm_by_pid.contains_key(&pid));
+        assert!(children[&std::os::unix::process::parent_id()].contains(&pid));
+    }
+
+    #[test]
     fn cli_session_names_are_namespaced_and_tmux_safe() {
         let id = Uuid::parse_str("bccad5cc-3bd4-4f80-b75d-35db5f087ac0").unwrap();
         let name = cli_tmux_session_name(id);
@@ -3465,7 +3601,10 @@ mod tests {
     #[test]
     fn cli_bootstrap_without_short_tmp_suppresses_inherited_values() {
         let spec = codex_spec(&[]);
-        assert!(cli_restart_bootstrap(&spec, None).starts_with("unset BC_SHORT_TMP; "));
+        assert!(cli_restart_bootstrap(&spec, None).starts_with(&format!(
+            "{}unset BC_SHORT_TMP; ",
+            clear_parent_claude_session_env()
+        )));
     }
 
     #[test]
@@ -3493,6 +3632,43 @@ mod tests {
                 "{command}"
             );
             assert!(!command.contains("export TMPDIR="), "{command}");
+        }
+    }
+
+    #[test]
+    fn cli_bootstrap_clears_parent_session_env_and_keeps_operator_config() {
+        // The pane inherits the tmux server's environment, which is the
+        // BetterCoding server's own when it started tmux. Run the real
+        // bootstrap with `env` as the agent and read what the agent saw.
+        let bootstrap = cli_bootstrap(&CliLaunchSpec::new("env", vec![]), None, None, false, None);
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &bootstrap])
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_SESSION_ID", "parent")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "token")
+            .env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "9000")
+            .env("SHELL", "/bin/true")
+            .output()
+            .unwrap();
+        let agent_env = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            agent_env.contains("PATH="),
+            "agent did not run: {agent_env}"
+        );
+        for leaked in ["CLAUDECODE=", "CLAUDE_CODE_SESSION_ID="] {
+            assert!(
+                !agent_env.contains(leaked),
+                "parent session env {leaked} reached the agent: {agent_env}"
+            );
+        }
+        for kept in [
+            "CLAUDE_CODE_OAUTH_TOKEN=token",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS=9000",
+        ] {
+            assert!(
+                agent_env.contains(kept),
+                "operator config {kept} was removed: {agent_env}"
+            );
         }
     }
 
@@ -4577,7 +4753,10 @@ mod tests {
             cli_bootstrap(&spec, None, None, true, None),
         ] {
             assert!(
-                bootstrap.starts_with("export CLAUDE_CODE_SANDBOXED='1'; "),
+                bootstrap.starts_with(&format!(
+                    "{}export CLAUDE_CODE_SANDBOXED='1'; ",
+                    clear_parent_claude_session_env()
+                )),
                 "claude trust env must lead the command: {bootstrap}"
             );
         }
@@ -4585,8 +4764,10 @@ mod tests {
         // An absent workspace resource must suppress inherited values.
         let codex = CliLaunchSpec::new("codex", vec![]);
         assert!(
-            cli_bootstrap(&codex, None, None, false, None)
-                .starts_with("unset BC_SHORT_TMP; if command -v 'codex'"),
+            cli_bootstrap(&codex, None, None, false, None).starts_with(&format!(
+                "{}unset BC_SHORT_TMP; if command -v 'codex'",
+                clear_parent_claude_session_env()
+            )),
             "agents without a validated resource must clear the inherited value"
         );
     }
@@ -4686,6 +4867,11 @@ mod tests {
             // Window command strings (the POSIX-sh launch bootstrap) are
             // parsed by default-shell; fish/csh would reject them outright.
             assert!(conf.contains("set -g default-shell /bin/sh"));
+        }
+        for conf in [cli_tmux_conf(false), cli_tmux_conf(true)] {
+            for name in PARENT_CLAUDE_SESSION_ENV {
+                assert!(conf.contains(&format!("set-environment -gu {name}\n")));
+            }
         }
         assert!(cli_tmux_conf(true).contains("set -g window-size smallest"));
         assert!(!cli_tmux_conf(false).contains("window-size smallest"));

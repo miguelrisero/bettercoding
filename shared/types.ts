@@ -6,7 +6,7 @@
 
 export type InputChoice = { id: string, label: string, };
 
-export type InputContract = { choices: Array<InputChoice>, allow_text: boolean, allow_no_answer_yet: boolean, };
+export type InputContract = { choices: Array<InputChoice>, allow_text?: boolean, allow_no_answer_yet: boolean, };
 
 export type InputAnswer = { choice_id: string | null, text: string | null, };
 
@@ -34,7 +34,11 @@ show_at?: string | null, priority?: string | null, request_id: string, expected_
 
 export type SnoozeInput = { request_id: string, expected_sequence: number, show_at: string | null, };
 
-export type AnswerInput = { request_id: string, expected_sequence: number, version: number, answer: InputAnswer, };
+export type AnswerDisposition = "close" | "keep_open";
+
+export type AnswerInput = { request_id: string, expected_sequence: number, version: number, answer: InputAnswer, disposition?: AnswerDisposition, };
+
+export type FollowUpInput = { request_id: string, expected_sequence: number, text: string, };
 
 export type InputStatusWrite = { request_id: string, expected_sequence: number, status: string, reason: string | null, };
 
@@ -42,13 +46,27 @@ export type WorkspaceInput = { expires_at: string | null, show_at: string | null
 
 export type InputVersion = { version: number, title: string, html: string | null, contract: InputContract, content_hash: string, };
 
-export type InputDetail = { input: WorkspaceInput, version: InputVersion, answers: Array<InputEvent>, };
+export type InputDetail = { input: WorkspaceInput, version: InputVersion, answers: Array<InputEvent>, 
+/**
+ * Owner `follow_up_posted` events and `version_published` events in sequence
+ * order. Version payloads omit `content.html`; read the version for the page.
+ */
+thread: Array<InputEvent>, 
+/**
+ * True while the Input is open and an owner follow-up is newer than the
+ * creator agent's last published version.
+ */
+awaiting_agent: boolean, };
 
 export type InputEvent = { cursor: number, id: string, workspace_id: string, input_id: string, sequence: number, actor_kind: string, actor: string, event_type: string, version: number, payload: JsonValue, request_id: string, request_hash: string, created_at: string, prev_hash: string, hash: string, };
 
 export type InputReceipt = { input_id: string, version: number, sequence: number, status: string, event: InputEvent, owner_url: string, };
 
-export type InputPage = { inputs: Array<InputDetail>, next_cursor: string | null, pending_count: number, };
+export type InputPage = { inputs: Array<InputDetail>, next_cursor: string | null, pending_count: number, 
+/**
+ * Open Inputs whose newest owner follow-up has no later agent version.
+ */
+awaiting_agent_count: number, };
 
 export type InputEventPage = { events: Array<InputEvent>, next_cursor: number, };
 
@@ -550,6 +568,8 @@ export type QueueMessageRequest = { message: string, executor_config: ExecutorCo
 
 export type ResetProcessRequest = { process_id: string, force_when_dirty: boolean | null, perform_git_reset: boolean | null, };
 
+export type SessionModel = { model_id: string | null, reasoning_id: string | null, };
+
 export type ChangeTargetBranchRequest = { repo_id: string, new_target_branch: string, };
 
 export type ChangeTargetBranchResponse = { repo_id: string, new_target_branch: string, status: [number, number], };
@@ -739,8 +759,8 @@ has_running_dev_server: boolean,
  */
 has_unseen_turns: boolean, 
 /**
- * Did this workspace's CLI-mode claude session finish while no terminal
- * was attached? (Cleared when the user opens the pane again.)
+ * Does the CLI agent have unread activity? Opening the terminal or marking
+ * the workspace seen clears it.
  */
 cli_attention: boolean, 
 /**

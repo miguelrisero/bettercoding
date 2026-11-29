@@ -1,17 +1,20 @@
 import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { build } from 'vite';
 
+const outDir = process.env.INPUT_FILE_LINK_FIXTURE_DIST;
+if (!outDir || !isAbsolute(outDir)) {
+  throw new Error('Set INPUT_FILE_LINK_FIXTURE_DIST to a scratch directory');
+}
 const mermaidBundle = realpathSync(
   '../web-core/node_modules/mermaid/dist/mermaid.min.js'
 );
 
-// Compile the production components and PostCSS without app-shell plugins.
 await build({
   configFile: false,
-  envDir: '/scratch/home',
+  envDir: false,
   publicDir: false,
-  cacheDir: '/scratch/cache/vite',
+  cacheDir: resolve(outDir, '../vite-cache'),
   esbuild: { jsx: 'automatic' },
   resolve: {
     alias: [
@@ -25,9 +28,9 @@ await build({
     dedupe: ['react', 'react-dom', '@tanstack/react-query'],
   },
   build: {
-    outDir: '/scratch/queue-dist',
+    outDir,
     rollupOptions: {
-      input: resolve('test-fixtures/input-queue/index.html'),
+      input: resolve('test-fixtures/input-file-links/index.html'),
     },
   },
 });

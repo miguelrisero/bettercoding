@@ -421,7 +421,8 @@ mod tests {
             include_str!("../../../db/migrations/20261027090000_workspace_inputs.sql"),
             include_str!("../../../db/migrations/20261028120000_workspace_input_priority.sql"),
             include_str!("../../../db/migrations/20261030120000_workspace_input_schedule.sql"),
-            include_str!("../../../db/migrations/20261111090000_workspace_input_expiry.sql"),
+            include_str!("../../../db/migrations/20261122090000_workspace_input_follow_up.sql"),
+            include_str!("../../../db/migrations/20261122090001_workspace_input_expiry.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }

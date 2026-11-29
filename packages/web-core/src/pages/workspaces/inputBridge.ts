@@ -1,5 +1,6 @@
 import type { InputAnswer, InputContract } from 'shared/types';
 import mermaidSource from 'mermaid/dist/mermaid.min.js?raw';
+import { inputPreviewPrefixes } from './inputRichContent';
 
 export type InputBridge = {
   id: string;
@@ -37,12 +38,7 @@ export function validateInputAnswer(
       !contract.choices.some((choice) => choice.id === value.choice_id))
   )
     return false;
-  if (
-    value.text != null &&
-    (typeof value.text !== 'string' ||
-      (value.text !== '' && !contract.allow_text))
-  )
-    return false;
+  if (value.text != null && typeof value.text !== 'string') return false;
   if (new TextEncoder().encode(JSON.stringify(value)).length > 256 * 1024)
     return false;
   return (
@@ -87,11 +83,13 @@ export function inputEmbeddingDocument(
   const url = new URL(contentUrl, window.location.href);
   if (!['http:', 'https:'].includes(url.protocol))
     throw new Error('Invalid Input content URL');
-  const path =
-    /^\/api\/(?:host\/[^/]+\/)?workspaces\/[^/]+\/inputs\/[^/]+\/versions\/\d+\/content$/;
+  const local =
+    /^\/api\/(?:host\/([^/]+)\/)?workspaces\/([^/]+)\/inputs\/[^/]+\/versions\/\d+\/content$/.exec(
+      url.pathname
+    );
   const relayPath =
     /^\/v1\/relay\/h\/[^/]+\/s\/[^/]+\/api\/workspaces\/[^/]+\/inputs\/[^/]+\/versions\/\d+\/content$/;
-  if (!path.test(url.pathname) && !relayPath.test(url.pathname))
+  if (!local && !relayPath.test(url.pathname))
     throw new Error('Invalid Input content route');
   const nonce = crypto.randomUUID();
   const config = JSON.stringify({
@@ -100,18 +98,19 @@ export function inputEmbeddingDocument(
     version: bridge.version,
     bridge_id: bridge.id,
     content_hash: contentHash,
+    preview_prefixes: local ? inputPreviewPrefixes(local[2], local[1]) : [],
     mermaid_source: mermaidSource,
   }).replace(/</g, '\\u003c');
   const frameSource = `${url.origin}${url.pathname}`;
   return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; frame-src ${frameSource}; connect-src 'none'; base-uri 'none'; form-action 'none'"><meta name="referrer" content="no-referrer"><style>html,body,iframe{margin:0;width:100%;height:100%;border:0;display:block}body{background:white}</style></head><body><script nonce="${nonce}">
 const config=${config};
 const frame=document.createElement('iframe');
-frame.sandbox='allow-scripts allow-popups allow-popups-to-escape-sandbox'; frame.title='Input page'; frame.referrerPolicy='no-referrer';
+frame.sandbox='allow-scripts'; frame.title='Input page'; frame.referrerPolicy='no-referrer';
 let loads=0, valid=true;
 frame.addEventListener('load',()=>{
   loads++;
   if(loads>1){ valid=false; parent.postMessage({type:'bc.input.navigated',bridge_id:config.bridge_id},'*'); frame.remove(); return; }
-  frame.contentWindow.postMessage({type:'bc.input.init',protocol:1,input_id:config.input_id,version:config.version,content_hash:config.content_hash,bridge_id:config.bridge_id,mermaid_source:config.mermaid_source},'*');
+  frame.contentWindow.postMessage({type:'bc.input.init',protocol:1,input_id:config.input_id,version:config.version,content_hash:config.content_hash,bridge_id:config.bridge_id,preview_prefixes:config.preview_prefixes,mermaid_source:config.mermaid_source},'*');
   parent.postMessage({type:'bc.input.loaded',bridge_id:config.bridge_id},'*');
 });
 window.addEventListener('message',event=>{
@@ -120,6 +119,11 @@ window.addEventListener('message',event=>{
   if(!d || d.protocol!==1 || d.bridge_id!==config.bridge_id || d.input_id!==config.input_id || d.version!==config.version) return;
   if(event.source===parent && d.type==='bc.input.image') { frame.contentWindow.postMessage(d,'*'); return; }
   if(event.source!==frame.contentWindow) return;
+  if(d.type==='bc.input.open') {
+    if(!config.preview_prefixes.length || typeof d.url!=='string' || d.url.length>8192) return;
+    parent.postMessage({type:d.type,protocol:1,bridge_id:config.bridge_id,input_id:config.input_id,version:config.version,url:d.url},'*');
+    return;
+  }
   if(d.type!=='bc.input.propose' && d.type!=='bc.input.image.request') return;
   try{if(JSON.stringify(d).length>262144)return;}catch{return;}
   parent.postMessage(d,'*');

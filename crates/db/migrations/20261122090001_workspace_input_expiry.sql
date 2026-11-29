@@ -38,7 +38,7 @@ CREATE TABLE workspace_input_events_expiry (
     sequence INTEGER NOT NULL,
     actor_kind TEXT NOT NULL CHECK(actor_kind IN ('owner_ui','agent_mcp','system')),
     actor TEXT NOT NULL,
-    event_type TEXT NOT NULL CHECK(event_type IN ('created','version_published','answer_submitted','closed','cancelled','snoozed','available','expired')),
+    event_type TEXT NOT NULL CHECK(event_type IN ('created','version_published','answer_submitted','closed','cancelled','snoozed','available','follow_up_posted','expired')),
     version INTEGER NOT NULL,
     payload TEXT NOT NULL,
     request_id TEXT NOT NULL,
@@ -62,10 +62,23 @@ CREATE TABLE workspace_input_availability_expiry (
     FOREIGN KEY(available_event_id) REFERENCES workspace_input_events_expiry(id),
     FOREIGN KEY(workspace_id, input_id) REFERENCES workspace_inputs_expiry(workspace_id, id)
 );
-INSERT INTO workspace_inputs_expiry SELECT *, NULL FROM workspace_inputs;
-INSERT INTO workspace_input_versions_expiry SELECT * FROM workspace_input_versions;
-INSERT INTO workspace_input_events_expiry SELECT * FROM workspace_input_events;
-INSERT INTO workspace_input_availability_expiry SELECT * FROM workspace_input_availability;
+INSERT INTO workspace_inputs_expiry
+    (id, workspace_id, external_key, creator, current_version, status, sequence, created_at, updated_at,
+     priority, show_at, availability_generation)
+SELECT id, workspace_id, external_key, creator, current_version, status, sequence, created_at, updated_at,
+       priority, show_at, availability_generation FROM workspace_inputs;
+INSERT INTO workspace_input_versions_expiry
+    (workspace_id, input_id, version, title, html, contract, content_hash)
+SELECT workspace_id, input_id, version, title, html, contract, content_hash FROM workspace_input_versions;
+INSERT INTO workspace_input_events_expiry
+    (cursor, id, workspace_id, input_id, sequence, actor_kind, actor, event_type, version, payload,
+     request_id, request_hash, created_at, prev_hash, hash)
+SELECT cursor, id, workspace_id, input_id, sequence, actor_kind, actor, event_type, version, payload,
+       request_id, request_hash, created_at, prev_hash, hash FROM workspace_input_events;
+INSERT INTO workspace_input_availability_expiry
+    (generation, workspace_id, input_id, available_event_id, claim_token, claim_until, finished_at)
+SELECT generation, workspace_id, input_id, available_event_id, claim_token, claim_until, finished_at
+FROM workspace_input_availability;
 DROP TABLE workspace_input_availability;
 DROP TABLE workspace_input_events;
 DROP TABLE workspace_input_versions;

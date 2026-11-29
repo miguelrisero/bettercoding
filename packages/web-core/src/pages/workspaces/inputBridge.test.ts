@@ -119,94 +119,122 @@ describe('Input proposal bridge', () => {
       validateInputAnswer({}, { ...contract, allow_no_answer_yet: true })
     ).toBe(true);
   });
-  it('delivers the local renderer while retaining the existing proposal handshake', () => {
-    vi.stubGlobal('window', {
-      location: { href: 'https://app.test/workspaces/w' },
-    });
-    const document = inputEmbeddingDocument(
+  it.each([
+    [
       '/api/workspaces/w/inputs/i/versions/1/content',
-      makeBridge(),
-      'hash'
-    );
-    const listeners: Record<string, (event?: unknown) => void> = {};
-    const sent: unknown[] = [];
-    const child = {
-      postMessage(data: unknown) {
-        sent.push(data);
-      },
-    };
-    const frame = {
-      sandbox: '',
-      contentWindow: child,
-      addEventListener(type: string, fn: () => void) {
-        listeners[type] = fn;
-      },
-    };
-    const parent = {
-      postMessage(data: unknown) {
-        sent.push(data);
-      },
-    };
-    runInNewContext(
-      document.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1],
-      {
-        document: {
-          createElement() {
-            return frame;
-          },
-          body: { append() {} },
+      ['/api/workspaces/w/files/preview/'],
+    ],
+    [
+      '/api/host/h/workspaces/w/inputs/i/versions/1/content',
+      [
+        '/api/workspaces/w/files/preview/',
+        '/api/host/h/workspaces/w/files/preview/',
+      ],
+    ],
+    ['/v1/relay/h/h/s/s/api/workspaces/w/inputs/i/versions/1/content', []],
+  ])(
+    'relays Input messages for %s with preview prefixes %j',
+    (route, previewPrefixes) => {
+      vi.stubGlobal('window', {
+        location: { href: 'https://app.test/workspaces/w' },
+      });
+      const document = inputEmbeddingDocument(route, makeBridge(), 'hash');
+      const listeners: Record<string, (event?: unknown) => void> = {};
+      const sent: unknown[] = [];
+      const child = {
+        postMessage(data: unknown) {
+          sent.push(data);
         },
-        window: {
-          addEventListener(type: string, fn: () => void) {
-            listeners[type] = fn;
-          },
+      };
+      const frame = {
+        contentWindow: child,
+        addEventListener(type: string, fn: () => void) {
+          listeners[type] = fn;
         },
-        parent,
-      }
-    );
-    expect(frame.sandbox).toBe(
-      'allow-scripts allow-popups allow-popups-to-escape-sandbox'
-    );
-    listeners.load();
-    expect(sent[0]).toMatchObject({
-      type: 'bc.input.init',
-      bridge_id: 'bridge',
-      input_id: 'input',
-      version: 1,
-    });
-    expect((sent[0] as { mermaid_source?: string }).mermaid_source).toContain(
-      'globalThis["mermaid"]'
-    );
-    listeners.message({ source: child, data: message });
-    expect(sent.at(-1)).toEqual(message);
-    const image = {
-      ...message,
-      type: 'bc.input.image.request',
-      index: 0,
-      src: '.bettercoding-uploads/a.png',
-    };
-    listeners.message({ source: child, data: image });
-    expect(sent.at(-1)).toEqual(image);
-    const reply = {
-      ...image,
-      type: 'bc.input.image',
-      src: 'data:image/png;base64,iVBORw==',
-    };
-    listeners.message({ source: parent, data: reply });
-    expect(sent.at(-1)).toEqual(reply);
-    const count = sent.length;
-    listeners.message({
-      source: child,
-      data: { ...message, type: 'bc.input.link', href: 'https://example.com/' },
-    });
-    listeners.message({
-      source: child,
-      data: { ...message, bridge_id: 'stale' },
-    });
-    listeners.message({ source: {}, data: message });
-    expect(sent).toHaveLength(count);
-    vi.unstubAllGlobals();
-  });
+      };
+      const parent = {
+        postMessage(data: unknown) {
+          sent.push(data);
+        },
+      };
+      runInNewContext(
+        document.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1],
+        {
+          document: {
+            createElement() {
+              return frame;
+            },
+            body: { append() {} },
+          },
+          window: {
+            addEventListener(type: string, fn: () => void) {
+              listeners[type] = fn;
+            },
+          },
+          parent,
+        }
+      );
+      listeners.load();
+      expect(sent[0]).toMatchObject({
+        type: 'bc.input.init',
+        bridge_id: 'bridge',
+        input_id: 'input',
+        version: 1,
+        preview_prefixes: previewPrefixes,
+      });
+      expect((sent[0] as { mermaid_source?: string }).mermaid_source).toContain(
+        'globalThis["mermaid"]'
+      );
+      listeners.message({ source: child, data: message });
+      expect(sent.at(-1)).toEqual(message);
+      const image = {
+        ...message,
+        type: 'bc.input.image.request',
+        index: 0,
+        src: '.bettercoding-uploads/a.png',
+      };
+      listeners.message({ source: child, data: image });
+      expect(sent.at(-1)).toEqual(image);
+      const reply = {
+        ...image,
+        type: 'bc.input.image',
+        src: 'data:image/png;base64,iVBORw==',
+      };
+      listeners.message({ source: parent, data: reply });
+      expect(sent.at(-1)).toEqual(reply);
+      const open = {
+        type: 'bc.input.open',
+        protocol: 1,
+        bridge_id: 'bridge',
+        input_id: 'input',
+        version: 1,
+        url: 'https://example.test/api/workspaces/w/files/preview/a.html',
+      };
+      const beforeOpen = sent.length;
+      listeners.message({
+        source: child,
+        data: { ...open, extra: new ArrayBuffer(16) },
+      });
+      expect(sent.slice(beforeOpen)).toEqual(
+        previewPrefixes.length ? [open] : []
+      );
+      const count = sent.length;
+      for (const data of [
+        { ...open, protocol: 2 },
+        { ...open, bridge_id: 'old' },
+        { ...open, input_id: 'other' },
+        { ...open, version: 2 },
+        { ...open, url: 1 },
+        { ...open, url: 'a'.repeat(8193) },
+      ])
+        listeners.message({ source: child, data });
+      listeners.message({ source: parent, data: open });
+      listeners.message({ source: {}, data: open });
+      listeners.message({ source: {}, data: message });
+      expect(sent).toHaveLength(count);
+      vi.unstubAllGlobals();
+    }
+  );
   it('restricts the embedding frame policy to the exact content route', () => {
     vi.stubGlobal('window', {
       location: { href: 'https://app.test/workspaces/w' },
@@ -214,9 +242,7 @@ describe('Input proposal bridge', () => {
     const route = '/api/workspaces/w/inputs/i/versions/1/content';
     const document = inputEmbeddingDocument(route, makeBridge(), 'hash');
     expect(document).toContain(`frame-src https://app.test${route};`);
-    expect(document).toContain(
-      "frame.sandbox='allow-scripts allow-popups allow-popups-to-escape-sandbox'"
-    );
+    expect(document).toContain("frame.sandbox='allow-scripts'");
     expect(document).toContain('event.source!==frame.contentWindow');
     expect(document).toContain('loads>1');
     expect(document).toContain('frame.remove()');

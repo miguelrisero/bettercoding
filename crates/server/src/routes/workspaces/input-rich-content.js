@@ -2,52 +2,65 @@
 (() => {
   let config;
   let images = [];
-  const linkActivated = (event) => {
-    if (event.type === "auxclick" && event.button !== 1) return;
-    const target = event.target?.closest
-      ? event.target
-      : event.target?.parentElement;
-    const anchor = target?.closest("a[href], area[href], a[*|href]");
-    if (!anchor) return;
-    const href =
-      anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href") ?? "";
-    if (anchor.getAttribute("xlink:href") != null)
-      anchor.removeAttribute("xlink:href");
-    if (
-      !event.isTrusted ||
-      href.length > 8192 ||
-      /[\s\\\u0000-\u001f\u007f]/.test(href)
-    ) {
-      event.preventDefault();
-      return;
-    }
-    if (href.startsWith("#")) {
-      anchor.setAttribute("href", href);
-      anchor.setAttribute("target", "_self");
-      return;
-    }
+  function openFileLink(event) {
+    if (!config?.preview_prefixes?.length || !event.isTrusted) return;
+    if (event.button !== (event.type === "auxclick" ? 1 : 0)) return;
+    const href = event.target
+      ?.closest?.("a[href]")
+      ?.getAttribute("href")
+      ?.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "")
+      .replace(/[\t\n\r]/g, "");
+    if (!href || !/^(https?:\/\/|\/api\/)/i.test(href)) return;
+    let url;
     try {
-      const url = new URL(href);
+      url = href.startsWith("/") ? new URL(document.baseURI).origin + href : href;
+      if (url.length > 8192) return;
+      // Match inputFileLinkUrl before cancelling the browser's default action.
+      const match = /^https?:\/\/[^/@\\\s?#]+(\/[^\\?#]*)$/i.exec(url);
       if (
-        !/^https?:\/\//i.test(href) ||
-        !/^https?:$/.test(url.protocol) ||
-        !url.hostname ||
-        url.username ||
-        url.password ||
-        url.href.length > 8192
-      ) {
-        event.preventDefault();
+        !match ||
+        Array.from(url).some((character) => character.charCodeAt(0) < 32)
+      )
         return;
-      }
-      anchor.setAttribute("href", url.href);
-      anchor.setAttribute("target", "_blank");
-      anchor.setAttribute("rel", "noopener noreferrer");
+      const path = match[1];
+      const prefix = config.preview_prefixes.find((candidate) =>
+        path.startsWith(candidate),
+      );
+      if (!prefix) return;
+      const parts = path.slice(prefix.length).split("/").map(decodeURIComponent);
+      if (
+        parts.some(
+          (part) =>
+            !part ||
+            part === "." ||
+            part === ".." ||
+            /[\\/]/.test(part) ||
+            Array.from(part).some((character) => character.charCodeAt(0) < 32),
+        )
+      )
+        return;
+      new URL(url);
+      // The parent re-encodes the segments and rejects invalid Unicode.
+      encodeURI(path);
     } catch {
-      event.preventDefault();
+      return;
     }
-  };
-  document.addEventListener("click", linkActivated, true);
-  document.addEventListener("auxclick", linkActivated, true);
+    event.preventDefault();
+    parent.postMessage(
+      {
+        type: "bc.input.open",
+        protocol: 1,
+        bridge_id: config.bridge_id,
+        input_id: config.input_id,
+        version: config.version,
+        // Keep the raw path so the parent can detect segments URL parsing removes.
+        url,
+      },
+      "*",
+    );
+  }
+  window.addEventListener("click", openFileLink, true);
+  window.addEventListener("auxclick", openFileLink, true);
   window.addEventListener("message", async (event) => {
     if (event.source !== parent) return;
     const data = event.data;
