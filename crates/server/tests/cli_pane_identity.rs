@@ -3509,7 +3509,7 @@ async fn rename_preserves_transcript_and_pane_delivery(
     let observe = bin.join("observe-rename-decoder");
     fs::File::create_new(&idle).unwrap();
     fs::File::create_new(&observe).unwrap();
-    for mode in ["busy", "normal", "archived", "missing"] {
+    for mode in ["busy", "normal", "archived", "missing", "sidecar-refused"] {
         let title = format!("rename-{mode}");
         let (workspace, cwd, native) = resume_workspace(pool, root, &title, dirs).await;
         let project = config.join("projects").join(&title);
@@ -3527,9 +3527,14 @@ async fn rename_preserves_transcript_and_pane_delivery(
             Some((fs::read(&archive).unwrap(), fs::read(&record).unwrap()))
         };
         let original = b"fixture transcript\n";
-        if matches!(mode, "busy" | "normal") {
+        if matches!(mode, "busy" | "normal" | "sidecar-refused") {
             fs::write(&transcript, original).unwrap();
             fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if mode == "sidecar-refused" {
+            let sidecar_dir = project.join(&native);
+            fs::create_dir(&sidecar_dir).unwrap();
+            fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o770)).unwrap();
         }
         let lock_path = config
             .join("projects/.bettercoding-locks")
@@ -3605,9 +3610,11 @@ async fn rename_preserves_transcript_and_pane_delivery(
         let sidecar =
             server::routes::workspaces::claude_rename::custom_title_sidecar_path(&transcript)
                 .unwrap();
-        if mode == "missing" {
+        if matches!(mode, "missing" | "sidecar-refused") {
             assert!(!sidecar.exists());
-            assert!(!lock_path.exists());
+            if mode == "missing" {
+                assert!(!lock_path.exists());
+            }
         } else {
             let sidecar: Value = serde_json::from_slice(&fs::read(sidecar).unwrap()).unwrap();
             assert_eq!(sidecar["customTitle"], title);
@@ -3615,7 +3622,7 @@ async fn rename_preserves_transcript_and_pane_delivery(
         match mode {
             "busy" => assert_eq!(fs::read(&transcript).unwrap(), original),
             "archived" | "missing" => assert!(!transcript.exists()),
-            "normal" => {
+            "normal" | "sidecar-refused" => {
                 let bytes = fs::read(&transcript).unwrap();
                 let appended = bytes.strip_prefix(original).unwrap();
                 let appended: Value = serde_json::from_slice(appended).unwrap();

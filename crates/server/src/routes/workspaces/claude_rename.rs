@@ -203,7 +203,9 @@ async fn write_linux_rename_files(
     else {
         return Ok(());
     };
-    write_sidecar(&transcript, native_id, name)?;
+    if let Err(error) = write_sidecar(&transcript, native_id, name) {
+        tracing::warn!(%native_id, %error, "Claude title sidecar write skipped");
+    }
 
     match ConversationLock::try_acquire_for_current_user(
         &home,
