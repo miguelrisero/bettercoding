@@ -433,6 +433,55 @@ fn scan_group(group: i32) -> std::io::Result<GroupState> {
 }
 
 #[cfg(target_os = "linux")]
+fn probe_group_exit(
+    group: nix::unistd::Pid,
+    reliable_scan: &mut bool,
+    scan: impl Fn(i32) -> std::io::Result<GroupState>,
+) -> std::io::Result<bool> {
+    use nix::{errno::Errno, sys::signal::kill};
+
+    match kill(group, None) {
+        Err(Errno::ESRCH) => return Ok(true),
+        Ok(()) if *reliable_scan => match scan(-group.as_raw()) {
+            Ok(GroupState::Zombies) => return Ok(true),
+            Ok(GroupState::Live | GroupState::Absent) => {}
+            Err(_) => *reliable_scan = false,
+        },
+        Ok(()) => {}
+        Err(Errno::EPERM) => *reliable_scan = false,
+        Err(error) => return Err(error.into()),
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+// Probe only; safe both while the leader pins the group and after reap.
+pub(crate) fn wait_for_group_exit(leader: nix::unistd::Pid) -> std::io::Result<bool> {
+    use std::time::{Duration, Instant};
+
+    if leader.as_raw() <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid group leader",
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut reliable_scan = std::fs::read_to_string("/proc/self/mountinfo")
+        .is_ok_and(|mountinfo| proc_mount_is_unrestricted(&mountinfo));
+    let group = nix::unistd::Pid::from_raw(-leader.as_raw());
+    loop {
+        if probe_group_exit(group, &mut reliable_scan, scan_group)? {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub async fn reap_guarded_process_group(
     child: &mut AsyncGroupChild,
     reaped_group: &mut Option<i32>,
@@ -461,7 +510,7 @@ async fn reap_guarded_group(
     scan: impl Fn(i32) -> std::io::Result<GroupState>,
 ) -> std::io::Result<()> {
     use command_group::{Signal, UnixChildExt};
-    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    use nix::{errno::Errno, unistd::Pid};
 
     let mut reliable_scan = unrestricted_proc;
     let deadline;
@@ -528,19 +577,8 @@ async fn reap_guarded_group(
     let group = Pid::from_raw(-pid);
     tokio::time::timeout_at(deadline, async {
         loop {
-            match kill(group, None) {
-                Err(Errno::ESRCH) => return Ok(()),
-                Ok(()) => {
-                    if reliable_scan {
-                        match scan(pid) {
-                            Ok(GroupState::Zombies) => return Ok(()),
-                            Ok(GroupState::Live | GroupState::Absent) => {}
-                            Err(_) => reliable_scan = false,
-                        }
-                    }
-                }
-                Err(Errno::EPERM) => reliable_scan = false,
-                Err(error) => return Err(error.into()),
+            if probe_group_exit(group, &mut reliable_scan, &scan)? {
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

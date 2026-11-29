@@ -878,35 +878,50 @@ fn check_restore_stop(
     }
 }
 
+fn decoder_exited(leader: nix::unistd::Pid) -> nix::Result<bool> {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+
+    // Keep the direct child waitable so its PID pins this group across escalation.
+    waitid(
+        Id::Pid(leader),
+        WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+    )
+    .map(|status| status != WaitStatus::StillAlive)
+}
+
+fn stop_decoder_group(child: &mut std::process::Child) -> Result<std::process::ExitStatus> {
+    use nix::{
+        sys::signal::{Signal, killpg},
+        unistd::{Pid, getpgid},
+    };
+
+    let leader = Pid::from_raw(child.id() as i32);
+    let signal_group = |signal| -> nix::Result<()> {
+        decoder_exited(leader)?;
+        if getpgid(Some(leader))? != leader {
+            return Err(Errno::EPERM);
+        }
+        match killpg(leader, signal) {
+            Err(Errno::ESRCH) => Ok(()),
+            result => result,
+        }
+    };
+    signal_group(Signal::SIGTERM).at("terminate transcript decoder group")?;
+    if !crate::process::wait_for_group_exit(leader).at("check transcript decoder group exit")? {
+        signal_group(Signal::SIGKILL).at("kill transcript decoder group")?;
+    }
+    let status = child.wait().at("reap transcript decoder")?;
+    if !crate::process::wait_for_group_exit(leader).at("verify transcript decoder group exit")? {
+        return Err(RestoreError::Refused(
+            "transcript decoder group did not exit",
+        ));
+    }
+    Ok(status)
+}
+
 fn stop_decoder(child: &mut std::process::Child, own_group: bool) -> Result<()> {
     if own_group {
-        use nix::{
-            sys::{
-                signal::{Signal, killpg},
-                wait::{Id, WaitPidFlag, waitid},
-            },
-            unistd::{Pid, getpgid},
-        };
-
-        let leader = Pid::from_raw(child.id() as i32);
-        let signal_group = |signal| -> nix::Result<()> {
-            // Keep the direct child waitable so its PID pins this group across escalation.
-            waitid(
-                Id::Pid(leader),
-                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-            )?;
-            if getpgid(Some(leader))? != leader {
-                return Err(Errno::EPERM);
-            }
-            match killpg(leader, signal) {
-                Err(Errno::ESRCH) => Ok(()),
-                result => result,
-            }
-        };
-        signal_group(Signal::SIGTERM).at("terminate transcript decoder group")?;
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        signal_group(Signal::SIGKILL).at("kill transcript decoder group")?;
-        child.wait().at("reap transcript decoder")?;
+        stop_decoder_group(child)?;
     } else if child.try_wait().at("check transcript decoder")?.is_none() {
         // The unreaped direct child pins the PID through both signals.
         nix::sys::signal::kill(
@@ -947,7 +962,14 @@ fn wait_decoder(
             stop_decoder(child, deadline.is_some())?;
             return Err(error);
         }
-        if let Some(status) = child.try_wait().at("wait for transcript decoder")? {
+        if deadline.is_some() {
+            let leader = nix::unistd::Pid::from_raw(child.id() as i32);
+            if decoder_exited(leader).at("observe transcript decoder exit")? {
+                let status = stop_decoder_group(child)?;
+                check_restore_stop(cancel, deadline)?;
+                return Ok(status);
+            }
+        } else if let Some(status) = child.try_wait().at("wait for transcript decoder")? {
             return Ok(status);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -995,11 +1017,22 @@ fn decode(
         .spawn()
         .at("start transcript decoder")?;
     let mut output = child.stdout.take().expect("piped decoder stdout");
+    let mut exit_status = None;
+    let mut group_cleanup_started = false;
     let result = (|| -> Result<(u64, bool)> {
         let mut copied = 0;
         let mut buffer = [0; 8192];
         loop {
             check_restore_stop(cancel, deadline)?;
+            if deadline.is_some()
+                && !group_cleanup_started
+                && decoder_exited(nix::unistd::Pid::from_raw(child.id() as i32))
+                    .at("observe transcript decoder exit")?
+            {
+                // A worker may still hold stdout after the leader exits.
+                group_cleanup_started = true;
+                exit_status = Some(stop_decoder_group(&mut child)?);
+            }
             let mut fd = libc::pollfd {
                 fd: output.as_raw_fd(),
                 events: libc::POLLIN,
@@ -1007,6 +1040,11 @@ fn decode(
             };
             // SAFETY: The decoder stdout owns this descriptor until the poll returns.
             match unsafe { libc::poll(&mut fd, 1, 10) } {
+                0 if exit_status.is_some() => {
+                    return Err(RestoreError::Refused(
+                        "transcript decoder stdout stayed open",
+                    ));
+                }
                 0 => continue,
                 -1 if Errno::last() == Errno::EINTR => continue,
                 -1 => return Err(io::Error::last_os_error()).at("poll transcript decoder"),
@@ -1029,11 +1067,16 @@ fn decode(
     let (copied, extra) = match result {
         Ok(result) => result,
         Err(error) => {
-            stop_decoder(&mut child, deadline.is_some())?;
+            if !group_cleanup_started {
+                stop_decoder(&mut child, deadline.is_some())?;
+            }
             return Err(error);
         }
     };
-    let status = wait_decoder(&mut child, cancel, deadline)?;
+    let status = match exit_status {
+        Some(status) => status,
+        None => wait_decoder(&mut child, cancel, deadline)?,
+    };
     if extra || (status.success() && copied != bytes) {
         return Err(RestoreError::Refused(
             "decoded transcript size differs from the recovery record",
@@ -1662,6 +1705,35 @@ mod tests {
             ));
             assert!(!Path::new(&format!("/proc/{pid}/stat")).exists());
         });
+        assert_eq!(f.snapshot(), before);
+        let _lock = f.lock();
+    }
+
+    #[test]
+    fn retry_reaps_group_after_decoder_exits_with_error() {
+        let f = Fixture::new();
+        f.pair();
+        let before = f.snapshot();
+        // The worker inherits both ignored TERM and the decoder's stdout.
+        f.script("-t) exec /bin/cat >/dev/null ;;\n-d) trap '' TERM; /bin/sleep 20 & printf '%s %s\\n' \"$$\" \"$!\" > decoder-group; exit 1 ;;\n");
+        let err = f
+            .lock()
+            .prepare_before(
+                None,
+                &f.decoder,
+                &tokio_util::sync::CancellationToken::new(),
+                Some(Instant::now() + LIMIT),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RestoreError::Refused("transcript decoder failed")
+        ));
+        let pids = fs::read_to_string(f.root.path().join("decoder-group")).unwrap();
+        let (leader, worker) = pids.trim().split_once(' ').unwrap();
+        let leader = Pid::from_raw(leader.parse().unwrap());
+        assert_ne!(leader.as_raw(), worker.parse::<i32>().unwrap());
+        assert!(crate::process::wait_for_group_exit(leader).unwrap());
         assert_eq!(f.snapshot(), before);
         let _lock = f.lock();
     }
