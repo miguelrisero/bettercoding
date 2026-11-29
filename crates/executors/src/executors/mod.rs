@@ -81,6 +81,8 @@ pub enum ExecutorError {
     AuthRequired(String),
     #[error("Claude transcript restore failed: {0}")]
     ClaudeTranscriptRestore(String),
+    #[error("Claude transcript restore busy: {0}")]
+    ClaudeTranscriptBusy(String),
     #[error("Process took more than 30 seconds to start")]
     LaunchTimeout,
     #[error("Executor was stopped during startup")]

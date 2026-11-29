@@ -175,6 +175,11 @@ async fn pane_identity_in_scratch(root: &Path) {
     let pane_dir = root.join("worktrees/pane");
     let config = root.join("claude config");
     let fake_bin = root.join("bin");
+    symlink(
+        which::which("zstd").expect("zstd on PATH"),
+        fake_bin.join("real-zstd"),
+    )
+    .unwrap();
     write_executable(
         &fake_bin.join("zstd"),
         r#"#!/bin/sh
@@ -197,7 +202,7 @@ if [ "$2" = -t ] && [ -p .restore-gate ]; then
         IFS= read -r release < .restore-gate
     fi
 fi
-exec /usr/bin/zstd "$@"
+exec "${0%/*}/real-zstd" "$@"
 "#,
     );
     write_executable(
@@ -224,6 +229,36 @@ if [ "${3:-}" = list-panes ] && [ "${4:-}" = -s ] && [ "${6:-}" = "$(cat "${0%/*
         IFS= read -r release < "${0%/*}/paste-race-gate"
     fi
     : > "${0%/*}/paste-race-lease"
+fi
+if [ "${3:-}" = display-message ] && [ -f "${0%/*}/parked-race" ]; then
+    {
+        IFS= read -r session
+        IFS= read -r replace
+        IFS= read -r server
+        IFS= read -r cwd
+    } < "${0%/*}/parked-race"
+    if [ "$PPID" = "$server" ] && [ "${5:-}" = -t ] && [ "${6#%}" != "$6" ]; then
+        case "$(/usr/bin/tmux "$1" "$2" display-message -p -t "$6" '#{session_name}')" in
+            "$session")
+                if [ -f "${0%/*}/parked-checked" ]; then
+                    rm "${0%/*}/parked-race" "${0%/*}/parked-checked"
+                    /usr/bin/tmux "$1" "$2" split-window -t "$6" -c "$cwd/other" "${0%/*}/claude"
+                    if [ "$replace" = 1 ]; then
+                        /usr/bin/tmux "$1" "$2" respawn-pane -k -t "$6" -c "$cwd/other" "${0%/*}/claude"
+                    fi
+                else
+                    : > "${0%/*}/parked-checked"
+                fi
+                ;;
+        esac
+    fi
+fi
+if [ "${3:-}" = respawn-pane ] && [ -p "${8:-}/.reject-respawn" ]; then
+    printf '%s' "$9" > "$8/.rejected-bootstrap"
+    : > "$8/.reject-ready"
+    IFS= read -r release < "$8/.reject-respawn"
+    printf '%s\n' 'fixture rejected respawn before forwarding' >&2
+    exit 1
 fi
 if [ "${3:-}" = new-session ] || [ "${5:-}" = new-session ]; then
     for last in "$@"; do :; done
@@ -286,6 +321,9 @@ if [ -f .fork-launcher ] || [ -f .wrong-uuid ] || [ -f .wrong-parent ]; then
     fi
     if [ -f .delay-native ]; then
         until [ -f .allow-native ]; do /bin/sleep 0.05; done
+    fi
+    if [ -f .supervise-launcher ]; then
+        /bin/sh -c '/bin/sh -c '\''printf "%s\n" "$$" > .adopted-worker; while [ ! -f .exit-worker ]; do /bin/sleep 0.05; done'\'' &'
     fi
     if [ -f .escape-session ]; then
         /bin/sh -c 'printf "%s\n" "$$" > .escaped-pid; exec setsid "$@"' sh "${0%/*}/native/claude" "$@" &
@@ -652,6 +690,8 @@ IFS= read -r release < .headless-gate
     old_helper_keeps_prompt_parked(&app, &deployment, &socket.0, root, &dirs).await;
     attach_race_cannot_create_pane(&app, pool, &socket.0, root, &dirs).await;
     guarded_restore_rejects_wrong_processes(&app, pool, root, &dirs).await;
+    rejected_restart_releases_fence_and_receipts(&app, pool, root, &dirs, &socket.0).await;
+    guarded_parked_prompt_uses_confirmed_pane(&app, pool, root, &dirs, &socket.0).await;
     corrupt_resume_keeps_prompt(&app, pool, &socket.0, root, &dirs).await;
     fence_loss_and_renewal_cleanup(&app, pool, &socket.0, root, &dirs).await;
     launcher_exit_keeps_native_lock(&app, pool, root, &dirs).await;
@@ -3227,7 +3267,7 @@ fn helper_with_pane(
         .arg(data.join("db.v2.sqlite"))
         .arg(native)
         .arg(attempt.path().join("result"))
-        .arg("/usr/bin/zstd")
+        .arg(data.join("../bin/real-zstd"))
         .arg(reservation.workspace_id.to_string())
         .arg(&reservation.fence)
         .arg(socket)
@@ -3338,7 +3378,7 @@ async fn resume_signals_keep_lock_and_reach_claude(
     let mut output = String::new();
     reader.read_to_string(&mut output).unwrap();
     assert!(output.contains("lone transcript recovery file beside the transcript"));
-    assert!(!orphan.exists());
+    assert_eq!(fs::read(&orphan).unwrap(), b"orphan");
 }
 
 async fn helper_refuses_missing_pane(
@@ -3731,7 +3771,7 @@ async fn old_helper_keeps_prompt_parked(
         .arg(&native)
         .arg(attempt.path().join("result"))
         .args([
-            "/usr/bin/zstd",
+            data.join("../bin/real-zstd").to_str().unwrap(),
             &workspace.to_string(),
             &reservation.fence,
             socket,
@@ -3951,6 +3991,175 @@ async fn attach_race_cannot_create_pane(
     assert_eq!(fs::read(bin.join("claude.starts")).unwrap(), starts);
 }
 
+async fn guarded_parked_prompt_uses_confirmed_pane(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+    socket: &str,
+) {
+    use local_deployment::pty::{CliPromptDelivery, cli_tmux_session_name};
+
+    for replace in [false, true] {
+        let name = if replace {
+            "parked-replace"
+        } else {
+            "parked-focus"
+        };
+        let (workspace, cwd, native) = resume_workspace(pool, root, name, dirs).await;
+        archive_fixture(&root.join("claude config"), &native, false);
+        fs::write(cwd.join(".read-parked-prompt"), b"").unwrap();
+        let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+            .await
+            .unwrap()
+            .unwrap();
+        let prompt = "deliver to the guarded pane";
+        Session::set_pending_cli_prompt(pool, binding.session_id, prompt)
+            .await
+            .unwrap();
+        let bin = root.join("bin");
+        fs::create_dir(cwd.join("other")).unwrap();
+        fs::write(cwd.join("other/.read-parked-prompt"), b"").unwrap();
+        fs::write(
+            bin.join("parked-race"),
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                cli_tmux_session_name(workspace),
+                u8::from(replace),
+                std::process::id(),
+                cwd.display()
+            ),
+        )
+        .unwrap();
+        let response = launch_request(app, workspace).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _claim = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(claim) = CliPromptDelivery::try_claim(workspace) {
+                    break claim;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!bin.join("parked-race").exists());
+        assert!(!cwd.join("other/.parked-input").exists());
+        let parked = Session::peek_pending_cli_prompt(pool, binding.session_id)
+            .await
+            .unwrap();
+        if replace {
+            assert_eq!(parked.as_deref(), Some(prompt));
+            assert!(!cwd.join(".parked-input").exists());
+        } else {
+            assert_eq!(parked, None);
+            assert!(
+                fs::read_to_string(cwd.join(".parked-input"))
+                    .unwrap()
+                    .contains(prompt)
+            );
+        }
+        assert!(
+            Command::new("/usr/bin/tmux")
+                .args([
+                    "-L",
+                    socket,
+                    "kill-session",
+                    "-t",
+                    &cli_tmux_session_name(workspace)
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+async fn rejected_restart_releases_fence_and_receipts(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+    socket: &str,
+) {
+    use local_deployment::pty::cli_tmux_session_name;
+
+    let (workspace, cwd, _) = resume_workspace(pool, root, "reject-restart", dirs).await;
+    let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+        .await
+        .unwrap()
+        .unwrap();
+    let prompt = "keep this parked after respawn rejection";
+    Session::set_pending_cli_prompt(pool, binding.session_id, prompt)
+        .await
+        .unwrap();
+    let name = cli_tmux_session_name(workspace);
+    assert!(
+        Command::new("/usr/bin/tmux")
+            .args([
+                "-L",
+                socket,
+                "new-session",
+                "-d",
+                "-s",
+                &name,
+                "/bin/sleep 60"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let gate = cwd.join(".reject-respawn");
+    fifo(&gate);
+    let app = app.clone();
+    let restart = tokio::spawn(async move {
+        app.oneshot(
+            Request::post(format!("/api/workspaces/{workspace}/cli/restart"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+    wait_for_file(&cwd.join(".reject-ready")).await;
+    let bootstrap = fs::read_to_string(cwd.join(".rejected-bootstrap")).unwrap();
+    let fence = WorkspaceSpawnReservation::find(pool, workspace)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(bootstrap.contains(&fence.fence));
+    let attempt = fs::read_dir(root.join("data"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_dir()
+                && bootstrap.contains(&format!("{}/result", path.display()))
+                && path.join("issued").is_file()
+        })
+        .unwrap();
+    release_gate(&gate).await;
+    let response = restart.await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = to_bytes(response.into_body(), 16384).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("fixture rejected respawn before forwarding"));
+    assert!(!attempt.exists());
+    assert!(
+        WorkspaceSpawnReservation::find(pool, workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        Session::peek_pending_cli_prompt(pool, binding.session_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(prompt)
+    );
+    local_deployment::pty::kill_cli_tmux_session(workspace, "test:reject_restart").await;
+}
+
 async fn guarded_restore_rejects_wrong_processes(
     app: &axum::Router,
     pool: &sqlx::SqlitePool,
@@ -3964,11 +4173,28 @@ async fn guarded_restore_rejects_wrong_processes(
         let gate = cwd.join(".restore-gate");
         fifo(&gate);
         fs::write(cwd.join(format!(".{mode}")), &native).unwrap();
+        let data = root.join("data");
+        let before: std::collections::HashSet<_> = fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
         let starts = fs::read(root.join("bin/claude.starts")).unwrap();
         let mut request = launch_request(app, workspace);
         wait_for_file(&cwd.join(".restore-ready")).await;
         assert!(!request.is_finished());
         assert!(!transcript.exists());
+        let receipts = if mode == "wrong-uuid" {
+            let attempt = fs::read_dir(&data)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| !before.contains(path) && path.join("issued").is_file())
+                .unwrap();
+            // Preserve the receipt after the route drops its last attempt reference.
+            symlink("fixture-missing/marker", attempt.join("abandoned")).unwrap();
+            Some(attempt)
+        } else {
+            None
+        };
         if mode == "fork-launcher" {
             let initial = WorkspaceSpawnReservation::find(pool, workspace)
                 .await
@@ -4043,8 +4269,40 @@ async fn guarded_restore_rejects_wrong_processes(
                         .await
                         .unwrap()
                 );
+            } else if mode == "wrong-uuid" {
+                // The server wait and the helper have independent deadlines.
+                assert!(
+                    body.contains("Claude resume pending")
+                        || body.contains("confirmation deadline expired"),
+                    "{body}"
+                );
+                wait_for_file(&cwd.join(".launcher-ready")).await;
+                let launcher = fs::read_to_string(cwd.join(".launcher-ready")).unwrap();
+                let native = fs::read_to_string(
+                    cwd.join(".native-00000000-0000-4000-8000-000000000000.ready"),
+                )
+                .unwrap();
+                for pid in launcher.split_whitespace().chain(native.split_whitespace()) {
+                    wait_process_exit(pid.parse().unwrap()).await;
+                }
+                let receipts = receipts.as_ref().unwrap();
+                assert_eq!(
+                    fs::read_to_string(receipts.join("blocked")).unwrap().trim(),
+                    "Claude resume blocked: Claude confirmation deadline expired. Use Restart to retry."
+                );
+                assert!(
+                    WorkspaceSpawnReservation::find(pool, workspace)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                fs::remove_dir_all(receipts).unwrap();
             } else {
-                assert!(body.contains("Claude resume pending"), "{body}");
+                assert!(
+                    body.contains("Claude resume pending")
+                        || body.contains("confirmation deadline expired"),
+                    "{body}"
+                );
             }
         }
         assert_eq!(fs::read(transcript).unwrap(), b"fixture transcript\n");
@@ -4059,22 +4317,13 @@ async fn guarded_restore_rejects_wrong_processes(
                 .await
                 .unwrap();
             let response = launch_request(app, workspace).await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let body: Value =
-                serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
-                    .unwrap();
-            assert_eq!(body["data"]["launched"], false);
-            let input = cwd.join(".native-input");
-            let received = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                loop {
-                    if fs::read_to_string(&input).is_ok_and(|text| text.contains(prompt)) {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            })
-            .await;
-            assert!(received.is_err(), "Wrong Claude received the parked prompt");
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = to_bytes(response.into_body(), 16384).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&body)
+                    .contains("Claude resume has not confirmed an agent in the pane")
+            );
+            assert!(!cwd.join(".native-input").exists());
             assert_eq!(
                 Session::peek_pending_cli_prompt(pool, binding.session_id)
                     .await
@@ -4308,6 +4557,21 @@ async fn launcher_exit_keeps_native_lock(
     );
     wait_for_file(&cwd.join(".native-term")).await;
     wait_process_exit(launcher).await;
+    wait_for_file(&cwd.join(".adopted-worker")).await;
+    let worker: u32 = fs::read_to_string(cwd.join(".adopted-worker"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    fs::write(cwd.join(".exit-worker"), "").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while Path::new(&format!("/proc/{worker}")).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the helper must reap the adopted worker");
+    assert!(Path::new(&format!("/proc/{native_pid}/exe")).exists());
     assert!(
         matches!(lock(), Err(RestoreError::Busy { holder_pids }) if holder_pids.contains(&helper))
     );
@@ -4906,13 +5170,16 @@ fn archive_fixture_in_project(project: &Path, native_id: &str, corrupt: bool) ->
         fs::write(&archive, b"bad archive").unwrap();
     } else {
         assert!(
-            Command::new("/usr/bin/zstd")
-                .args(["-q", "-o"])
-                .arg(&archive)
-                .arg(&source)
-                .status()
-                .unwrap()
-                .success()
+            Command::new(
+                Path::new(&std::env::var_os("BC_PANE_IDENTITY_TEST_FIXTURE").unwrap())
+                    .join("bin/real-zstd")
+            )
+            .args(["-q", "-o"])
+            .arg(&archive)
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
         );
     }
     fs::set_permissions(archive, fs::Permissions::from_mode(0o600)).unwrap();

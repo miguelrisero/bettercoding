@@ -27,7 +27,13 @@ use nix::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-const LOCK_DIR: &str = ".bettercoding-locks";
+pub const LOCK_DIR: &str = ".bettercoding-locks";
+
+pub fn claude_config_dir(home: &Path, config_dir: Option<&Path>, cwd: &Path) -> PathBuf {
+    config_dir
+        .filter(|path| !path.as_os_str().is_empty())
+        .map_or_else(|| home.join(".claude"), |path| cwd.join(path))
+}
 const RECORD_LIMIT: u64 = 4096;
 const DIRECTORY: OFlag = OFlag::O_DIRECTORY;
 const SAFE_READ: OFlag = OFlag::O_RDONLY.union(OFlag::O_NOATIME);
@@ -129,9 +135,7 @@ impl ConversationLock {
                 "Claude working directory must be absolute",
             ));
         }
-        let config = config_dir
-            .filter(|path| !path.as_os_str().is_empty())
-            .map_or_else(|| home.join(".claude"), |path| cwd.join(path));
+        let config = claude_config_dir(home, config_dir, cwd);
         if !config.is_absolute() {
             return Err(RestoreError::Refused(
                 "Claude config directory must resolve to an absolute path",
@@ -265,6 +269,16 @@ impl ConversationLock {
         &self,
         inventory_hint: Option<&Path>,
         decoder: &Path,
+        cancel: &tokio_util::sync::CancellationToken,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        self.prepare_with_decoder(inventory_hint, || decoder.to_owned(), cancel, deadline)
+    }
+
+    pub fn prepare_with_decoder(
+        &self,
+        inventory_hint: Option<&Path>,
+        decoder: impl FnOnce() -> PathBuf,
         cancel: &tokio_util::sync::CancellationToken,
         deadline: Option<Instant>,
     ) -> Result<()> {
@@ -473,7 +487,7 @@ impl ConversationLock {
     ) -> Result<()> {
         self.prepare_with_cancel(
             hint,
-            decoder,
+            || decoder.to_owned(),
             before_final_check,
             sync_dir,
             &tokio_util::sync::CancellationToken::new(),
@@ -484,7 +498,7 @@ impl ConversationLock {
     fn prepare_with_cancel(
         &self,
         hint: Option<&Path>,
-        decoder: &Path,
+        decoder: impl FnOnce() -> PathBuf,
         before_final_check: impl FnOnce(),
         sync_dir: impl Fn(&File) -> io::Result<()>,
         cancel: &tokio_util::sync::CancellationToken,
@@ -508,30 +522,21 @@ impl ConversationLock {
             (None, None, Some(_)) | (None, Some(_), None) => {
                 return Err(RestoreError::Refused("incomplete transcript archive pair"));
             }
-            (Some(source), Some(orphan), None) | (Some(source), None, Some(orphan)) => {
+            (Some(source), Some(_), None) | (Some(source), None, Some(_)) => {
                 let name = if archive_present {
                     archive_name
                 } else {
                     record_name
                 };
-                let orphan_info = fstat(orphan.as_raw_fd()).at("inspect orphan recovery file")?;
                 let source_info =
-                    fstat(source.as_raw_fd()).at("inspect transcript before orphan cleanup")?;
-                self.check_project(&project_name, &project)?;
-                check_unchanged(&project, source_name, &source_info)?;
+                    fstat(source.as_raw_fd()).at("inspect transcript beside lone recovery file")?;
                 tracing::warn!(
                     recovery_file = name,
                     "lone transcript recovery file beside the transcript"
                 );
                 before_final_check();
-                cleanup(
-                    &project,
-                    &[(name, &orphan_info)],
-                    || self.check_cleanup_source(&project_name, &project, &source_info),
-                    sync_dir,
-                );
-                drop(source);
-                return Ok(());
+                self.check_project(&project_name, &project)?;
+                return check_unchanged(&project, source_name, &source_info);
             }
             (Some(source), Some(_), Some(record)) => {
                 let metadata = Record::read(&record, self.uid, source_name)?;
@@ -556,7 +561,7 @@ impl ConversationLock {
             fstat(record.as_raw_fd()).at("inspect recovery record before decoding")?;
         let metadata = Record::read(&record, self.uid, source_name)?;
         let mut temporary = decode(
-            decoder,
+            &decoder(),
             &archive,
             &project,
             metadata.bytes,
@@ -591,8 +596,7 @@ impl ConversationLock {
             &[(archive_name, &archive_info), (record_name, &record_info)],
             || self.check_cleanup_source(&project_name, &project, &restored),
             sync_dir,
-        );
-        Ok(())
+        )
     }
 
     fn check_cleanup_source(&self, name: &Path, project: &File, expected: &FileStat) -> Result<()> {
@@ -1170,10 +1174,10 @@ fn cleanup(
     files: &[(&str, &FileStat)],
     check_source: impl Fn() -> Result<()>,
     sync_dir: impl FnOnce(&File) -> io::Result<()>,
-) {
+) -> Result<()> {
     for (name, expected) in files {
+        check_source()?;
         let result = (|| {
-            check_source()?;
             check_unchanged(project, name, expected)?;
             unlinkat(Some(project.as_raw_fd()), *name, UnlinkatFlags::NoRemoveDir)
                 .at("remove recovery file")
@@ -1186,6 +1190,7 @@ fn cleanup(
     if let Err(error) = sync_dir(project) {
         tracing::warn!(%error, "sync after transcript recovery cleanup failed");
     }
+    check_source()
 }
 
 #[cfg(test)]
@@ -1424,17 +1429,32 @@ mod tests {
     }
 
     #[test]
-    fn orphan_cleanup_keeps_transcript_without_decoder() {
+    fn plain_transcript_skips_decoder_resolution() {
         let f = Fixture::new();
         write_private(&f.source, SOURCE);
-        for orphan in [&f.archive, &f.meta] {
+        f.lock()
+            .prepare_with_decoder(
+                None,
+                || panic!("plain transcript must not resolve a decoder"),
+                &tokio_util::sync::CancellationToken::new(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(fs::read(&f.source).unwrap(), SOURCE);
+    }
+
+    #[test]
+    fn lone_recovery_file_and_transcript_remain_unchanged() {
+        for archive in [true, false] {
+            let f = Fixture::new();
+            let orphan = if archive { &f.archive } else { &f.meta };
+            write_private(&f.source, SOURCE);
             write_private(orphan, b"orphan");
-            let lock = f.lock();
-            lock.prepare(None, &f.decoder).unwrap();
-            assert!(!orphan.exists());
-            assert_eq!(fs::read(&f.source).unwrap(), SOURCE);
+            let before = f.snapshot();
+            f.prepare().unwrap();
+            assert_eq!(f.snapshot(), before);
+            assert!(!f.calls.exists());
         }
-        assert!(!f.calls.exists());
     }
 
     #[test]
@@ -1486,7 +1506,7 @@ mod tests {
                     Ok(())
                 },
             )
-            .unwrap();
+            .unwrap_err();
         assert!(removed.get());
         assert_eq!(f.snapshot(), before);
     }
@@ -1503,7 +1523,7 @@ mod tests {
                 || fs::remove_file(&f.source).unwrap(),
                 File::sync_all,
             )
-            .unwrap();
+            .unwrap_err();
         assert!(!f.source.exists());
         assert_eq!(fs::read(&f.archive).unwrap(), SOURCE);
         assert!(!f.calls.exists());
@@ -1733,11 +1753,14 @@ mod tests {
             &[(archive_name, &archive_info), (record_name, &record_info)],
             || {
                 lock.check_cleanup_source(Path::new(SLUG), &project, &source_info)?;
-                fs::rename(&replacement, &f.archive).unwrap();
+                if replacement.exists() {
+                    fs::rename(&replacement, &f.archive).unwrap();
+                }
                 Ok(())
             },
             File::sync_all,
-        );
+        )
+        .unwrap();
         assert_eq!(fs::read(&f.archive).unwrap(), b"replacement archive");
         assert_eq!(fs::read(&f.source).unwrap(), SOURCE);
         assert_eq!(

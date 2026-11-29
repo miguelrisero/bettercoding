@@ -36,7 +36,20 @@ fn proc_stat_accepts_non_utf8_comm() {
     let mut fields = proc_stat_fields(stat).unwrap();
     assert_eq!(fields.next(), Some("Z"));
     assert_eq!(fields.nth(1), Some("123"));
-    assert_eq!(fields.nth(16), Some("456"));
+    assert_eq!(proc_start_time(stat).unwrap(), "456");
+}
+
+#[cfg(target_os = "linux")]
+fn proc_start_time(stat: &[u8]) -> std::io::Result<String> {
+    proc_stat_fields(stat)?
+        .nth(19)
+        .map(str::to_owned)
+        .ok_or_else(|| std::io::Error::other("process start identity missing"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_start_time(pid: u32) -> std::io::Result<String> {
+    proc_start_time(&std::fs::read(format!("/proc/{pid}/stat"))?)
 }
 
 #[cfg(target_os = "linux")]
@@ -132,18 +145,22 @@ async fn clean_zombie_group_reaps_without_term_grace() {
         .kill_on_drop(true)
         .group_spawn()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while process_exit_status(&child).unwrap().is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let started = std::time::Instant::now();
-    reap_guarded_group(&mut child, &mut None, true, scan_group)
-        .await
-        .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    wait_for_zombie_leader(&child).await;
+    let pid = child.id().unwrap() as i32;
+    let mut reaped = None;
+    {
+        let mut cleanup = std::pin::pin!(reap_guarded_group(
+            &mut child,
+            &mut reaped,
+            true,
+            scan_group
+        ));
+        assert!(matches!(
+            futures::poll!(&mut cleanup),
+            std::task::Poll::Ready(Ok(()))
+        ));
+    }
+    assert_eq!(reaped, Some(pid));
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -268,14 +285,18 @@ async fn cleanup_reads_mount_options_for_each_group() {
             .group_spawn()
             .unwrap();
         wait_for_zombie_leader(&leader).await;
-        let started = std::time::Instant::now();
-        reap_guarded_group_with_mountinfo(&mut leader, &mut None, read_mountinfo)
-            .await
-            .unwrap();
+        let mut reaped = None;
+        let mut cleanup = std::pin::pin!(reap_guarded_group_with_mountinfo(
+            &mut leader,
+            &mut reaped,
+            read_mountinfo,
+        ));
+        let first = futures::poll!(&mut cleanup);
         if restricted {
-            assert!(started.elapsed() >= Duration::from_secs(2));
+            assert!(first.is_pending());
+            cleanup.await.unwrap();
         } else {
-            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(matches!(first, std::task::Poll::Ready(Ok(()))));
         }
         options.set("rw,hidepid=2");
     }
@@ -523,13 +544,7 @@ async fn reap_guarded_group(
             .ok_or_else(|| std::io::Error::other("process group leader missing"))?
             as i32;
         let leader = Pid::from_raw(pid);
-        let identity = || -> std::io::Result<String> {
-            let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
-            proc_stat_fields(&stat)?
-                .nth(19)
-                .map(str::to_owned)
-                .ok_or_else(|| std::io::Error::other("process start identity missing"))
-        };
+        let identity = || process_start_time(pid as u32);
         let start = identity()?;
         let verify = || -> std::io::Result<bool> {
             let exited = process_exit_status(child)?.is_some();

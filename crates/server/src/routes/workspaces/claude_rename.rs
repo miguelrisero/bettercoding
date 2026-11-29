@@ -175,7 +175,6 @@ async fn write_linux_rename_files(
     name: &str,
 ) -> Result<(), String> {
     use db::models::workspace::Workspace;
-    use utils::claude_transcript_restore::{ConversationLock, RestoreError};
 
     let Some(home) = dirs::home_dir() else {
         return Ok(());
@@ -186,14 +185,31 @@ async fn write_linux_rename_files(
         .and_then(|workspace| workspace.container_ref)
         .and_then(|root| session.effective_working_dir(Path::new(&root)))
         .filter(|path| path.is_absolute());
-    let config = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|path| !path.is_empty()) {
-        Some(config) if Path::new(&config).is_absolute() => PathBuf::from(config),
-        Some(config) => match &cwd {
-            Some(cwd) => cwd.join(config),
-            None => return Ok(()),
-        },
-        None => home.join(".claude"),
-    };
+    let override_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|path| !path.is_empty());
+    write_linux_title(
+        &home,
+        cwd.as_deref(),
+        override_dir.as_deref().map(Path::new),
+        native_id,
+        name,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_title(
+    home: &Path,
+    cwd: Option<&Path>,
+    override_dir: Option<&Path>,
+    native_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    use utils::claude_transcript_restore::{ConversationLock, RestoreError, claude_config_dir};
+
+    if cwd.is_none() && override_dir.is_some_and(Path::is_relative) {
+        return Ok(());
+    }
+    let cwd = cwd.unwrap_or(Path::new("/"));
+    let config = claude_config_dir(home, override_dir, cwd);
     let Some(transcript) = find_linux_title_location(
         &config,
         native_id,
@@ -207,12 +223,7 @@ async fn write_linux_rename_files(
         tracing::warn!(%native_id, %error, "Claude title sidecar write skipped");
     }
 
-    match ConversationLock::try_acquire_for_current_user(
-        &home,
-        Some(&config),
-        cwd.as_deref().unwrap_or(Path::new("/")),
-        native_id,
-    ) {
+    match ConversationLock::try_acquire_for_current_user(home, Some(&config), cwd, native_id) {
         Ok(lock) => {
             let append = || -> Result<(), String> {
                 if let Some(file) = lock
@@ -254,7 +265,7 @@ fn find_linux_title_location(
         .map_err(|e| e.to_string())?
         .flatten()
     {
-        if entry.file_name() == ".bettercoding-locks"
+        if entry.file_name() == utils::claude_transcript_restore::LOCK_DIR
             || !entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
             continue;
@@ -396,11 +407,45 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn relative_config_rename_uses_restore_lock() {
+        use utils::claude_transcript_restore::{ConversationLock, LOCK_DIR};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let config = Path::new("config");
+        let projects = cwd.join(config).join("projects");
+        let project = projects.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let native = Uuid::new_v4().to_string();
+        let transcript = project.join(format!("{native}.jsonl"));
+        std::fs::write(&transcript, b"fixture\n").unwrap();
+        let lock =
+            ConversationLock::try_acquire_for_current_user(&cwd, Some(config), &cwd, &native)
+                .unwrap();
+        assert!(
+            projects
+                .join(LOCK_DIR)
+                .join(format!("{native}.lock"))
+                .is_file()
+        );
+        write_linux_title(&cwd, Some(&cwd), Some(config), &native, "fixture title").unwrap();
+        assert_eq!(std::fs::read(&transcript).unwrap(), b"fixture\n");
+        assert!(custom_title_sidecar_path(&transcript).unwrap().is_file());
+        drop(lock);
+        write_linux_title(&cwd, Some(&cwd), Some(config), &native, "fixture title").unwrap();
+        assert!(
+            std::fs::read_to_string(&transcript)
+                .unwrap()
+                .contains("\"type\":\"custom-title\"")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn title_lookup_rechecks_transcript_after_archive_disappears() {
         use std::os::unix::fs::PermissionsExt;
 
-        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("projects/project");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o700)).unwrap();

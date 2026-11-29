@@ -3283,8 +3283,7 @@ mod tests {
         use executors::executors::SpawnedChild;
         use utils::claude_transcript_restore::{ConversationLock, RestoreError};
 
-        let fixture =
-            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -3365,8 +3364,7 @@ mod tests {
         use executors::executors::SpawnedChild;
         use utils::claude_transcript_restore::{ConversationLock, RestoreError};
 
-        let fixture =
-            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
         std::fs::DirBuilder::new()
             .mode(0o700)

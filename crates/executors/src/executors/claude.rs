@@ -801,6 +801,8 @@ mod cli_launch_tests {
             "env /bin/busybox ash -lc 'claude'",
             "env -i -u sh -C /work -- PATH=/bin /bin/bash -lc 'claude'",
             "env -S 'sh -c claude'",
+            "env --sp='claude --continue --add-dir' /tmp",
+            "env --split='claude --continue' /tmp",
         ] {
             assert_opaque(serde_json::json!({ "base_command_override": base }));
         }
@@ -1062,7 +1064,58 @@ mod cli_launch_tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn gated_restore_finishes_after_spawn_budget_elapses() {
+    async fn relative_config_uses_same_lock_for_restore_and_retry() {
+        use workspace_utils::claude_transcript_restore::{
+            ConversationLock, LOCK_DIR, RestoreError,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        use super::{CommandParts, ExecutionEnv, prepare_claude_resume};
+
+        let root = root.path().canonicalize().unwrap();
+        let cwd = root.join("effective-cwd");
+        let worktree = root.join("worktree");
+        let config = cwd.join("config");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::create_dir_all(config.join("projects")).unwrap();
+        let native = "22222222-2222-4222-8222-222222222222";
+        let mut env = ExecutionEnv::new(crate::env::RepoContext::default(), false, String::new());
+        env.insert("CLAUDE_CONFIG_DIR", "config");
+        let command = CommandParts::new("claude".into(), vec!["--resume".into(), native.into()]);
+        let lock_path = config
+            .join("projects")
+            .join(LOCK_DIR)
+            .join(format!("{native}.lock"));
+        for worktree in [None, Some(worktree)] {
+            let retry = worktree.is_some();
+            let (lock, pinned) = prepare_claude_resume(&cwd, native, &env, &command, worktree)
+                .await
+                .unwrap();
+            assert_eq!(pinned.as_deref(), retry.then_some(config.as_path()));
+            assert!(lock.is_some());
+            assert!(lock_path.is_file());
+            assert!(matches!(
+                ConversationLock::try_acquire_for_current_user(&root, Some(&config), &cwd, native),
+                Err(RestoreError::Busy { .. })
+            ));
+            drop(lock);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn gated_restore_releases_before_launch() {
+        claude_launch_budget_fixture(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stalled_claude_launch_returns_timeout() {
+        claude_launch_budget_fixture(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn claude_launch_budget_fixture(stall: bool) {
         use std::{
             io::{Read, Write},
             os::unix::{
@@ -1083,12 +1136,31 @@ mod cli_launch_tests {
             std::fs::create_dir(&home).unwrap();
             std::fs::create_dir(&data).unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "executors::claude::cli_launch_tests::gated_restore_finishes_after_spawn_budget_elapses", "--nocapture"])
-                .env(FIXTURE, &cwd).env("HOME", home).env("BC_DATA_DIR", data)
+                .args([
+                    "--exact",
+                    if stall {
+                        "executors::claude::cli_launch_tests::stalled_claude_launch_returns_timeout"
+                    } else {
+                        "executors::claude::cli_launch_tests::gated_restore_releases_before_launch"
+                    },
+                    "--nocapture",
+                ])
+                .env(FIXTURE, &cwd)
+                .env("HOME", home)
+                .env("BC_DATA_DIR", data)
                 .env("CLAUDE_CONFIG_DIR", cwd.join("config"))
-                .env("PATH", std::env::join_paths(std::iter::once(cwd.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap())
-                .env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN")
-                .status().unwrap();
+                .env(
+                    "PATH",
+                    std::env::join_paths(
+                        std::iter::once(cwd.clone())
+                            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                    )
+                    .unwrap(),
+                )
+                .env_remove("ANTHROPIC_API_KEY")
+                .env_remove("ANTHROPIC_AUTH_TOKEN")
+                .status()
+                .unwrap();
             assert!(status.success());
             return;
         };
@@ -1109,16 +1181,21 @@ mod cli_launch_tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         let gate = cwd.join("decoder-gate");
-        assert!(
-            std::process::Command::new("/usr/bin/mkfifo")
-                .arg(&gate)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let decoder = cwd.join("zstd");
-        std::fs::write(&decoder, format!("#!/bin/sh\nif [ \"$2\" = -t ]; then\n  : > '{}'\n  read release < '{}'\nelse\n  exec /bin/cat\nfi\n", cwd.join("decoder-ready").display(), gate.display())).unwrap();
-        std::fs::set_permissions(&decoder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if stall {
+            std::fs::rename(&archive, &transcript).unwrap();
+            std::fs::remove_file(&record).unwrap();
+        } else {
+            assert!(
+                std::process::Command::new("/usr/bin/mkfifo")
+                    .arg(&gate)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let decoder = cwd.join("zstd");
+            std::fs::write(&decoder, format!("#!/bin/sh\nif [ \"$2\" = -t ]; then\n  : > '{}'\n  read release < '{}'\nelse\n  exec /bin/cat\nfi\n", cwd.join("decoder-ready").display(), gate.display())).unwrap();
+            std::fs::set_permissions(&decoder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let script = cwd.join("claude");
         std::fs::write(
             &script,
@@ -1152,7 +1229,6 @@ mod cli_launch_tests {
             executors::{BaseCodingAgent, ExecutorError},
             profile::ExecutorConfig,
         };
-        let budget = std::time::Duration::from_millis(150);
         let action = ExecutorAction::new(
             ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
                 prompt: "fixture".into(),
@@ -1166,6 +1242,20 @@ mod cli_launch_tests {
             }),
             None,
         );
+        let budget = std::time::Duration::from_millis(150);
+        let approvals = std::sync::Arc::new(NoopExecutorApprovalService {});
+        if stall {
+            env.stall_claude_launch = true;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                action.spawn_with_budget(&cwd, approvals, &env, budget, None, None),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(ExecutorError::LaunchTimeout)));
+            assert!(!cwd.join("started").exists());
+            return;
+        }
         let (mut ready_r, mut ready_w) = UnixStream::pair().unwrap();
         ready_r
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -1192,16 +1282,14 @@ mod cli_launch_tests {
                 std::thread::yield_now();
             }
         });
-        let approvals = std::sync::Arc::new(NoopExecutorApprovalService {});
-        let launch = action.spawn_with_budget(&cwd, approvals.clone(), &env, budget, None, None);
+        use crate::actions::Executable;
+        let launch = action.typ().spawn(&cwd, approvals, &env);
         let release = async {
             tokio::task::spawn_blocking(move || ready_r.read_exact(&mut [0]))
                 .await
                 .unwrap()
                 .unwrap();
             let mut writer = waiter.await.unwrap();
-            // The FIFO must stay blocked longer than the launch budget.
-            tokio::time::sleep(budget * 2).await;
             assert!(!cwd.join("started").exists());
             writer.write_all(b"go\n").unwrap();
         };
@@ -1211,14 +1299,6 @@ mod cli_launch_tests {
         drop(child);
         assert!(cwd.join("started").exists());
         assert_eq!(std::fs::read(transcript).unwrap(), b"fixture transcript\n");
-        env.stall_claude_launch = true;
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            action.spawn_with_budget(&cwd, approvals, &env, budget, None, None),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(result, Err(ExecutorError::LaunchTimeout)));
     }
 
     #[test]
@@ -1448,11 +1528,7 @@ impl StandardCodingAgentExecutor for ClaudeCode {
         let command_parts = command_builder.build_follow_up(&args)?;
         #[cfg(target_os = "linux")]
         {
-            let decoder = workspace_utils::shell::resolve_executable_path("zstd")
-                .await
-                .filter(|path| path.is_absolute())
-                .unwrap_or_default();
-            self.spawn_resume(current_dir, prompt, session_id, command_parts, env, decoder)
+            self.spawn_resume(current_dir, prompt, session_id, command_parts, env)
                 .await
         }
         #[cfg(not(target_os = "linux"))]
@@ -1734,7 +1810,6 @@ async fn prepare_claude_resume(
     native_id: &str,
     env: &ExecutionEnv,
     command: &CommandParts,
-    decoder: PathBuf,
     retry_worktree: Option<PathBuf>,
 ) -> Result<
     (
@@ -1780,7 +1855,8 @@ async fn prepare_claude_resume(
                 operation: "resolve retry worktree",
                 source,
             })?;
-            let configured = config.map_or_else(|| home.join(".claude"), |path| cwd.join(path));
+            let configured =
+                workspace_utils::claude_transcript_restore::claude_config_dir(home, config, &cwd);
             if !configured.is_absolute() {
                 return Err(RestoreError::Refused(
                     "Claude config directory must resolve to an absolute path",
@@ -1803,13 +1879,23 @@ async fn prepare_claude_resume(
             Err(RestoreError::NoStore) if hint.is_none() => return Ok((None, pinned_config)),
             Err(error) => return Err(error),
         };
-        lock.prepare_before(hint.as_deref(), &decoder, &cancel, deadline)?;
+        lock.prepare_with_decoder(
+            hint.as_deref(),
+            || {
+                workspace_utils::shell::resolve_executable_path_blocking("zstd")
+                    .filter(|path| path.is_absolute())
+                    .unwrap_or_default()
+            },
+            &cancel,
+            deadline,
+        )?;
         Ok((Some(lock), pinned_config))
     })
     .await
     .map_err(|error| ExecutorError::ClaudeTranscriptRestore(error.to_string()))?;
     result.map_err(|error| match error {
         RestoreError::Cancelled => ExecutorError::StartCancelled,
+        error @ RestoreError::Busy { .. } => ExecutorError::ClaudeTranscriptBusy(error.to_string()),
         error => ExecutorError::ClaudeTranscriptRestore(error.to_string()),
     })
 }
@@ -1949,14 +2035,9 @@ impl ClaudeCode {
                 args.extend(["--resume-session-at".to_owned(), message_id]);
             }
             let command = builder.build_follow_up(&args)?;
-            let decoder = workspace_utils::shell::resolve_executable_path("zstd")
-                .await
-                .filter(|path| path.is_absolute())
-                .unwrap_or_default();
             env.claude_inventory_hint = inventory_hint;
             let (lock, pinned) =
-                prepare_claude_resume(&cwd, &native_id, &env, &command, decoder, Some(current_dir))
-                    .await?;
+                prepare_claude_resume(&cwd, &native_id, &env, &command, Some(current_dir)).await?;
             let (Some(lock), Some(pinned)) = (lock, pinned) else {
                 return Err(ExecutorError::ClaudeTranscriptRestore(
                     "Claude projects directory is missing".into(),
@@ -2009,18 +2090,11 @@ impl ClaudeCode {
         session_id: &str,
         command_parts: CommandParts,
         env: &ExecutionEnv,
-        decoder: PathBuf,
     ) -> Result<SpawnedChild, ExecutorError> {
         let profile_env = env.clone().with_profile(&self.cmd);
-        let (lock, _) = prepare_claude_resume(
-            current_dir,
-            session_id,
-            &profile_env,
-            &command_parts,
-            decoder,
-            None,
-        )
-        .await?;
+        let (lock, _) =
+            prepare_claude_resume(current_dir, session_id, &profile_env, &command_parts, None)
+                .await?;
         let mut launch_env = env.clone();
         launch_env.claude_resume_budget =
             Some(env.claude_resume_budget.unwrap_or(Duration::from_secs(30)));

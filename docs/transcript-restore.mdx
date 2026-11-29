@@ -57,7 +57,7 @@ Disallow special mode bits and write access for the group or other users.
 | Absent | One | Refuse and keep the recovery file. |
 | Absent | Both | Verify and restore the transcript. |
 | Safe | Neither | Use the transcript. |
-| Safe | One | Use the transcript, warn, and remove the orphan under the lock. |
+| Safe | One | Use the transcript, warn, and keep the recovery file. |
 | Safe | Both | Use the transcript only when its first `bytes` bytes match `sha256`. Keep all three files. |
 
 Refuse a short or divergent transcript beside a complete recovery pair.
@@ -76,12 +76,13 @@ Use the decoder only when restoring a transcript from an archive.
 9. Publish with `linkat` through `/proc/self/fd/N` and `AT_SYMLINK_FOLLOW`.
 10. Refuse publication on `EEXIST` and preserve the destination.
 11. Sync the directory before removing any recovery file.
-12. Remove the archive.
-13. Remove the record.
+12. Verify the published transcript before each removal.
+13. Remove the archive and then the record.
 14. Sync the directory again.
+15. Verify the published transcript again.
 
 Keep the recovery files on verification or publication failure.
-Warn on cleanup failure after durable publication.
+Warn on cleanup failure while the published transcript passes verification.
 Keep the verified transcript and any remaining recovery file.
 
 ## Transcript import after restore

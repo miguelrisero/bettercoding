@@ -36,7 +36,7 @@ use deployment::Deployment;
 use local_deployment::{
     cli_activity::{AgentPresence, probe_workspace_agent},
     pty::{
-        CliRespawnClaim, cli_restart_bootstrap, cli_tmux_available,
+        CliRespawnClaim, PtyError, cli_restart_bootstrap, cli_tmux_available,
         cli_tmux_session_exists_checked, kill_cli_tmux_session, respawn_cli_tmux_pane,
     },
 };
@@ -382,9 +382,20 @@ async fn restart_agent(
             )
             .await
         };
-        let pane_id = respawn
-            .await
-            .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+        let pane_id = match respawn.await {
+            Ok(pane) => pane,
+            Err(error) => {
+                // An ambiguous transport failure can leave the helper running.
+                if let Some(attempt) = &resume {
+                    if matches!(error, PtyError::CliRespawnRejected(_)) {
+                        attempt.discard_unlaunched();
+                    } else {
+                        helper_owns_reservation = true;
+                    }
+                }
+                return Err(ApiError::BadGateway(error.to_string()));
+            }
+        };
         helper_owns_reservation = resume.is_some();
         if let Some(attempt) = resume {
             attempt
@@ -412,13 +423,14 @@ async fn restart_agent(
         })))
     }
     .await;
-    if let Some(reservation) = reservation.filter(|_| !helper_owns_reservation)
-        && !WorkspaceSpawnReservation::release(pool, workspace_id, &reservation.fence).await?
-        && result.is_ok()
-    {
-        return Err(ApiError::Conflict(
-            "CLI writer reservation expired or changed owner".into(),
-        ));
+    if let Some(reservation) = reservation.filter(|_| !helper_owns_reservation) {
+        if WorkspaceSpawnReservation::release(pool, workspace_id, &reservation.fence).await? {
+            deployment.cli_collab().wake_after_cli_reservation_release();
+        } else if result.is_ok() {
+            return Err(ApiError::Conflict(
+                "CLI writer reservation expired or changed owner".into(),
+            ));
+        }
     }
     result
 }

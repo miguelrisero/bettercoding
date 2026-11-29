@@ -81,6 +81,17 @@ impl SessionHandover {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Journal cleanup of the exact consumed attempt before signalling its helper.
+    pub async fn expire_consumed_permit(
+        &self,
+        pool: &SqlitePool,
+        attempt: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query("UPDATE session_handovers SET launch_json = json_set(launch_json, '$.fallback_attempt.cleanup', 'launch_timeout') WHERE operation_id = ? AND launch_json = ? AND json_extract(launch_json, '$.fallback_attempt.id') = ? AND json_extract(launch_json, '$.fallback_attempt.cleanup') IS NULL AND fallback_started_at IS NOT NULL AND phase IN ('starting', 'awaiting_confirmation')")
+            .bind(self.operation_id).bind(&self.launch_json).bind(attempt.to_string()).execute(pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn pin_fallback_permit(
         &self,
         pool: &SqlitePool,

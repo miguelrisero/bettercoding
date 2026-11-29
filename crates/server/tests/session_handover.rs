@@ -144,12 +144,14 @@ fn guarded_handover_restore_permit_and_legacy_recovery() {
                     .pty()
                     .set_resume_executable(env!("CARGO_BIN_EXE_server").into())
                     .unwrap();
-                server::routes::session_handover::reconcile(
-                    &deployment,
-                    Utc::now() + Duration::hours(1),
-                )
-                .await
-                .unwrap();
+                let now = if std::env::var_os("BC_HANDOVER_STALLED_LAUNCHER").is_some() {
+                    Utc::now()
+                } else {
+                    Utc::now() + Duration::hours(1)
+                };
+                server::routes::session_handover::reconcile(&deployment, now)
+                    .await
+                    .unwrap();
             });
         return;
     }
@@ -218,17 +220,24 @@ fn handover_fixture(guarded: bool) {
         )
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    let mut scenario = "setup".to_owned();
+    let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
+        }
+        if let Ok(current) = fs::read_to_string(root.join("scenario"))
+            && current != scenario
+        {
+            scenario = current;
+            deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             child.wait().unwrap();
             drop(socket);
             stop_fixture_processes(root);
-            panic!("handover fixture exceeded its watchdog");
+            panic!("handover scenario {scenario} exceeded its watchdog");
         }
         std::thread::park_timeout(std::time::Duration::from_millis(20));
     };
@@ -306,6 +315,7 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
         "cleanup_write_failure",
         "server_exit_before_claude",
         "server_exit_after_claude",
+        "server_exit_with_stalled_launcher",
     ];
     if guarded {
         let tmux = root.join("bin/tmux");
@@ -341,7 +351,12 @@ exec /usr/bin/tmux "$@"
         .unwrap();
         fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
         let decoder = root.join("bin/zstd");
-        fs::write(&decoder, "#!/bin/sh\nif [ \"$2\" = -d ] && [ -p decoder.gate ]; then\n  printf '%s\\n' \"$$\" > decoder.pid\n  printf 'ready\\n' > decoder.ready\n  read -r go < decoder.gate\nfi\nexec /usr/bin/zstd \"$@\"\n").unwrap();
+        std::os::unix::fs::symlink(
+            which::which("zstd").expect("zstd on PATH"),
+            root.join("bin/real-zstd"),
+        )
+        .unwrap();
+        fs::write(&decoder, "#!/bin/sh\nif [ \"$2\" = -d ] && [ -p decoder.gate ]; then\n  printf '%s\\n' \"$$\" > decoder.pid\n  printf 'ready\\n' > decoder.ready\n  read -r go < decoder.gate\nfi\nexec \"${0%/*}/real-zstd\" \"$@\"\n").unwrap();
         fs::set_permissions(&decoder, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let existing = [
@@ -366,6 +381,8 @@ exec /usr/bin/tmux "$@"
     .iter()
     .copied()
     {
+        fs::write(root.join("scenario.next"), scenario).unwrap();
+        fs::rename(root.join("scenario.next"), root.join("scenario")).unwrap();
         fs::write(&fake, &original_fake).unwrap();
         let workspace = Workspace::create(
             pool,
@@ -854,6 +871,7 @@ exec /usr/bin/tmux "$@"
                 | "legacy_restricted_restart_mcp"
                 | "server_exit_before_claude"
                 | "server_exit_after_claude"
+                | "server_exit_with_stalled_launcher"
         ) {
             exercise_permit(
                 &deployment,
@@ -1116,7 +1134,7 @@ async fn exercise_permit(
     fs::write(&source, b"fixture transcript\n").unwrap();
     let owner = fs::metadata(&source).unwrap();
     assert!(
-        Command::new("/usr/bin/zstd")
+        Command::new(cwd.join("../../bin/real-zstd"))
             .args(["-q", "-o"])
             .arg(&archive)
             .arg(&source)
@@ -1188,7 +1206,17 @@ async fn exercise_permit(
         "legacy_restart_mcp" | "legacy_restricted_restart_mcp"
     );
     let before_start = scenario == "server_exit_before_claude" || restart_mcp;
-    let separate = before_start || scenario == "server_exit_after_claude";
+    let stalled = scenario == "server_exit_with_stalled_launcher";
+    let separate = before_start || stalled || scenario == "server_exit_after_claude";
+    if stalled {
+        // Keep the consumed permit's launcher alive without a native Claude identity.
+        fs::write(
+            std::path::Path::new(&std::env::var_os("BC_HANDOVER_TEST_ROOT").unwrap())
+                .join("bin/claude"),
+            "#!/bin/sh\ntrap '' TERM\nprintf '%s' \"$$\" > agent-pid\nexec /bin/sleep 60\n",
+        )
+        .unwrap();
+    }
     let mut server = if separate {
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         command
@@ -1199,6 +1227,15 @@ async fn exercise_permit(
             ])
             .env("BC_HANDOVER_RECONCILE_CHILD", "1")
             .kill_on_drop(true);
+        if stalled {
+            command.env("BC_HANDOVER_STALLED_LAUNCHER", "1");
+            sqlx::query("UPDATE session_handovers SET deadline_at = ? WHERE operation_id = ?")
+                .bind(Utc::now() - Duration::seconds(1))
+                .bind(operation_id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
         if before_start {
             assert!(
                 Command::new("mkfifo")
@@ -1308,6 +1345,128 @@ async fn exercise_permit(
             .unwrap();
         }
         server.kill().await.unwrap();
+        if stalled {
+            use db::models::workspace_spawn_reservation::WorkspaceSpawnReservation;
+            let consumed = read().await;
+            let journal: Value = serde_json::from_str(&consumed.launch_json).unwrap();
+            let attempt = &journal["fallback_attempt"];
+            let helper = &attempt["helper"];
+            let pid = helper["pid"].as_u64().unwrap() as u32;
+            let start = helper["start"].as_str().unwrap();
+            let launcher = fs::read_to_string(cwd.join("agent-pid"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            bounded_until(scenario, "stalled launcher exec", || {
+                fs::read_to_string(format!("/proc/{launcher}/comm"))
+                    .is_ok_and(|name| name.trim_end() == "sleep")
+            })
+            .await;
+            let launcher_start = utils::process::process_start_time(launcher).unwrap();
+            let deadline = serde_json::from_value::<chrono::DateTime<Utc>>(
+                attempt["recovery_deadline"].clone(),
+            )
+            .unwrap();
+            let fence = attempt["fence"].as_str().unwrap();
+            let restarted = LocalDeployment::new(CancellationToken::new())
+                .await
+                .unwrap();
+            let running: SessionHandover = sqlx::query_as(
+                "SELECT * FROM session_handovers WHERE request_id = 'server_exit_after_claude'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            let running_journal: Value = serde_json::from_str(&running.launch_json).unwrap();
+            let running_helper = &running_journal["fallback_attempt"]["helper"];
+            let running_pid = running_helper["pid"].as_u64().unwrap() as u32;
+            let running_start = running_helper["start"].as_str().unwrap();
+            let running_native = fs::read_to_string(
+                cwd.with_file_name("server_exit_after_claude")
+                    .join("agent-pid"),
+            )
+            .unwrap()
+            .parse()
+            .unwrap();
+            assert!(local_deployment::pty::handover_native_matches(
+                running_pid,
+                running_start,
+                running_native,
+                &running.fallback_session_id,
+                true
+            ));
+            let still_holds_fence = || async {
+                assert_eq!(
+                    WorkspaceSpawnReservation::find(pool, workspace_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .fence,
+                    fence
+                );
+            };
+            let exited = |pid, start: &str| {
+                local_deployment::pty::handover_process_exited(pid, start).unwrap()
+            };
+            assert!(attempt["cleanup"].is_null());
+            reconcile_with_windows(&restarted, deadline - Duration::milliseconds(1), windows)
+                .await
+                .unwrap();
+            assert_eq!(read().await.launch_json, consumed.launch_json);
+            still_holds_fence().await;
+            sqlx::query("CREATE TRIGGER reject_consumed_cleanup BEFORE UPDATE OF launch_json ON session_handovers WHEN json_extract(NEW.launch_json, '$.fallback_attempt.cleanup') = 'launch_timeout' BEGIN SELECT RAISE(ABORT, 'fixture rejects cleanup'); END")
+                .execute(pool).await.unwrap();
+            assert!(
+                reconcile_with_windows(&restarted, deadline, windows)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(read().await.launch_json, consumed.launch_json);
+            assert!(!exited(pid, start));
+            assert!(!exited(launcher, &launcher_start));
+            still_holds_fence().await;
+            sqlx::query("DROP TRIGGER reject_consumed_cleanup")
+                .execute(pool)
+                .await
+                .unwrap();
+            reconcile_with_windows(&restarted, deadline, windows)
+                .await
+                .unwrap();
+            let journal: Value = serde_json::from_str(&read().await.launch_json).unwrap();
+            assert_eq!(journal["fallback_attempt"]["cleanup"], "launch_timeout");
+            assert_eq!(journal["fallback_attempt"]["id"], attempt["id"]);
+            writer.write_all(b"go\n").await.unwrap();
+            bounded_until(scenario, "stalled helper and launcher exit", || {
+                exited(pid, start) && exited(launcher, &launcher_start)
+            })
+            .await;
+            reconcile_with_windows(&restarted, deadline, windows)
+                .await
+                .unwrap();
+            assert!(
+                WorkspaceSpawnReservation::find(pool, workspace_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(read().await.phase, "failed");
+            assert_eq!(
+                SessionHandover::find(pool, running.operation_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .launch_json,
+                running.launch_json
+            );
+            assert!(local_deployment::pty::handover_native_matches(
+                running_pid,
+                running_start,
+                running_native,
+                &running.fallback_session_id,
+                true
+            ));
+            return;
+        }
         if before_start {
             let pinned = read().await;
             let journal: Value = serde_json::from_str(&pinned.launch_json).unwrap();

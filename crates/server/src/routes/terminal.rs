@@ -34,12 +34,13 @@ use executors::{
 };
 use local_deployment::pty::{
     CLI_AGENT_PROGRAMS, CLI_PROMPT_PARKED_NOTICE, ClaudePaneResume, ClaudeResumeAttempt,
-    CliPromptDelivery, CliPromptRouting, CliSendResult, PtyCommand, capture_cli_pane,
-    cli_pane_agent_running_at, cli_prompt_file_exists, cli_tmux_available,
+    CliPromptDelivery, CliPromptRouting, CliSendResult, ConfirmedClaudePane, PtyCommand,
+    capture_cli_pane, cli_pane_agent_running_at, cli_prompt_file_exists, cli_tmux_available,
     cli_tmux_session_exists_checked, cli_tmux_session_name, cli_tmux_target_exists,
-    confirmed_claude_pane, kill_cli_tmux_session, locate_cli_tmux_target, remove_cli_prompt_file,
-    remove_cli_resume_ready_file, route_followup_prompt, route_initial_prompt,
-    send_cli_keys_to_confirmed_claude, send_cli_keys_to_live_agent, workspace_claude_resume,
+    confirmed_claude_still_in_pane, kill_cli_tmux_session, locate_cli_tmux_target,
+    remove_cli_prompt_file, remove_cli_resume_ready_file, route_followup_prompt,
+    route_initial_prompt, selected_confirmed_claude_pane, send_cli_keys_to_confirmed_claude,
+    send_cli_keys_to_live_agent, workspace_claude_resume,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -94,6 +95,39 @@ enum TerminalCommand {
     Input { data: String },
     Resize { cols: u16, rows: u16 },
     Presence { visible: bool },
+}
+
+#[derive(Default)]
+struct RestoreWaitFrames {
+    size: Option<(u16, u16)>,
+    visible: Option<bool>,
+}
+
+impl RestoreWaitFrames {
+    fn record(&mut self, text: &str) {
+        match serde_json::from_str(text) {
+            Ok(TerminalCommand::Resize { cols, rows }) => self.size = Some((cols, rows)),
+            Ok(TerminalCommand::Presence { visible }) => self.visible = Some(visible),
+            Ok(TerminalCommand::Input { .. }) | Err(_) => (),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn restore_wait_keeps_latest_size_and_presence() {
+    let mut frames = RestoreWaitFrames::default();
+    for frame in [
+        r#"{"type":"resize","cols":80,"rows":24}"#,
+        r#"{"type":"presence","visible":true}"#,
+        r#"{"type":"input","data":"ZWFybHk="}"#,
+        r#"{"type":"resize","cols":100,"rows":30}"#,
+        r#"{"type":"presence","visible":false}"#,
+    ] {
+        frames.record(frame);
+    }
+    assert_eq!(frames.size, Some((100, 30)));
+    assert_eq!(frames.visible, Some(false));
 }
 
 #[derive(Debug, Serialize)]
@@ -949,9 +983,10 @@ async fn spawn_cli_terminal(
             reservation.as_ref(),
         )
         .await?;
-        if let PtyCommand::TmuxCli { claude_resume, .. } = &attach.command {
-            helper_owns_reservation = claude_resume.is_some();
-        }
+        let resume_attempt = match &attach.command {
+            PtyCommand::TmuxCli { claude_resume, .. } => claude_resume.clone(),
+            PtyCommand::Shell => None,
+        };
         let attach_only = matches!(
             &attach.command,
             PtyCommand::TmuxCli {
@@ -991,8 +1026,14 @@ async fn spawn_cli_terminal(
             attach.registration,
             socket,
         )
-        .await
-        .map_err(ApiError::Conflict)?;
+        .await;
+        if let Some(attempt) = resume_attempt {
+            helper_owns_reservation = attempt.pty_started();
+            if !helper_owns_reservation {
+                attempt.discard_unlaunched();
+            }
+        }
+        let spawned = spawned.map_err(ApiError::Conflict)?;
         if cli_tmux_available()
             && let Err(error) = deployment
                 .pty()
@@ -1544,7 +1585,8 @@ async fn spawn_terminal(
     };
 
     let cleanup = TerminalCleanup(deployment.pty().clone(), session_id);
-    if let Some((workspace_id, attempt)) = &resume {
+    let mut pending_frames = RestoreWaitFrames::default();
+    let confirmed_pane = if let Some((workspace_id, attempt)) = &resume {
         let wait = attempt.wait(*workspace_id, None);
         let result = if let Some(socket) = socket {
             use futures_util::StreamExt;
@@ -1558,6 +1600,7 @@ async fn spawn_terminal(
                         None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {
                             return Err("Claude resume pending: the terminal disconnected".into());
                         }
+                        Some(Ok(Message::Text(text))) => pending_frames.record(text.as_str()),
                         _ => {},
                     },
                 }
@@ -1565,7 +1608,15 @@ async fn spawn_terminal(
         } else {
             wait.await
         };
-        result.map_err(|error| error.to_string())?;
+        Some(result.map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
+    if let Some((cols, rows)) = pending_frames.size {
+        let _ = deployment.pty().resize(session_id, cols, rows).await;
+    }
+    if let Some(visible) = pending_frames.visible {
+        deployment.pty().set_cli_presence(session_id, visible);
     }
 
     if let Some(registration) = cli_launch_registration {
@@ -1611,8 +1662,14 @@ async fn spawn_terminal(
                             delivery.expected_claude_id.as_deref(),
                             delivery.require_guarded_claude,
                         ));
-                        deliver_deferred_prompt(workspace_id, text, &delivery.program, reattach)
-                            .await
+                        deliver_deferred_prompt(
+                            workspace_id,
+                            text,
+                            &delivery.program,
+                            reattach,
+                            confirmed_pane.as_ref().map(|pane| (pane, &pty)),
+                        )
+                        .await
                     }
                     None => confirm_baked_prompt_consumed(workspace_id, &delivery.program).await,
                 };
@@ -1979,43 +2036,45 @@ async fn deliver_deferred_prompt(
     text: &str,
     program: &str,
     reattach: Option<(&local_deployment::pty::PtyService, Option<&str>, bool)>,
+    confirmed: Option<(&ConfirmedClaudePane, &local_deployment::pty::PtyService)>,
 ) -> bool {
     let Some(target) = locate_cli_tmux_target(workspace_id).await else {
         return false;
     };
-    let guarded = if let Some((pty, native_id, required)) = reattach {
+    let observed;
+    let guarded = if confirmed.is_some() {
+        confirmed
+    } else if let Some((pty, native_id, required)) = reattach {
         match workspace_claude_resume(&target, native_id, pty).await {
             Some(ClaudePaneResume::Unguarded) if !required => None,
             Some(ClaudePaneResume::Confirmed) => {
                 let Some(native_id) = native_id else {
                     return false;
                 };
-                Some((native_id, pty))
+                observed = selected_confirmed_claude_pane(&target, native_id, pty).await;
+                let Some(pane) = &observed else {
+                    return false;
+                };
+                Some((pane, pty))
             }
             Some(ClaudePaneResume::Unguarded | ClaudePaneResume::Pending) | None => return false,
         }
     } else {
         None
     };
-    if let Some((native_id, pty)) = guarded {
-        let Some(pane) = confirmed_claude_pane(&target, native_id, pty).await else {
-            return false;
-        };
+    if let Some((pane, pty)) = guarded {
         tokio::time::sleep(std::time::Duration::from_millis(750)).await;
         let _guard = super::cli_agent::cli_lifecycle_lock(workspace_id)
             .lock_owned()
             .await;
-        if !send_cli_keys_to_confirmed_claude(&target, &pane, native_id, pty, text)
+        if !send_cli_keys_to_confirmed_claude(&target, pane, pty, text)
             .await
             .delivered()
         {
             return false;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        return confirmed_claude_pane(&target, native_id, pty)
-            .await
-            .as_deref()
-            == Some(&pane);
+        return confirmed_claude_still_in_pane(&target, pane, pty).await;
     }
     let mut stable = 0u32;
     for _ in 0..60 {

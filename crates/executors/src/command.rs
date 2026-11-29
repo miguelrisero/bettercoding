@@ -322,7 +322,9 @@ fn profile_executable<'a>(
                     .map(|(_, value)| value)
                     .or_else(|| rest.first().map(String::as_str));
                 args = match name {
-                    "split-string" => return Err(CommandBuildError::OpaqueClaudeCommand),
+                    name if !name.is_empty() && "split-string".starts_with(name) => {
+                        return Err(CommandBuildError::OpaqueClaudeCommand);
+                    }
                     "chdir" | "unset" => {
                         visit(if name == "chdir" {
                             EnvPrefix::Chdir(value)

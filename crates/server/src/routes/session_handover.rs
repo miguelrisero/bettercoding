@@ -696,7 +696,7 @@ async fn launch_fallback(
         let _ = observer.set(restore_started);
     }
     let restore_deadline = restore_started + windows.restore.unwrap_or(Wait::from_secs(30));
-    let request = format!("{attempt_id} {}\n", op.binding_id);
+    let request = local_deployment::pty::handover_permit_request(attempt_id, op.binding_id);
     let result = attempt.handover_receipts().join("result");
     let blocked = attempt.handover_receipts().join("blocked");
     let (mut stream, helper, helper_fd) = timeout_at(restore_deadline, async {
@@ -713,7 +713,7 @@ async fn launch_fallback(
                     continue;
                 }
             };
-            let mut message = [0; 74];
+            let mut message = vec![0; request.len()];
             let Some(pid) = stream.peer_cred().ok().and_then(|c| c.pid()).and_then(|pid| pid.try_into().ok()) else { continue; };
             if std::fs::read_to_string(&result).ok().and_then(|pid| pid.trim().parse().ok()) != Some(pid) { continue; }
             let Some(start) = process_start_identity(pid) else { continue; };
@@ -949,14 +949,15 @@ fn fallback_capability_matches(op: &SessionHandover, pid: u32, start: &str) -> b
 }
 
 pub(super) fn process_start_identity(pid: u32) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    Some(
-        stat.rsplit_once(") ")?
-            .1
-            .split_whitespace()
-            .nth(19)?
-            .to_string(),
-    )
+    #[cfg(target_os = "linux")]
+    {
+        utils::process::process_start_time(pid).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 pub(super) async fn fallback_ready(
@@ -1078,7 +1079,6 @@ pub async fn reconcile_with_windows(
             && let Some(cleanup) = attempt.cleanup
         {
             if let Some(helper) = &attempt.helper
-                && process_start_identity(helper.pid).as_ref() == Some(&helper.start)
                 && !local_deployment::pty::handover_process_exited(helper.pid, &helper.start)?
             {
                 if let Ok(fd) = local_deployment::pty::pin_handover_helper(
@@ -1120,7 +1120,7 @@ pub async fn reconcile_with_windows(
                 && (fallback_process_identity(&op, &launch, true)
                     .await
                     .is_some()
-                    || op.fallback_pid.is_some()
+                    || launch.fallback_attempt.is_none() && op.fallback_pid.is_some()
                     || launch.fallback_exit().exists())
             {
                 finish_fallback(deployment, &op, now).await?;
@@ -1135,11 +1135,21 @@ pub async fn reconcile_with_windows(
                         &helper.result,
                     )
                 {
-                    if now >= attempt.recovery_deadline.unwrap_or(op.deadline_at)
-                        && op.expire_unused_permit(pool, attempt.id).await?
-                    {
-                        local_deployment::pty::stop_handover_helper(&fd);
+                    if now >= attempt.recovery_deadline.unwrap_or(op.deadline_at) {
+                        let journaled = if op.fallback_started_at.is_some() {
+                            op.expire_consumed_permit(pool, attempt.id).await?
+                        } else {
+                            op.expire_unused_permit(pool, attempt.id).await?
+                        };
+                        if journaled {
+                            local_deployment::pty::stop_handover_helper(&fd);
+                        }
                     }
+                    continue;
+                }
+                if let Some(helper) = &attempt.helper
+                    && !local_deployment::pty::handover_process_exited(helper.pid, &helper.start)?
+                {
                     continue;
                 }
                 WorkspaceSpawnReservation::release(pool, op.workspace_id, &attempt.fence).await?;

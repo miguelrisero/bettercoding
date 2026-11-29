@@ -2139,7 +2139,9 @@ impl RestoreIngestFixture {
         .await
         .unwrap();
 
-        let decoder = Path::new("/usr/bin/zstd");
+        let decoder = utils::shell::resolve_executable_path("zstd")
+            .await
+            .expect("zstd on PATH");
         let archive = fixture.transcript.with_extension("jsonl.zst");
         let record = fixture.transcript.with_extension("jsonl.zst.meta");
         let lock = ConversationLock::try_acquire_for_current_user(
@@ -2157,7 +2159,7 @@ impl RestoreIngestFixture {
         );
         let bytes = format!("{user}{assistant}\n");
         fs::write(&fixture.transcript, &bytes).unwrap();
-        let output = std::process::Command::new(decoder)
+        let output = std::process::Command::new(&decoder)
             .args(["-q", "-o"])
             .arg(&archive)
             .arg(&fixture.transcript)
@@ -2183,7 +2185,7 @@ impl RestoreIngestFixture {
         fs::remove_file(&fixture.transcript).unwrap();
         lock.prepare_before(
             None,
-            decoder,
+            &decoder,
             &CancellationToken::new(),
             Some(std::time::Instant::now() + Duration::from_secs(5)),
         )

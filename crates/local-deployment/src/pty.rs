@@ -289,6 +289,8 @@ fn cli_bootstrap_environment(spec: &CliLaunchSpec) -> String {
 
 const CLAUDE_RESUME_COMMAND: &str = "claude-resume";
 const CLAUDE_RESUME_BLOCKED: i32 = 125;
+#[cfg(target_os = "linux")]
+const CLAUDE_CONFIRMATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn queued_claude_resume_command(
     executable: &Path,
@@ -341,6 +343,7 @@ struct ClaudeResumeAttemptInner {
     directory: PathBuf,
     workspace_id: Uuid,
     fence: String,
+    pty_started: AtomicBool,
 }
 
 impl Drop for ClaudeResumeAttemptInner {
@@ -431,6 +434,7 @@ impl ClaudeResumeAttempt {
             directory,
             workspace_id: reservation.workspace_id,
             fence: reservation.fence.clone(),
+            pty_started: AtomicBool::new(false),
         }));
         std::fs::File::create_new(attempt.0.directory.join("gate"))?;
         Ok(attempt)
@@ -490,6 +494,14 @@ impl ClaudeResumeAttempt {
         Ok(fd)
     }
 
+    pub fn pty_started(&self) -> bool {
+        self.0.pty_started.load(Ordering::Acquire)
+    }
+
+    pub fn discard_unlaunched(&self) {
+        remove_resume_receipts(&self.0.directory);
+    }
+
     fn command(&self, spec: &CliLaunchSpec) -> String {
         self.command_with_options(spec, &[])
     }
@@ -534,11 +546,27 @@ impl ClaudeResumeAttempt {
         )
     }
 
-    pub async fn wait(&self, workspace_id: Uuid, pane_id: Option<String>) -> Result<(), PtyError> {
+    pub async fn wait(
+        &self,
+        workspace_id: Uuid,
+        pane_id: Option<String>,
+    ) -> Result<ConfirmedClaudePane, PtyError> {
+        #[cfg(target_os = "linux")]
         let socket = cli_tmux_socket();
+        #[cfg(target_os = "linux")]
         let session = cli_tmux_session_name(workspace_id);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        let result = tokio::time::timeout_at(deadline, async {
+        #[cfg(target_os = "linux")]
+        let deadline = tokio::time::Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (workspace_id, pane_id);
+            Err(PtyError::CreateFailed(
+                "Claude resume requires Linux".into(),
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let result = tokio::time::timeout_at(deadline, async {
             let mut pane_id = pane_id;
             loop {
                 let failure =
@@ -551,13 +579,22 @@ impl ClaudeResumeAttempt {
                 if let Some(helper_pid) =
                     receipt.strip_suffix('\n').and_then(|pid| pid.parse().ok())
                 {
-                    if pane_id.is_none() {
-                        pane_id = resolve_cli_pane_id_on(socket, &session).await.ok();
-                    }
-                    if let Some(id) = &pane_id
-                        && self.agent_running(socket, &session, id, helper_pid).await
-                    {
-                        return Ok(());
+                    #[cfg(target_os = "linux")]
+                    if let Some(start) = process_start(helper_pid) {
+                        if pane_id.is_none() {
+                            pane_id = process_argv(helper_pid).and_then(|argv| argv.get(9).cloned());
+                        }
+                        if let Some(id) = &pane_id
+                            && self.agent_running(socket, &session, id, helper_pid).await
+                            && process_start(helper_pid).as_deref() == Some(&start)
+                        {
+                            return Ok(ConfirmedClaudePane {
+                                pane: id.clone(),
+                                helper_pid,
+                                start,
+                                native_id: self.0.native_id.clone(),
+                            });
+                        }
                     }
                     #[cfg(target_os = "linux")]
                     if !Path::new(&format!("/proc/{helper_pid}/exe")).exists() {
@@ -573,9 +610,10 @@ impl ClaudeResumeAttempt {
             }
         })
         .await;
-        result.unwrap_or_else(|_| Err(PtyError::CreateFailed(
+            result.unwrap_or_else(|_| Err(PtyError::CreateFailed(
             "Claude resume pending: the launch has yet to confirm. Reopen the terminal to check its status.".into(),
         )))
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -660,17 +698,6 @@ impl ClaudeResumeAttempt {
                     && is_native_claude(child, &self.0.native_id)
             })
     }
-
-    #[cfg(not(target_os = "linux"))]
-    async fn agent_running(
-        &self,
-        _socket: &str,
-        _session: &str,
-        _pane_id: &str,
-        _helper_pid: u32,
-    ) -> bool {
-        false
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -686,6 +713,14 @@ fn helper_pinned_pids(helper_pid: u32) -> HashSet<u32> {
                 .find_map(|line| line.strip_prefix("Pid:\t")?.parse().ok())
         })
         .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfirmedClaudePane {
+    pane: String,
+    helper_pid: u32,
+    start: String,
+    native_id: String,
 }
 
 #[derive(PartialEq, Eq)]
@@ -721,7 +756,7 @@ pub async fn workspace_claude_resume(
         rows.peek()?;
         let mut state = ClaudePaneResume::Unguarded;
         for row in rows {
-            let (_, pane_state) = read_claude_pane(target, row, native_id, pty)?;
+            let (pane_state, _) = read_claude_pane(target, row, native_id, pty)?;
             if pane_state != ClaudePaneResume::Unguarded {
                 if state != ClaudePaneResume::Unguarded {
                     return Some(ClaudePaneResume::Pending);
@@ -744,22 +779,26 @@ pub async fn confirmed_claude_pane(
     native_id: &str,
     pty: &PtyService,
 ) -> Option<String> {
+    selected_confirmed_claude_pane(target, native_id, pty)
+        .await
+        .map(|confirmed| confirmed.pane)
+}
+
+pub async fn selected_confirmed_claude_pane(
+    target: &CliTmuxTarget,
+    native_id: &str,
+    pty: &PtyService,
+) -> Option<ConfirmedClaudePane> {
     #[cfg(target_os = "linux")]
     {
-        let output = run_cli_tmux(&[
-            "-L",
-            &target.socket,
-            "display-message",
-            "-p",
-            "-t",
-            &target.session_name,
-            "#{session_name}\t#{pane_id}\t#{pane_pid}",
-        ])
-        .await
-        .ok()?;
-        let output = String::from_utf8_lossy(&output.stdout);
-        let (pane, state) = read_claude_pane(target, output.trim_end(), Some(native_id), pty)?;
-        (state == ClaudePaneResume::Confirmed).then(|| pane.to_owned())
+        let (pane, root) = selected_cli_pane(target).await?;
+        read_claude_pane(
+            target,
+            &format!("{}\t{pane}\t{root}", target.session_name),
+            Some(native_id),
+            pty,
+        )?
+        .1
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -769,12 +808,12 @@ pub async fn confirmed_claude_pane(
 }
 
 #[cfg(target_os = "linux")]
-fn read_claude_pane<'a>(
+fn read_claude_pane(
     target: &CliTmuxTarget,
-    row: &'a str,
+    row: &str,
     native_id: Option<&str>,
     pty: &PtyService,
-) -> Option<(&'a str, ClaudePaneResume)> {
+) -> Option<(ClaudePaneResume, Option<ConfirmedClaudePane>)> {
     use std::os::unix::fs::MetadataExt;
     let mut fields = row.split('\t');
     if fields.next()? != target.session_name {
@@ -792,6 +831,7 @@ fn read_claude_pane<'a>(
         .ok()?;
     let workspace_id = target.workspace_id.to_string();
     let mut state = ClaudePaneResume::Unguarded;
+    let mut confirmed = None;
     for pid in std::iter::once(root).chain(descendant_pids(root)) {
         let Some(argv) = process_argv(pid) else {
             continue;
@@ -809,11 +849,12 @@ fn read_claude_pane<'a>(
         }
         // A helper that survives a binary swap still blocks unguarded delivery.
         if !current_executable || !matching_pane || state != ClaudePaneResume::Unguarded {
-            return Some((pane, ClaudePaneResume::Pending));
+            return Some((ClaudePaneResume::Pending, None));
         }
         state = ClaudePaneResume::Pending;
         if let Some(native_id) = native_id
             && argv.get(3).is_some_and(|arg| arg == native_id)
+            && let Some(start) = process_start(pid)
             && let Some(session) = process_session(pid)
         {
             let descendants = descendant_pids(pid);
@@ -823,10 +864,16 @@ fn read_claude_pane<'a>(
                     && is_native_claude(child, native_id)
             }) {
                 state = ClaudePaneResume::Confirmed;
+                confirmed = Some(ConfirmedClaudePane {
+                    pane: pane.to_owned(),
+                    helper_pid: pid,
+                    start,
+                    native_id: native_id.to_owned(),
+                });
             }
         }
     }
-    Some((pane, state))
+    Some((state, confirmed))
 }
 
 impl crate::LocalDeployment {
@@ -871,6 +918,10 @@ fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
     std::process::exit(CLAUDE_RESUME_BLOCKED);
 }
 
+pub fn handover_permit_request(attempt: Uuid, binding: Uuid) -> String {
+    format!("{attempt} {binding}\n")
+}
+
 #[cfg(target_os = "linux")]
 fn wait_for_handover_permit(
     path: &Path,
@@ -888,9 +939,9 @@ fn wait_for_handover_permit(
         let mut stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
-        let request = format!("{attempt} {binding}\n");
+        let request = handover_permit_request(attempt, binding);
         stream.write_all(request.as_bytes())?;
-        let mut reply = [0; 74];
+        let mut reply = vec![0; request.len()];
         stream.read_exact(&mut reply)?;
         let mut timestamp = [0; 8];
         stream.read_exact(&mut timestamp)?;
@@ -1069,12 +1120,8 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
     };
     let release = || {
         read_resume_database(database, false, |pool| async move {
-            let result = sqlx::query("DELETE FROM workspace_spawn_reservations WHERE workspace_id = ? AND holder = 'cli' AND fence = ?")
-            .bind(workspace).bind(fence).execute(&pool).await?;
-            anyhow::ensure!(
-                result.rows_affected() == 1,
-                "CLI writer reservation expired or changed owner"
-            );
+            let released = WorkspaceSpawnReservation::release_cli(&pool, workspace, fence).await?;
+            anyhow::ensure!(released, "CLI writer reservation expired or changed owner");
             Ok(())
         })
     };
@@ -1085,11 +1132,12 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
         let renew = scope.spawn(|| {
             while !done.load(Ordering::Acquire) {
                 let result = read_resume_database(database, false, |pool| async move {
-                    let renewed = sqlx::query("UPDATE workspace_spawn_reservations SET expires_at = datetime('now', ?) \
-                         WHERE workspace_id = ? AND holder = 'cli' AND fence = ? AND julianday(expires_at) > julianday('now')")
-                        .bind(format!("+{} seconds", WorkspaceSpawnReservation::DEFAULT_TTL.num_seconds()))
-                        .bind(workspace).bind(fence).execute(&pool).await?;
-                    anyhow::ensure!(renewed.rows_affected() == 1, "CLI writer reservation expired or changed owner");
+                    let renewed =
+                        WorkspaceSpawnReservation::renew_cli(&pool, workspace, fence).await?;
+                    anyhow::ensure!(
+                        renewed.is_some(),
+                        "CLI writer reservation expired or changed owner"
+                    );
                     Ok(())
                 });
                 if let Err(error) = result {
@@ -1184,6 +1232,7 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                 supervise_claude_child(
                     flags,
                     native_id,
+                    !diagnostic,
                     permit.is_some(),
                     |command| {
                         // The read-only check keeps the helper out of the writer queue for a lost fence.
@@ -1259,7 +1308,7 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                     },
                     |ready| {
                         if confirmed {
-                            return Ok(());
+                            return Ok(true);
                         }
                         anyhow::ensure!(
                             !lost.load(Ordering::Acquire),
@@ -1285,7 +1334,7 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                                 finish_resume_receipts(attempt_dir);
                             }
                         }
-                        Ok(())
+                        Ok(confirmed)
                     },
                 )
             })();
@@ -1367,16 +1416,9 @@ async fn valid_resume_reservation(
     workspace_id: Uuid,
     fence: &str,
 ) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-    sqlx::query_scalar(
-        "SELECT expires_at FROM workspace_spawn_reservations \
-         WHERE workspace_id = ? AND holder = 'cli' AND fence = ? \
-         AND julianday(expires_at) > julianday('now')",
-    )
-    .bind(workspace_id)
-    .bind(fence)
-    .fetch_optional(connection)
-    .await?
-    .ok_or_else(|| anyhow::anyhow!("CLI writer reservation expired or changed owner"))
+    WorkspaceSpawnReservation::valid_cli_expiry(connection, workspace_id, fence)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("CLI writer reservation expired or changed owner"))
 }
 
 #[cfg(target_os = "linux")]
@@ -1414,9 +1456,10 @@ fn read_resume_database<T, F: std::future::Future<Output = anyhow::Result<T>>>(
 fn supervise_claude_child(
     flags: &[std::ffi::OsString],
     native_id: &str,
+    require_confirmation: bool,
     handover: bool,
     spawn: impl FnOnce(&mut std::process::Command) -> anyhow::Result<std::process::Child>,
-    mut confirm: impl FnMut(bool) -> anyhow::Result<()>,
+    mut confirm: impl FnMut(bool) -> anyhow::Result<bool>,
 ) -> anyhow::Result<std::process::ExitStatus> {
     use std::{
         io,
@@ -1470,6 +1513,9 @@ fn supervise_claude_child(
         });
     }
     let mut child = spawn(&mut command)?;
+    let launcher_pid = child.id();
+    let confirmation_deadline = Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT;
+    let mut confirmed = false;
     if let Err(error) =
         check(unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) })
     {
@@ -1539,13 +1585,31 @@ fn supervise_claude_child(
             }
             false
         });
-        confirm(!native.is_empty())?;
+        for pid in direct_children(std::process::id()) {
+            if pid != launcher_pid && !native.contains_key(&pid) {
+                // Only adopted children are ours to reap here.
+                unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
+            }
+        }
+        if !confirmed {
+            anyhow::ensure!(
+                !require_confirmation || Instant::now() < confirmation_deadline,
+                "Claude confirmation deadline expired"
+            );
+            confirmed = confirm(!native.is_empty())?;
+        }
         if let Some(status) = launcher_status
             && native.is_empty()
         {
             return Ok(native_status.unwrap_or(status));
         }
-        thread::sleep(std::time::Duration::from_millis(25));
+        // A signal during ppoll interrupts it. A signal just before ppoll waits at most one tick.
+        let interval = if confirmed { 1_000_000_000 } else { 25_000_000 };
+        let timeout = libc::timespec {
+            tv_sec: interval / 1_000_000_000,
+            tv_nsec: interval % 1_000_000_000,
+        };
+        unsafe { libc::ppoll(std::ptr::null_mut(), 0, &timeout, std::ptr::null()) };
     })();
     if result.is_err() {
         reap_failed_resume();
@@ -1603,8 +1667,7 @@ pub fn handover_native_matches(
 
 #[cfg(target_os = "linux")]
 fn process_start(pid: u32) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    Some(stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.into())
+    utils::process::process_start_time(pid).ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -1625,19 +1688,23 @@ fn descendant_pids(root: u32) -> Vec<u32> {
         if pid != root {
             result.push(pid);
         }
-        if let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) {
-            for task in threads.flatten() {
-                if let Ok(children) = std::fs::read_to_string(task.path().join("children")) {
-                    pending.extend(
-                        children
-                            .split_whitespace()
-                            .filter_map(|pid| pid.parse::<u32>().ok()),
-                    );
-                }
-            }
-        }
+        pending.extend(direct_children(pid));
     }
     result
+}
+
+#[cfg(target_os = "linux")]
+fn direct_children(pid: u32) -> impl Iterator<Item = u32> {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|task| std::fs::read_to_string(task.path().join("children")).ok())
+        .flat_map(|text| {
+            text.split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+                .collect::<Vec<_>>()
+        })
 }
 
 #[cfg(target_os = "linux")]
@@ -2354,8 +2421,14 @@ pub async fn respawn_checked_claude_pane(
     let session = cli_tmux_session_name(workspace_id);
     maybe_seed_cli_trust("claude", working_dir);
     let root = exact_cli_pane_pid(socket, &session, pane).await;
-    if !matches!(root, Some(root) if probe_restart_pane(root).await? == Some(false)) {
-        return Err(PtyError::CreateFailed(
+    let absent = match root {
+        Some(root) => probe_restart_pane(root)
+            .await
+            .map_err(|error| PtyError::CliRespawnRejected(error.to_string()))?,
+        None => None,
+    };
+    if absent != Some(false) {
+        return Err(PtyError::CliRespawnRejected(
             "The checked restart pane changed or has a live Claude process".into(),
         ));
     }
@@ -2397,12 +2470,21 @@ async fn respawn_exact_pane(
 ) -> Result<String, PtyError> {
     let workspace_id = workspace_id_from_cli_session_name(session_name);
     let args = cli_respawn_argv_on(socket, &pane_id, working_dir, bootstrap);
-    let output = run_cli_tmux_output_os(&args)
+    let client = tokio::process::Command::new("tmux")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| PtyError::CliRespawnRejected(format!("Could not start tmux: {error}")))?;
+    let output = tokio::time::timeout(CLI_TMUX_COMMAND_TIMEOUT, client.wait_with_output())
         .await
-        .map_err(|error| {
-            tracing::warn!(?workspace_id, session_name, socket, caller = "restart_agent", success = false, %error, "CLI pane respawn command failed");
-            PtyError::CreateFailed(error)
-        })?;
+        .map_err(|_| {
+            PtyError::CreateFailed(format!(
+                "tmux command timed out after {CLI_TMUX_COMMAND_TIMEOUT:?}"
+            ))
+        })?
+        .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
     tracing::info!(
         ?workspace_id,
         session_name,
@@ -2417,7 +2499,7 @@ async fn respawn_exact_pane(
         return Ok(pane_id);
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(PtyError::CreateFailed(format!(
+    Err(PtyError::CliRespawnRejected(format!(
         "tmux respawn-pane failed for {session_name} (pane {pane_id}): {stderr}"
     )))
 }
@@ -3902,20 +3984,48 @@ pub async fn send_cli_keys_to_live_agent(
 /// Check the conversation under the send lock and address the verified pane by ID.
 pub async fn send_cli_keys_to_confirmed_claude(
     target: &CliTmuxTarget,
-    pane: &str,
-    native_id: &str,
+    confirmed: &ConfirmedClaudePane,
     pty: &PtyService,
     text: &str,
 ) -> CliSendResult {
-    let _guard = cli_send_lock(target.workspace_id).lock_owned().await;
-    if confirmed_claude_pane(target, native_id, pty)
-        .await
-        .as_deref()
-        != Some(pane)
+    #[cfg(target_os = "linux")]
     {
-        return CliSendResult::NotDelivered;
+        let _guard = cli_send_lock(target.workspace_id).lock_owned().await;
+        if !confirmed_claude_still_in_pane(target, confirmed, pty).await {
+            return CliSendResult::NotDelivered;
+        }
+        send_cli_keys_locked(target, &confirmed.pane, "claude", text).await
     }
-    send_cli_keys_locked(target, pane, "claude", text).await
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, confirmed, pty, text);
+        CliSendResult::NotDelivered
+    }
+}
+
+pub async fn confirmed_claude_still_in_pane(
+    target: &CliTmuxTarget,
+    confirmed: &ConfirmedClaudePane,
+    pty: &PtyService,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let pane = &confirmed.pane;
+        let Some(root) = exact_cli_pane_pid(&target.socket, &target.session_name, pane).await
+        else {
+            return false;
+        };
+        let row = format!("{}\t{pane}\t{root}", target.session_name);
+        read_claude_pane(target, &row, Some(&confirmed.native_id), pty)
+            .and_then(|(_, observed)| observed)
+            .as_ref()
+            == Some(confirmed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, confirmed, pty);
+        false
+    }
 }
 
 pub(crate) async fn send_collaboration_keys(
@@ -4591,6 +4701,8 @@ pub const CLI_PROMPT_PARKED_NOTICE: &str = "Failed to start the agent session â€
 pub enum PtyError {
     #[error("Failed to create PTY: {0}")]
     CreateFailed(String),
+    #[error("{0}")]
+    CliRespawnRejected(String),
     #[error(
         "Could not determine whether the agent session for workspace {0} is already running; no session was created. Please retry"
     )]
@@ -5056,6 +5168,11 @@ impl PtyService {
                 .slave
                 .spawn_command(cmd)
                 .map_err(|e| PtyError::CreateFailed(e.to_string()))?;
+            if tmux_workspace.is_some()
+                && let PtyCommand::TmuxCli { claude_resume: Some(attempt), .. } = &command
+            {
+                attempt.0.pty_started.store(true, Ordering::Release);
+            }
 
             // `Child` moves into the reader/reaper thread below, so capture its
             // tmux client PID now. Shell-mode PIDs must never enter the presence
@@ -5415,23 +5532,6 @@ pub(crate) async fn refresh_cli_tmux_client_ignore_size(
 /// need to distinguish a normal nonzero exit from an unknown outcome use this
 /// lower-level helper.
 pub(crate) async fn run_cli_tmux_output(args: &[&str]) -> Result<std::process::Output, String> {
-    tokio::time::timeout(
-        CLI_TMUX_COMMAND_TIMEOUT,
-        tokio::process::Command::new("tmux")
-            .args(args)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| format!("tmux command timed out after {CLI_TMUX_COMMAND_TIMEOUT:?}"))?
-    .map_err(|e| e.to_string())
-}
-
-/// [`run_cli_tmux_output`] for argv that cannot be `&str`: a bootstrap or a
-/// working directory may be non-UTF-8, and both are passed through verbatim.
-pub(crate) async fn run_cli_tmux_output_os(
-    args: &[std::ffi::OsString],
-) -> Result<std::process::Output, String> {
     tokio::time::timeout(
         CLI_TMUX_COMMAND_TIMEOUT,
         tokio::process::Command::new("tmux")
@@ -7043,8 +7143,7 @@ mod tests {
         if !tmux_available() {
             return;
         }
-        let scratch =
-            tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let server = ScratchTmuxServer {
             socket: format!("bc-consumer-{}", Uuid::new_v4().simple()),
         };
