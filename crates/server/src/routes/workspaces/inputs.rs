@@ -683,6 +683,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../../db/migrations/20261122090001_workspace_input_expiry.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         let workspace = Uuid::new_v4();
         sqlx::query("INSERT INTO workspaces (id) VALUES (?)")
             .bind(workspace)

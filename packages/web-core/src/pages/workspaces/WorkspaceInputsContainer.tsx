@@ -1403,6 +1403,12 @@ function InputBody({
               Answer recorded. Close this Input when the work is complete.
             </p>
           )}
+          {detail.input.status === 'expired' && (
+            <p className="text-high">
+              This Input expired. Its deadline has passed. The page remains
+              available to read.
+            </p>
+          )}
           {['closed', 'cancelled'].includes(detail.input.status) && (
             <p className="text-high">
               This Input is {detail.input.status}. Your answer stays in the
