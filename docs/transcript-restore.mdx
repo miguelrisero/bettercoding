@@ -127,7 +127,7 @@ Use approved copies of finished transcripts.
 Set these values for the test server and its child processes only.
 Use fresh private directories and a fresh socket name for each transcript check.
 Use absolute paths for the private directories.
-Start the server with a clean environment that includes these values.
+Use a clean environment that includes these values.
 
 | Variable | Test value | Source |
 | --- | --- | --- |
@@ -142,19 +142,36 @@ Start the server with a clean environment that includes these values.
 | `HOST` | `127.0.0.1` | `crates/server/src/main.rs:137–142` |
 | `BACKEND_PORT` | Free loopback port distinct from `:4111` | `crates/server/src/main.rs:118–130` |
 | `PREVIEW_PROXY_PORT` | Different free loopback port distinct from `:4111` | `crates/server/src/main.rs:132–142` |
+| `BC_SHARED_API_BASE` | Unused loopback address, such as `http://127.0.0.1:9` | `crates/local-deployment/src/lib.rs:182–184` |
+| `BC_SHARED_RELAY_API_BASE` | Unused loopback address, such as `http://127.0.0.1:9` | `crates/local-deployment/src/lib.rs:185–187` |
+
+Verify that neither loopback endpoint has a listener.
+Both environment values take precedence over their compiled-in values.
+
+Place a complete, valid `v8` configuration at `$BC_DATA_DIR/config.json` before the first server start.
+Set its top-level `analytics_enabled` field to `false`.
+The configuration schema defines this field at `crates/services/src/services/config/versions/v8.rs:35–48`.
+The server resolves the configuration path at `crates/utils/src/assets.rs:221–223`.
+The server loads the private configuration at `crates/local-deployment/src/lib.rs:109`.
+Startup checks the field before sending `session_start` (`crates/server/src/main.rs:111–113`, `crates/deployment/src/lib.rs:147–152`).
+The compiled-in PostHog key takes precedence over the environment (`crates/services/src/services/analytics.rs:22–29`).
 
 Create a disposable source repository with `git init` or a fresh clone made for the check.
+Make an initial commit on the target branch if you use `git init`.
+Verify that the workspace target branch points to a commit.
 Verify that the repository has its own Git directory and no object alternates.
 Attach only this repository to the test stack.
 Keep live checkouts outside the test stack.
 
 `BC_WORKTREE_BASE` selects the checkout location (`crates/worktree-manager/src/worktree_manager.rs:567–570`).
 Workspace setup creates the branch in the attached source repository (`crates/worktree-manager/src/worktree_manager.rs:78–101`).
+Git reads the target branch's tip commit before it creates the workspace branch (`crates/git/src/lib.rs:193–202`).
 
 ### Transcript checks
 
 <Steps>
   <Step title="Assign the transcript">
+    Select the prepared branch as the workspace target branch.
     Create the test workspace from the disposable source repository.
     Encode the effective working directory of the test session as `<encoded cwd>`.
     Keep ASCII letters, digits, and hyphens in the encoded directory name.
