@@ -186,8 +186,13 @@ fi
 if [ "$2" = -t ] && [ -p .restore-gate ]; then
     printf '%s\n' "$PPID" > .restore-pid
     printf '%s\n' "$$" > .decoder-pid
-    : > .restore-ready
-    IFS= read -r release < .restore-gate
+    if [ -f .stall-decoder-group ]; then
+        /bin/sh -c 'trap "" TERM; IFS= read -r stat < /proc/$$/stat; printf "%s\n" "$stat" > .decoder-child; : > .restore-ready; exec /bin/sleep 75' &
+        wait "$!"
+    else
+        : > .restore-ready
+        IFS= read -r release < .restore-gate
+    fi
 fi
 exec /usr/bin/zstd "$@"
 "#,
@@ -1769,6 +1774,9 @@ async fn retry_preflight_preserves_reset_order(
         fifo(&decoder_gate);
         fs::write(&decoder_cwd, format!("{}\n", cwd.display())).unwrap();
     }
+    if mode == "stalled-decoder" {
+        fs::write(cwd.join(".stall-decoder-group"), b"").unwrap();
+    }
     let variant = match mode {
         "missing-profile" => "MISSING_RETRY_FIXTURE",
         "fresh-continue" => "FIXTURE_RETRY_CONTINUE",
@@ -1846,7 +1854,11 @@ async fn retry_preflight_preserves_reset_order(
                 .unwrap();
             let stat = PathBuf::from(format!("/proc/{pid}/stat"));
             assert!(stat.exists());
-            stalled_decoder = Some(stat);
+            let child = fs::read_to_string(cwd.join(".decoder-child")).unwrap();
+            let (child_pid, group, start) = fixture_identity(&child).unwrap();
+            assert_eq!(group, pid);
+            assert_ne!(child_pid, pid);
+            stalled_decoder = Some((stat, child_pid, start.to_owned()));
         } else if mode == "expiry-at-claim" {
             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
             release_gate(&decoder_gate).await;
@@ -1867,8 +1879,13 @@ async fn retry_preflight_preserves_reset_order(
             release_gate(&decoder_gate).await;
         }
     }
-    let response_budget = if stalled_decoder.is_some() { 14 } else { 8 };
-    let response = tokio::time::timeout(std::time::Duration::from_secs(response_budget), response)
+    let response_budget = std::time::Duration::from_secs(8)
+        + if stalled_decoder.is_some() {
+            executors::executors::claude::RETRY_RESTORE_TIMEOUT
+        } else {
+            std::time::Duration::ZERO
+        };
+    let response = tokio::time::timeout(response_budget, response)
         .await
         .unwrap()
         .unwrap()
@@ -2019,10 +2036,21 @@ async fn retry_preflight_preserves_reset_order(
                         .contains("transcript restore deadline expired"),
                     "{body}"
                 );
-                assert!(
-                    !stalled_decoder.unwrap().exists(),
-                    "retry must reap its decoder"
-                );
+                let (decoder, child, start) = stalled_decoder.unwrap();
+                assert!(!decoder.exists(), "retry must reap its decoder");
+                let stat = PathBuf::from(format!("/proc/{child}/stat"));
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while fs::read_to_string(&stat).is_ok_and(|stat| {
+                        fixture_identity(&stat).is_some_and(|(_, _, current)| current == start)
+                            && stat.rsplit_once(')').is_some_and(|(_, fields)| {
+                                !matches!(fields.split_whitespace().next(), Some("Z" | "X"))
+                            })
+                    }) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the retry decoder child survived group shutdown");
                 assert!(
                     WorkspaceSpawnReservation::find(pool, workspace_id)
                         .await
@@ -2106,7 +2134,7 @@ async fn retry_preflight_preserves_reset_order(
                 (fs::read(&archive).unwrap(), fs::read(&record).unwrap()),
                 recovery_before
             );
-            if mode == "corrupt" {
+            if matches!(mode, "corrupt" | "stalled-decoder") {
                 assert!(acquire(&surviving_id).is_ok());
             } else {
                 assert!(!lock_path(&surviving_id).exists());

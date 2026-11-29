@@ -24,7 +24,10 @@ use db::{
         workspace_spawn_reservation::{SpawnReservationHolder, WorkspaceSpawnReservation},
     },
 };
-use executors::{executors::claude::RETRY_RESERVATION_TTL, profile::ExecutorConfig};
+use executors::{
+    executors::claude::{RETRY_RESERVATION_TTL, RETRY_RESTORE_TIMEOUT},
+    profile::ExecutorConfig,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, watch};
@@ -42,6 +45,9 @@ const RESUME_SIGNAL_ATTEMPTS: u32 = 3;
 const RESUME_SIGNAL_RETRY_DELAY: Duration = Duration::from_millis(100);
 const PASTING_STARTUP_GRACE: ChronoDuration = ChronoDuration::seconds(5);
 const PASTE_ACK_HARD_CAP: ChronoDuration = ChronoDuration::minutes(15);
+const RETRY_PREFLIGHT_RESERVATION_TTL: ChronoDuration = ChronoDuration::seconds(
+    RETRY_RESTORE_TIMEOUT.as_secs() as i64 + WorkspaceSpawnReservation::DEFAULT_TTL.num_seconds(),
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidEvidence {
@@ -1025,10 +1031,17 @@ impl CliCollabService {
             )
             .await
         };
-        let reservation = match WorkspaceSpawnReservation::acquire(
+        let ttl = if guarded_retry.is_some() {
+            RETRY_PREFLIGHT_RESERVATION_TTL
+        } else {
+            WorkspaceSpawnReservation::DEFAULT_TTL
+        };
+        let reservation = match WorkspaceSpawnReservation::acquire_at(
             &self.db.pool,
             session.workspace_id,
             SpawnReservationHolder::Executor,
+            Utc::now(),
+            ttl,
         )
         .await
         {

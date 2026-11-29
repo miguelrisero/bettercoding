@@ -1719,8 +1719,8 @@ impl StandardCodingAgentExecutor for ClaudeCode {
     }
 }
 
-const RETRY_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
-const RETRY_RESET_ALLOWANCE: Duration = Duration::from_secs(30);
+pub const RETRY_RESTORE_TIMEOUT: Duration = Duration::from_secs(60);
+const RETRY_RESET_ALLOWANCE: Duration = Duration::from_secs(120);
 const RETRY_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 pub const RETRY_RESERVATION_TTL: Duration = Duration::from_secs(
     RETRY_RESTORE_TIMEOUT.as_secs()

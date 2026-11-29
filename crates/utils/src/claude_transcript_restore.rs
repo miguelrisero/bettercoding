@@ -4,7 +4,10 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io::{self, Read, Seek},
-    os::fd::{AsRawFd, FromRawFd},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::process::CommandExt,
+    },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::Instant,
@@ -875,8 +878,36 @@ fn check_restore_stop(
     }
 }
 
-fn stop_decoder(child: &mut std::process::Child) -> Result<()> {
-    if child.try_wait().at("check transcript decoder")?.is_none() {
+fn stop_decoder(child: &mut std::process::Child, own_group: bool) -> Result<()> {
+    if own_group {
+        use nix::{
+            sys::{
+                signal::{Signal, killpg},
+                wait::{Id, WaitPidFlag, waitid},
+            },
+            unistd::{Pid, getpgid},
+        };
+
+        let leader = Pid::from_raw(child.id() as i32);
+        let signal_group = |signal| -> nix::Result<()> {
+            // Keep the direct child waitable so its PID pins this group across escalation.
+            waitid(
+                Id::Pid(leader),
+                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+            )?;
+            if getpgid(Some(leader))? != leader {
+                return Err(Errno::EPERM);
+            }
+            match killpg(leader, signal) {
+                Err(Errno::ESRCH) => Ok(()),
+                result => result,
+            }
+        };
+        signal_group(Signal::SIGTERM).at("terminate transcript decoder group")?;
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        signal_group(Signal::SIGKILL).at("kill transcript decoder group")?;
+        child.wait().at("reap transcript decoder")?;
+    } else if child.try_wait().at("check transcript decoder")?.is_none() {
         // The unreaped direct child pins the PID through both signals.
         nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(child.id() as i32),
@@ -913,7 +944,7 @@ fn wait_decoder(
 ) -> Result<std::process::ExitStatus> {
     loop {
         if let Err(error) = check_restore_stop(cancel, deadline) {
-            stop_decoder(child)?;
+            stop_decoder(child, deadline.is_some())?;
             return Err(error);
         }
         if let Some(status) = child.try_wait().at("wait for transcript decoder")? {
@@ -938,6 +969,10 @@ fn decode(
     }
     let command = |archive: &File, args: &[&str]| -> Result<Command> {
         let mut cmd = Command::new(decoder);
+        // The pane helper owns its group; only a deadline-bound retry needs a separate group.
+        if deadline.is_some() {
+            cmd.process_group(0);
+        }
         cmd.args(args)
             .stdin(archive.try_clone().at("duplicate archive descriptor")?)
             .stderr(Stdio::null());
@@ -994,7 +1029,7 @@ fn decode(
     let (copied, extra) = match result {
         Ok(result) => result,
         Err(error) => {
-            stop_decoder(&mut child)?;
+            stop_decoder(&mut child, deadline.is_some())?;
             return Err(error);
         }
     };
@@ -1645,16 +1680,18 @@ mod tests {
             .custom_flags(libc::O_NONBLOCK)
             .open(f.root.path().join("ready"))
             .unwrap();
-        f.script("-t) exec /bin/cat >/dev/null ;;\n-d) exec 3<>gate; printf '%s\\n' \"$$\" > ready; read -r -t 8 -u 3 ;;\n");
+        f.script("-t) exec /bin/cat >/dev/null ;;\n-d) exec 3<>gate; /bin/sleep 8 & printf '%s %s\\n' \"$$\" \"$!\" > ready; read -r -t 8 -u 3 ;;\n");
         let mut child = f.child("restore");
         wait_readable(&ready);
-        let mut pid = String::new();
-        BufReader::new(ready).read_line(&mut pid).unwrap();
-        let decoder_pid = pid.trim().parse::<u32>().unwrap();
-        let decoder = decoder_pidfd(decoder_pid, child.pid());
+        let mut pids = String::new();
+        BufReader::new(ready).read_line(&mut pids).unwrap();
+        let (decoder_pid, worker_pid) = pids.trim().split_once(' ').unwrap();
+        let decoder = decoder_pidfd(decoder_pid.parse().unwrap(), child.pid());
+        let worker = decoder_pidfd(worker_pid.parse().unwrap(), child.pid());
         child.signal_group(Signal::SIGTERM).unwrap();
         assert_eq!(child.wait().signal(), Some(libc::SIGTERM));
         wait_readable(&decoder);
+        wait_readable(&worker);
         assert_eq!(f.snapshot(), before);
     }
 
