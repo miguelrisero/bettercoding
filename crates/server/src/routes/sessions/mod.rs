@@ -29,7 +29,7 @@ use executors::{
 };
 use serde::{Deserialize, Serialize};
 use services::services::{
-    cli_collab::{CliCollabError, DispatchOutcome, RetryDispatchContext},
+    cli_collab::{CliCollabError, DispatchOutcome, RetryDispatchContext, needs_retry_preflight},
     container::ContainerService,
 };
 use ts_rs::TS;
@@ -230,10 +230,14 @@ pub async fn follow_up(
 
     tracing::info!("{:?}", workspace);
 
-    deployment
-        .container()
-        .ensure_container_exists(&workspace)
-        .await?;
+    let guarded_retry =
+        payload.retry_process_id.is_some() && needs_retry_preflight(&payload.executor_config);
+    if !guarded_retry {
+        deployment
+            .container()
+            .ensure_container_exists(&workspace)
+            .await?;
+    }
 
     let executor_profile_id = payload.executor_config.profile_id();
 
@@ -254,15 +258,19 @@ pub async fn follow_up(
         }
     }
 
-    if session.executor.is_none() {
+    if session.executor.is_none() && !guarded_retry {
         Session::update_executor(pool, session.id, &executor_profile_id.executor.to_string())
             .await?;
     }
 
     let retry = if let Some(process_id) = payload.retry_process_id {
-        let reset_to_message_id = CodingAgentTurn::find_latest_session_info(pool, session.id)
-            .await?
-            .and_then(|info| info.message_id);
+        let reset_to_message_id = if guarded_retry {
+            None
+        } else {
+            CodingAgentTurn::find_latest_session_info(pool, session.id)
+                .await?
+                .and_then(|info| info.message_id)
+        };
         Some(RetryDispatchContext {
             process_id,
             force_when_dirty: payload.force_when_dirty.unwrap_or(false),
@@ -300,6 +308,9 @@ pub async fn follow_up(
     let outcome = match dispatch {
         Ok(outcome) => outcome,
         Err(error @ CliCollabError::ClaudeTranscriptRestore(_)) => return Err(error.into()),
+        Err(error @ CliCollabError::RetryPreflight(_)) => {
+            return Err(ApiError::Conflict(error.to_string()));
+        }
         Err(CliCollabError::ExecutorStartupAfterSpawn {
             execution_id,
             source,
@@ -324,6 +335,7 @@ pub async fn follow_up(
     // Clear the draft follow-up scratch on successful spawn
     // This ensures the scratch is wiped even if the user navigates away quickly
     if !conflict
+        && (!guarded_retry || matches!(&outcome, DispatchOutcome::Started { .. }))
         && let Err(e) = Scratch::delete(pool, session.id, &ScratchType::DraftFollowUp).await
     {
         // Log but don't fail the request - scratch deletion is best-effort

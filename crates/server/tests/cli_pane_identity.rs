@@ -933,6 +933,17 @@ IFS= read -r release < .headless-gate
         queued_resume_preserves_control(&app, &deployment, root, &dirs, &socket.0).await;
         headless_finish_dispatches_same_conversation(&deployment, root, &dirs).await;
         tracking_failure_reaps_headless_child(&deployment, root, &dirs).await;
+        #[cfg(not(feature = "qa-mode"))]
+        for mode in [
+            "corrupt",
+            "valid",
+            "fresh",
+            "expired",
+            "unreserved",
+            "missing-profile",
+        ] {
+            retry_preflight_preserves_reset_order(&app, &deployment, root, &dirs, mode).await;
+        }
     }
     for mode in [
         "corrupt",
@@ -1457,6 +1468,463 @@ async fn corrupt_headless_resume_preserves_queue(
         std::os::unix::fs::MetadataExt::uid(&fs::metadata(&cwd).unwrap()),
     )
     .unwrap();
+}
+
+#[cfg(all(debug_assertions, not(feature = "qa-mode")))]
+async fn retry_preflight_preserves_reset_order(
+    app: &axum::Router,
+    deployment: &LocalDeployment,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+    mode: &str,
+) {
+    use std::os::unix::fs::MetadataExt;
+
+    use db::models::{
+        coding_agent_turn::{CodingAgentTurn, CreateCodingAgentTurn},
+        execution_process::{
+            CreateExecutionProcess, ExecutionProcess, ExecutionProcessRunReason,
+            ExecutionProcessStatus,
+        },
+        execution_process_repo_state::CreateExecutionProcessRepoState,
+        repo::Repo,
+        scratch::{CreateScratch, DraftFollowUpData, Scratch, ScratchPayload, ScratchType},
+        session_queued_message::{QueuedMessageSource, QueuedMessageState, SessionQueuedMessage},
+        workspace_repo::{CreateWorkspaceRepo, WorkspaceRepo},
+    };
+    use executors::{
+        actions::{
+            ExecutorAction, ExecutorActionType, coding_agent_initial::CodingAgentInitialRequest,
+        },
+        executors::BaseCodingAgent,
+        profile::ExecutorConfig,
+    };
+    use services::services::container::ContainerService;
+    use utils::claude_transcript_restore::{ConversationLock, RestoreError};
+
+    let pool = &deployment.db().pool;
+    let name = format!("retry-{mode}");
+    let (workspace_id, cwd, surviving_id) = resume_workspace(pool, root, &name, dirs).await;
+    let binding = CliPaneBinding::find_active_for_workspace(pool, workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    CliPaneBinding::release(pool, binding.id).await.unwrap();
+    let session_id = binding.session_id;
+    let workspace = Workspace::find_by_id(pool, workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let source = root.join(format!("repo-{name}"));
+    let git = git::GitService::new();
+    git.initialize_repo_with_main_branch(&source).unwrap();
+    fs::write(source.join("tracked"), b"base\n").unwrap();
+    assert!(git.commit(&source, "fixture base").unwrap());
+    let base_head = git.get_head_info(&source).unwrap().oid;
+    fs::write(source.join("tracked"), b"later commit\n").unwrap();
+    assert!(git.commit(&source, "fixture later commit").unwrap());
+    let repo = Repo::find_or_create(pool, &source, "Retry fixture")
+        .await
+        .unwrap();
+    WorkspaceRepo::create_many(
+        pool,
+        workspace_id,
+        &[CreateWorkspaceRepo {
+            repo_id: repo.id,
+            target_branch: "main".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    deployment
+        .container()
+        .ensure_container_exists(&workspace)
+        .await
+        .unwrap();
+    let worktree = cwd.join(&repo.name);
+    let git_cli = |args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .current_dir(&worktree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let index = worktree.join(git_cli(&["rev-parse", "--git-path", "index"]));
+    fs::write(worktree.join("tracked"), b"staged\n").unwrap();
+    git_cli(&["add", "tracked"]);
+    fs::write(worktree.join("tracked"), b"dirty\n").unwrap();
+    fs::write(worktree.join("untracked"), b"untracked\n").unwrap();
+    let index_before = fs::read(&index).unwrap();
+    let head_before = git.get_head_info(&worktree).unwrap().oid;
+    assert_ne!(head_before, base_head);
+
+    let executor_config = ExecutorConfig {
+        variant: Some("FIXTURE_HEADLESS".into()),
+        ..ExecutorConfig::new(BaseCodingAgent::ClaudeCode)
+    };
+    let dropped_id = Uuid::new_v4().to_string();
+    let surviving_message = Uuid::new_v4().to_string();
+    let dropped_message = Uuid::new_v4().to_string();
+    let mut history = Vec::new();
+    for (native, message, created_at) in [
+        (&surviving_id, &surviving_message, "2020-01-01T00:00:00Z"),
+        (&dropped_id, &dropped_message, "2020-01-02T00:00:00Z"),
+    ] {
+        if mode == "fresh" && native == &surviving_id {
+            continue;
+        }
+        let process = ExecutionProcess::create(
+            pool,
+            &CreateExecutionProcess {
+                session_id,
+                run_reason: ExecutionProcessRunReason::CodingAgent,
+                executor_action: ExecutorAction::new(
+                    ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
+                        prompt: "prior turn".into(),
+                        executor_config: executor_config.clone(),
+                        working_dir: None,
+                    }),
+                    None,
+                ),
+            },
+            Uuid::new_v4(),
+            &[CreateExecutionProcessRepoState {
+                repo_id: repo.id,
+                before_head_commit: Some(base_head.clone()),
+                after_head_commit: None,
+                merge_commit: None,
+            }],
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE execution_processes SET created_at = ? WHERE id = ?")
+            .bind(created_at)
+            .bind(process.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        CodingAgentTurn::create(
+            pool,
+            &CreateCodingAgentTurn {
+                execution_process_id: process.id,
+                prompt: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        CodingAgentTurn::update_agent_session_id(pool, process.id, native)
+            .await
+            .unwrap();
+        CodingAgentTurn::update_agent_message_id(pool, process.id, message)
+            .await
+            .unwrap();
+        ExecutionProcess::update_completion(
+            pool,
+            process.id,
+            ExecutionProcessStatus::Completed,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        history.push(process.id);
+    }
+    let boundary = *history.last().unwrap();
+    let history_before = serde_json::to_vec(
+        &ExecutionProcess::find_by_session_id(pool, session_id, true)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    SessionQueuedMessage::store(
+        pool,
+        session_id,
+        "keep this queued prompt\n",
+        Some(&serde_json::to_string(&executor_config).unwrap()),
+        QueuedMessageSource::Ui,
+        false,
+    )
+    .await
+    .unwrap();
+    let queued = SessionQueuedMessage::find_active(pool, session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let queued_before = serde_json::to_vec(&queued).unwrap();
+    let draft = Scratch::create(
+        pool,
+        session_id,
+        &CreateScratch {
+            payload: ScratchPayload::DraftFollowUp(DraftFollowUpData {
+                message: "keep this draft\n".into(),
+                executor_config: executor_config.clone(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let draft_before = serde_json::to_vec(&draft).unwrap();
+    let config_dir = root.join("claude config");
+    let transcript = archive_fixture(&config_dir, &surviving_id, mode == "corrupt");
+    let archive = transcript.with_extension("jsonl.zst");
+    let record = transcript.with_extension("jsonl.zst.meta");
+    let recovery_before = (fs::read(&archive).unwrap(), fs::read(&record).unwrap());
+    let dropped_transcript = archive_fixture(&config_dir, &dropped_id, true);
+    let dropped_archive = dropped_transcript.with_extension("jsonl.zst");
+    let acquire = |native: &str| {
+        ConversationLock::acquire(
+            &root.join("home"),
+            Some(&config_dir),
+            &cwd,
+            native,
+            fs::metadata(&cwd).unwrap().uid(),
+        )
+    };
+    let lock_path = |native: &str| {
+        config_dir
+            .join("projects/.bettercoding-locks")
+            .join(format!("{native}.lock"))
+    };
+    let gate = cwd.join(".headless-gate");
+    fifo(&gate);
+    let child = FixtureHeadlessChild {
+        gate,
+        cwd: cwd.clone(),
+    };
+    let reset_marker = cwd.join(".retry-lock-during-reset");
+    if mode == "valid" {
+        let hook_dir = cwd.join("retry-hooks");
+        fs::create_dir(&hook_dir).unwrap();
+        let hook = hook_dir.join("post-index-change");
+        let lock = lock_path(&surviving_id);
+        write_executable(
+            &hook,
+            &format!(
+                "#!/bin/sh\nif [ -f '{}' ] && [ -f '{}' ]; then\n    /usr/bin/flock -n -- '{}' /bin/true\n    printf '%s\\n' \"$?\" >> '{}'\nelse\n    printf '%s\\n' missing >> '{}'\nfi\n",
+                transcript.display(),
+                lock.display(),
+                lock.display(),
+                reset_marker.display(),
+                reset_marker.display()
+            ),
+        );
+        git_cli(&["config", "core.hooksPath", hook_dir.to_str().unwrap()]);
+    }
+    let held_reservation = if mode == "unreserved" {
+        Some(
+            WorkspaceSpawnReservation::acquire(pool, workspace_id, SpawnReservationHolder::Cli)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let decoder_gate = cwd.join(".restore-gate");
+    let decoder_cwd = root.join("bin/headless-decoder-cwd");
+    if mode == "expired" {
+        fifo(&decoder_gate);
+        fs::write(&decoder_cwd, format!("{}\n", cwd.display())).unwrap();
+    }
+    let variant = if mode == "missing-profile" {
+        "MISSING_RETRY_FIXTURE"
+    } else {
+        "FIXTURE_HEADLESS"
+    };
+    let request = Request::post(format!("/api/sessions/{session_id}/follow-up"))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({
+            "prompt": "retry prompt", "executor_config": ExecutorConfig { variant: Some(variant.into()), ..executor_config },
+            "retry_process_id": boundary, "force_when_dirty": true, "replace": true,
+        }).to_string())).unwrap();
+    let response = tokio::spawn(app.clone().oneshot(request));
+    if mode == "expired" {
+        wait_for_file(&cwd.join(".restore-ready")).await;
+        assert!(matches!(
+            acquire(&surviving_id),
+            Err(RestoreError::Busy { .. })
+        ));
+        assert_eq!(sqlx::query("UPDATE workspace_spawn_reservations SET expires_at = '2000-01-01T00:00:00Z' WHERE workspace_id = ?")
+            .bind(workspace_id).execute(pool).await.unwrap().rows_affected(), 1);
+        release_gate(&decoder_gate).await;
+    }
+    let response = tokio::time::timeout(std::time::Duration::from_secs(8), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+    if let Some(reservation) = held_reservation {
+        WorkspaceSpawnReservation::release(pool, workspace_id, &reservation.fence)
+            .await
+            .unwrap();
+    }
+    if mode == "expired" {
+        fs::remove_file(decoder_cwd).unwrap();
+    }
+    assert!(!lock_path(&dropped_id).exists());
+    assert_eq!(fs::read(dropped_archive).unwrap(), b"bad archive");
+    if matches!(mode, "valid" | "fresh") {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["outcome"], "started");
+        wait_for_file(&cwd.join(".headless-ready")).await;
+        let args = fs::read_to_string(cwd.join(".headless-args")).unwrap();
+        let args: Vec<_> = args.lines().collect();
+        if mode == "valid" {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--resume", &surviving_id])
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--resume-session-at", &surviving_message])
+            );
+            let probes = fs::read_to_string(reset_marker).unwrap();
+            assert!(
+                !probes.is_empty() && probes.lines().all(|line| line == "1"),
+                "{probes}"
+            );
+            assert!(matches!(
+                acquire(&surviving_id),
+                Err(RestoreError::Busy { .. })
+            ));
+            assert_eq!(fs::read(&transcript).unwrap(), b"fixture transcript\n");
+            assert!(
+                !ExecutionProcess::find_by_id(pool, history[0])
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .dropped
+            );
+        } else {
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| matches!(*arg, "--resume" | "--resume-session-at" | "--continue"))
+            );
+            assert!(!lock_path(&surviving_id).exists());
+            assert!(transcript.with_extension("jsonl.zst").exists());
+        }
+        assert_eq!(git.get_head_info(&worktree).unwrap().oid, base_head);
+        assert_eq!(fs::read(worktree.join("tracked")).unwrap(), b"base\n");
+        assert!(!worktree.join("untracked").exists());
+        assert!(
+            ExecutionProcess::find_by_id(pool, boundary)
+                .await
+                .unwrap()
+                .unwrap()
+                .dropped
+        );
+        assert_eq!(
+            SessionQueuedMessage::find_by_id(pool, queued.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            QueuedMessageState::Consumed
+        );
+        assert!(
+            Scratch::find_by_id(pool, session_id, &ScratchType::DraftFollowUp)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        release_gate(&child.gate).await;
+        let execution_id =
+            Uuid::parse_str(body["data"]["execution_process"]["id"].as_str().unwrap()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if ExecutionProcess::find_by_id(pool, execution_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+                    != ExecutionProcessStatus::Running
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if mode == "valid" {
+            assert!(acquire(&surviving_id).is_ok());
+        }
+    } else {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        match mode {
+            "corrupt" => assert!(
+                body.to_string().contains("decoder archive test failed"),
+                "{body}"
+            ),
+            "expired" => assert!(
+                body.to_string().contains("executor reservation expired"),
+                "{body}"
+            ),
+            "missing-profile" => {
+                assert!(body.to_string().contains("MISSING_RETRY_FIXTURE"), "{body}")
+            }
+            "unreserved" => assert_eq!(body["error_data"]["outcome"], "conflict"),
+            _ => unreachable!(),
+        }
+        assert!(!FIXTURE_HEADLESS_SPAWNS.lock().unwrap().contains_key(&cwd));
+        assert!(!cwd.join(".headless-args").exists());
+        assert_eq!(fs::read(&index).unwrap(), index_before);
+        assert_eq!(git.get_head_info(&worktree).unwrap().oid, head_before);
+        assert_eq!(fs::read(worktree.join("tracked")).unwrap(), b"dirty\n");
+        assert_eq!(
+            fs::read(worktree.join("untracked")).unwrap(),
+            b"untracked\n"
+        );
+        assert_eq!(
+            serde_json::to_vec(
+                &ExecutionProcess::find_by_session_id(pool, session_id, true)
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
+            history_before
+        );
+        assert_eq!(
+            serde_json::to_vec(
+                &SessionQueuedMessage::find_active(pool, session_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
+            queued_before
+        );
+        let draft = Scratch::find_by_id(pool, session_id, &ScratchType::DraftFollowUp)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::to_vec(&draft).unwrap(), draft_before);
+        if mode == "expired" {
+            assert_eq!(fs::read(&transcript).unwrap(), b"fixture transcript\n");
+            assert!(acquire(&surviving_id).is_ok());
+        } else {
+            assert!(!transcript.exists());
+            assert_eq!(
+                (fs::read(&archive).unwrap(), fs::read(&record).unwrap()),
+                recovery_before
+            );
+            if mode == "corrupt" {
+                assert!(acquire(&surviving_id).is_ok());
+            } else {
+                assert!(!lock_path(&surviving_id).exists());
+            }
+        }
+    }
 }
 
 #[cfg(debug_assertions)]

@@ -42,8 +42,8 @@ use services::services::{
     analytics::AnalyticsContext,
     approvals::{Approvals, executor_approvals::ExecutorApprovalBridge},
     cli_collab::{
-        CliCollabService, CliExecutorDispatcher, DestructiveRetryResetAppliedError,
-        RetryDispatchContext,
+        CliCollabService, CliExecutorDispatcher, DestructiveRetryResetAppliedError, PreparedRetry,
+        RetryDispatchContext, needs_retry_preflight,
     },
     config::{Config, DEFAULT_COMMIT_REMINDER_PROMPT},
     container::{ContainerError, ContainerRef, ContainerService},
@@ -93,11 +93,23 @@ fn queued_action_type(
 
 const WORKSPACE_TOUCH_DEBOUNCE: Duration = Duration::from_mins(2);
 
+type PreparedLaunch = Box<
+    dyn FnOnce(
+            Arc<dyn ExecutorApprovalService>,
+            CancellationToken,
+            Option<(Uuid, watch::Sender<Option<Uuid>>)>,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<executors::executors::SpawnedChild, executors::executors::ExecutorError>,
+        > + Send,
+>;
+
 #[derive(Clone, Default)]
 struct PendingStart {
     cancel: CancellationToken,
     done: CancellationToken,
     spawn_notice: Option<watch::Sender<Option<Uuid>>>,
+    prepared: Option<Arc<tokio::sync::Mutex<Option<PreparedLaunch>>>>,
 }
 
 struct TrackedChild {
@@ -1737,6 +1749,7 @@ impl LocalContainerService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_execution_cancellable(
         &self,
         workspace: &Workspace,
@@ -1745,12 +1758,14 @@ impl LocalContainerService {
         run_reason: &ExecutionProcessRunReason,
         cancel: CancellationToken,
         spawn_notice: Option<watch::Sender<Option<Uuid>>>,
+        prepared: Option<PreparedLaunch>,
     ) -> Result<ExecutionProcess, ContainerError> {
         let id = Uuid::new_v4();
         let pending = PendingStart {
             cancel: cancel.child_token(),
             done: CancellationToken::new(),
             spawn_notice,
+            prepared: prepared.map(|launch| Arc::new(tokio::sync::Mutex::new(Some(launch)))),
         };
         self.pending_starts
             .write()
@@ -1782,6 +1797,69 @@ impl LocalContainerService {
         result
     }
 
+    async fn execution_env(
+        &self,
+        workspace: &Workspace,
+        current_dir: &Path,
+    ) -> Result<ExecutionEnv, ContainerError> {
+        let repos = WorkspaceRepo::find_repos_for_workspace(&self.db.pool, workspace.id).await?;
+        let config = self.config.read().await;
+        let mut env = ExecutionEnv::new(
+            RepoContext::new(
+                current_dir.to_path_buf(),
+                repos.into_iter().map(|repo| repo.name).collect(),
+            ),
+            config.commit_reminder_enabled,
+            config
+                .commit_reminder_prompt
+                .clone()
+                .unwrap_or_else(|| DEFAULT_COMMIT_REMINDER_PROMPT.to_string()),
+        );
+        env.insert("BC_WORKSPACE_ID", workspace.id.to_string());
+        env.insert("BC_WORKSPACE_BRANCH", &workspace.branch);
+        #[cfg(unix)]
+        Self::set_short_tmp_env(&mut env, Path::new("/tmp"), workspace.id);
+        Ok(env)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn claude_inventory_hint(
+        &self,
+        native_id: &str,
+    ) -> Result<Option<PathBuf>, ContainerError> {
+        use db::models::cli_native_file::CliNativeFile;
+        use executors::executors::ExecutorError;
+
+        let rows = CliNativeFile::list_latest_by_sid(&self.db.pool, native_id).await?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [row] => Ok(Some(Path::new(&row.dir_path).join(&row.file_name))),
+            _ => Err(ExecutorError::ClaudeTranscriptRestore(
+                "multiple inventory paths for the conversation".into(),
+            )
+            .into()),
+        }
+    }
+
+    async fn validate_retry_executor(
+        &self,
+        session: &Session,
+        executor: BaseCodingAgent,
+    ) -> Result<(), ContainerError> {
+        let expected =
+            ExecutionProcess::latest_executor_profile_for_session(&self.db.pool, session.id)
+                .await?
+                .map(|profile| profile.executor.to_string())
+                .or_else(|| session.executor.clone());
+        let actual = executor.to_string();
+        if let Some(expected) = expected
+            && expected != actual
+        {
+            return Err(SessionError::ExecutorMismatch { expected, actual }.into());
+        }
+        Ok(())
+    }
+
     /// Start a follow-up execution from a queued message
     async fn start_queued_follow_up(
         &self,
@@ -1792,29 +1870,10 @@ impl LocalContainerService {
         cancel: CancellationToken,
         spawn_notice: watch::Sender<Option<Uuid>>,
     ) -> Result<ExecutionProcess, ContainerError> {
-        let executor_profile_id = queued_data.executor_config.profile_id();
-
-        // Validate executor matches session if session has prior executions
-        let expected_executor: Option<String> =
-            ExecutionProcess::latest_executor_profile_for_session(&self.db.pool, session.id)
-                .await?
-                .map(|profile| profile.executor.to_string())
-                .or_else(|| session.executor.clone());
-
-        if let Some(expected) = expected_executor {
-            let actual = executor_profile_id.executor.to_string();
-            if expected != actual {
-                return Err(SessionError::ExecutorMismatch { expected, actual }.into());
-            }
-        }
-
+        let executor = queued_data.executor_config.executor;
+        self.validate_retry_executor(session, executor).await?;
         if session.executor.is_none() {
-            Session::update_executor(
-                &self.db.pool,
-                session.id,
-                &executor_profile_id.executor.to_string(),
-            )
-            .await?;
+            Session::update_executor(&self.db.pool, session.id, &executor.to_string()).await?;
         }
 
         // Get latest agent turn for session continuity (from coding agent turns)
@@ -1846,6 +1905,7 @@ impl LocalContainerService {
             &ExecutionProcessRunReason::CodingAgent,
             cancel,
             Some(spawn_notice),
+            None,
         )
         .await
     }
@@ -1871,6 +1931,137 @@ impl CliExecutorDispatcher for LocalContainerService {
         .await
     }
 
+    async fn prepare_retry(
+        &self,
+        session: &Session,
+        prompt: &str,
+        executor_config: &executors::profile::ExecutorConfig,
+        retry: &RetryDispatchContext,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<Option<PreparedRetry>> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (session, prompt, executor_config, retry, cancel);
+            Ok(None)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use executors::{
+                executors::{CodingAgent, ExecutorError},
+                profile::ExecutorConfigs,
+            };
+
+            if !needs_retry_preflight(executor_config) {
+                return Ok(None);
+            }
+            self.validate_retry_executor(session, executor_config.executor)
+                .await?;
+            let pool = &self.db.pool;
+            let target = self
+                .session_reset_target(session.id, retry.process_id)
+                .await?;
+            let workspace = Workspace::find_by_id(pool, session.workspace_id)
+                .await?
+                .ok_or_else(|| anyhow!("Workspace not found"))?;
+            let current_dir = PathBuf::from(
+                workspace
+                    .container_ref
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Retry requires an existing worktree"))?,
+            );
+            let profile_id = executor_config.profile_id();
+            let Some(CodingAgent::ClaudeCode(claude)) =
+                ExecutorConfigs::get_cached().get_coding_agent(&profile_id)
+            else {
+                return Err(ExecutorError::UnknownExecutorType(profile_id.to_string()).into());
+            };
+            let info = CodingAgentTurn::find_session_info_before_reset(pool, session.id, target.id)
+                .await?;
+            let message_id = info.as_ref().and_then(|info| info.message_id.clone());
+            let repos = WorkspaceRepo::find_repos_for_workspace(pool, workspace.id).await?;
+            let data = DraftFollowUpData {
+                message: prompt.to_owned(),
+                executor_config: executor_config.clone(),
+            };
+            let action = ExecutorAction::new(
+                queued_action_type(
+                    &data,
+                    info,
+                    session
+                        .agent_working_dir
+                        .clone()
+                        .filter(|dir| !dir.is_empty()),
+                    message_id,
+                ),
+                self.cleanup_actions_for_repos(&repos).map(Box::new),
+            );
+            let prepared: Option<PreparedLaunch> = match action.typ() {
+                ExecutorActionType::CodingAgentFollowUpRequest(request) => {
+                    let hint = self.claude_inventory_hint(&request.session_id).await?;
+                    let env = self.execution_env(&workspace, &current_dir).await?;
+                    Some(Box::new(
+                        claude
+                            .prepare_retry_resume(current_dir, request.clone(), env, hint, cancel)
+                            .await?,
+                    ))
+                }
+                _ => None,
+            };
+            let container = self.clone();
+            let session = session.clone();
+            let retry = retry.clone();
+            let launch: PreparedRetry = Box::new(move |cancel, spawn_notice| {
+                Box::pin(async move {
+                    if cancel.is_cancelled() {
+                        return Err(ContainerError::from(ExecutorError::StartCancelled).into());
+                    }
+                    container
+                        .reset_session_to_process(
+                            session.id,
+                            retry.process_id,
+                            retry.perform_git_reset,
+                            retry.force_when_dirty,
+                        )
+                        .await?;
+                    if session.executor.is_none() {
+                        Session::update_executor(
+                            &container.db.pool,
+                            session.id,
+                            &profile_id.executor.to_string(),
+                        )
+                        .await?;
+                    }
+                    let process = container
+                        .start_execution_cancellable(
+                            &workspace,
+                            &session,
+                            &action,
+                            &ExecutionProcessRunReason::CodingAgent,
+                            cancel,
+                            Some(spawn_notice),
+                            prepared,
+                        )
+                        .await
+                        .map_err(|error| {
+                            if retry.perform_git_reset {
+                                DestructiveRetryResetAppliedError::new(error.into()).into()
+                            } else {
+                                anyhow::Error::from(error)
+                            }
+                        })?;
+                    if let Err(error) =
+                        Scratch::delete(&container.db.pool, session.id, &ScratchType::DraftFollowUp)
+                            .await
+                    {
+                        tracing::warn!(?error, session_id = %session.id, "failed to clear dispatched follow-up scratch");
+                    }
+                    Ok(process)
+                })
+            });
+            Ok(Some(launch))
+        }
+    }
+
     async fn dispatch_cancellable(
         &self,
         session: &Session,
@@ -1880,6 +2071,9 @@ impl CliExecutorDispatcher for LocalContainerService {
         cancel: CancellationToken,
         spawn_notice: watch::Sender<Option<Uuid>>,
     ) -> anyhow::Result<ExecutionProcess> {
+        if retry.is_some() && needs_retry_preflight(executor_config) {
+            anyhow::bail!("Claude retry requires a prepared launch under a workspace reservation");
+        }
         let workspace = Workspace::find_by_id(&self.db.pool, session.workspace_id)
             .await?
             .ok_or_else(|| anyhow!("workspace {} not found", session.workspace_id))?;
@@ -2164,6 +2358,7 @@ impl ContainerService for LocalContainerService {
             run_reason,
             CancellationToken::new(),
             None,
+            None,
         )
         .await
     }
@@ -2211,67 +2406,49 @@ impl ContainerService for LocalContainerService {
                 _ => Arc::new(NoopExecutorApprovalService {}),
             };
 
-        let repos = WorkspaceRepo::find_repos_for_workspace(&self.db.pool, workspace.id).await?;
-        let repo_names: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
-        let repo_context = RepoContext::new(current_dir.clone(), repo_names);
-
-        let config = self.config.read().await;
-        let commit_reminder_enabled = config.commit_reminder_enabled;
-        let commit_reminder_prompt = config
-            .commit_reminder_prompt
-            .clone()
-            .unwrap_or_else(|| DEFAULT_COMMIT_REMINDER_PROMPT.to_string());
-        drop(config);
-        let mut env = ExecutionEnv::new(
-            repo_context,
-            commit_reminder_enabled,
-            commit_reminder_prompt,
-        );
-        if let Some(notice) = pending
+        let cancel = pending.as_ref().map(|start| start.cancel.clone());
+        let notice = pending
             .as_ref()
-            .and_then(|start| start.spawn_notice.clone())
-        {
-            env.set_spawn_notice(id, notice);
-        }
-
-        // Always inject workspace/session context
-        let workspace_id = workspace.id.to_string();
-        env.insert("BC_WORKSPACE_ID", &workspace_id);
-        env.insert("BC_WORKSPACE_BRANCH", &workspace.branch);
-        #[cfg(unix)]
-        Self::set_short_tmp_env(&mut env, Path::new("/tmp"), workspace.id);
-
-        #[cfg(target_os = "linux")]
-        let inventory_hint = if let Some(native_id) = executor_action.claude_resume_id() {
-            use db::models::cli_native_file::CliNativeFile;
-            use executors::executors::ExecutorError;
-
-            let rows = CliNativeFile::list_latest_by_sid(&self.db.pool, native_id).await?;
-            match rows.as_slice() {
-                [] => None,
-                [row] => Some(Path::new(&row.dir_path).join(&row.file_name)),
-                _ => {
-                    return Err(ExecutorError::ClaudeTranscriptRestore(
-                        "multiple inventory paths for the conversation".into(),
-                    )
-                    .into());
-                }
-            }
-        } else {
-            None
+            .and_then(|start| start.spawn_notice.clone());
+        let prepared = match pending.as_ref().and_then(|start| start.prepared.as_ref()) {
+            Some(slot) => Some(
+                slot.lock()
+                    .await
+                    .take()
+                    .ok_or_else(|| anyhow!("Prepared retry launch already used"))?,
+            ),
+            None => None,
         };
-        #[cfg(not(target_os = "linux"))]
-        let inventory_hint = None;
-        let result = executor_action
-            .spawn_with_budget(
-                &current_dir,
+        let result = if let Some(launch) = prepared {
+            launch(
                 approvals_service,
-                &env,
-                Duration::from_secs(30),
-                inventory_hint,
-                pending.as_ref().map(|start| start.cancel.clone()),
+                cancel.unwrap_or_default(),
+                notice.map(|notice| (id, notice)),
             )
-            .await;
+            .await
+        } else {
+            let mut env = self.execution_env(workspace, &current_dir).await?;
+            if let Some(notice) = notice {
+                env.set_spawn_notice(id, notice);
+            }
+            #[cfg(target_os = "linux")]
+            let inventory_hint = match executor_action.claude_resume_id() {
+                Some(native_id) => self.claude_inventory_hint(native_id).await?,
+                None => None,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let inventory_hint = None;
+            executor_action
+                .spawn_with_budget(
+                    &current_dir,
+                    approvals_service,
+                    &env,
+                    Duration::from_secs(30),
+                    inventory_hint,
+                    cancel,
+                )
+                .await
+        };
         let (spawned, stdio_error) = match result {
             Ok(spawned) => (spawned, None),
             #[cfg(target_os = "linux")]
@@ -3386,7 +3563,7 @@ mod tests {
         let session = Session::create(
             &db.pool,
             &CreateSession {
-                executor: Some("CLAUDE_CODE".to_string()),
+                executor: Some("CODEX".to_string()),
                 name: None,
             },
             Uuid::new_v4(),
@@ -3402,7 +3579,7 @@ mod tests {
                 executor_action: ExecutorAction::new(
                     ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
                         prompt: "base turn".to_string(),
-                        executor_config: ExecutorConfig::new(BaseCodingAgent::ClaudeCode),
+                        executor_config: ExecutorConfig::new(BaseCodingAgent::Codex),
                         working_dir: None,
                     }),
                     None,
@@ -3424,7 +3601,7 @@ mod tests {
         )
         .await
         .unwrap();
-        CodingAgentTurn::update_agent_session_id(&db.pool, base_process.id, "claude-session")
+        CodingAgentTurn::update_agent_session_id(&db.pool, base_process.id, "codex-thread")
             .await
             .unwrap();
         ExecutionProcess::update_completion(
@@ -3449,9 +3626,9 @@ mod tests {
                 executor_action: ExecutorAction::new(
                     ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
                         prompt: "turn being retried".to_string(),
-                        session_id: "claude-session".to_string(),
+                        session_id: "codex-thread".to_string(),
                         reset_to_message_id: None,
-                        executor_config: ExecutorConfig::new(BaseCodingAgent::ClaudeCode),
+                        executor_config: ExecutorConfig::new(BaseCodingAgent::Codex),
                         working_dir: None,
                     }),
                     None,
@@ -3473,7 +3650,7 @@ mod tests {
         )
         .await
         .unwrap();
-        CodingAgentTurn::update_agent_session_id(&db.pool, retry_process.id, "claude-session")
+        CodingAgentTurn::update_agent_session_id(&db.pool, retry_process.id, "codex-thread")
             .await
             .unwrap();
         CodingAgentTurn::update_agent_message_id(&db.pool, retry_process.id, &reset_to_message_id)
@@ -3489,7 +3666,7 @@ mod tests {
         .unwrap();
 
         let service = test_container(db.clone(), git);
-        let mut missing_profile = ExecutorConfig::new(BaseCodingAgent::ClaudeCode);
+        let mut missing_profile = ExecutorConfig::new(BaseCodingAgent::Codex);
         missing_profile.variant = Some("__MISSING_RETRY_CALL_SITE_TEST_PROFILE".to_string());
         let retry = RetryDispatchContext {
             process_id: retry_process.id,
@@ -3524,7 +3701,7 @@ mod tests {
         else {
             panic!("retry dispatch with session continuity must persist a follow-up");
         };
-        assert_eq!(request.session_id, "claude-session");
+        assert_eq!(request.session_id, "codex-thread");
         assert_eq!(
             request.reset_to_message_id.as_deref(),
             Some(reset_to_message_id.as_str())

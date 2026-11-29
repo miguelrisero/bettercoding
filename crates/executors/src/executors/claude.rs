@@ -1805,6 +1805,65 @@ fn install_resume_stdio(
 }
 
 impl ClaudeCode {
+    /// Restore once and carry the guard into the retry launch.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::type_complexity)]
+    pub async fn prepare_retry_resume(
+        mut self,
+        current_dir: PathBuf,
+        request: crate::actions::coding_agent_follow_up::CodingAgentFollowUpRequest,
+        mut env: ExecutionEnv,
+        inventory_hint: Option<PathBuf>,
+        cancel: CancellationToken,
+    ) -> Result<
+        impl FnOnce(
+            Arc<dyn ExecutorApprovalService>,
+            CancellationToken,
+            Option<(uuid::Uuid, tokio::sync::watch::Sender<Option<uuid::Uuid>>)>,
+        ) -> futures::future::BoxFuture<'static, Result<SpawnedChild, ExecutorError>>
+        + Send,
+        ExecutorError,
+    > {
+        if request.executor_config.has_overrides() {
+            self.apply_overrides(&request.executor_config);
+        }
+        let cwd = request.effective_dir(&current_dir);
+        let mut args = vec!["--resume".to_owned(), request.session_id.clone()];
+        if let Some(message_id) = request.reset_to_message_id {
+            args.extend(["--resume-session-at".to_owned(), message_id]);
+        }
+        let command = self.build_command_builder()?.build_follow_up(&args)?;
+        let decoder = workspace_utils::shell::resolve_executable_path("zstd")
+            .await
+            .filter(|path| path.is_absolute())
+            .unwrap_or_default();
+        env.claude_inventory_hint = inventory_hint;
+        env.start_cancel = Some(cancel);
+        let profile_env = env.clone().with_profile(&self.cmd);
+        let lock =
+            prepare_claude_resume(&cwd, &request.session_id, &profile_env, &command, decoder)
+                .await?
+                .ok_or_else(|| {
+                    ExecutorError::ClaudeTranscriptRestore(
+                        "Claude projects directory is missing".into(),
+                    )
+                })?;
+        env.claude_resume_budget = Some(Duration::from_secs(30));
+        Ok(
+            move |approvals, cancel, notice| -> futures::future::BoxFuture<'static, _> {
+                self.use_approvals(approvals);
+                env.start_cancel = Some(cancel);
+                if let Some((id, notice)) = notice {
+                    env.set_spawn_notice(id, notice);
+                }
+                Box::pin(async move {
+                    self.spawn_internal(&cwd, &request.prompt, command, &env, Some(lock))
+                        .await
+                })
+            },
+        )
+    }
+
     #[cfg(target_os = "linux")]
     async fn spawn_resume(
         &self,

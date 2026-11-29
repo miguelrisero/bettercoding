@@ -164,6 +164,19 @@ impl QueuedResumeState {
     }
 }
 
+pub fn needs_retry_preflight(config: &ExecutorConfig) -> bool {
+    cfg!(all(target_os = "linux", not(feature = "qa-mode")))
+        && config.executor == executors::executors::BaseCodingAgent::ClaudeCode
+}
+
+pub type PreparedRetry = Box<
+    dyn FnOnce(
+            CancellationToken,
+            watch::Sender<Option<Uuid>>,
+        ) -> futures::future::BoxFuture<'static, AnyhowResult<ExecutionProcess>>
+        + Send,
+>;
+
 /// Deployment-owned executor bridge. The trait lives in services so
 /// `CliCollabService` never imports local-deployment; the local implementation
 /// reuses `ContainerService::start_execution` and its normal bookkeeping.
@@ -176,6 +189,17 @@ pub trait CliExecutorDispatcher: Send + Sync {
         executor_config: &ExecutorConfig,
         retry: Option<&RetryDispatchContext>,
     ) -> AnyhowResult<ExecutionProcess>;
+
+    async fn prepare_retry(
+        &self,
+        _session: &Session,
+        _prompt: &str,
+        _executor_config: &ExecutorConfig,
+        _retry: &RetryDispatchContext,
+        _cancel: CancellationToken,
+    ) -> AnyhowResult<Option<PreparedRetry>> {
+        Ok(None)
+    }
 
     /// Report a successful child spawn before doing any further startup work.
     async fn dispatch_cancellable(
@@ -251,6 +275,8 @@ pub enum CliCollabError {
     WorkspaceMissing(Uuid),
     #[error("Claude transcript restore failed: {0}")]
     ClaudeTranscriptRestore(String),
+    #[error("Claude retry preflight failed: {0}")]
+    RetryPreflight(String),
     #[error("queued message {0} lost its executor dispatch claim")]
     ExecutorClaimLost(Uuid),
     #[error("executor dispatch task failed: {0}")]
@@ -356,6 +382,10 @@ impl CliCollabService {
     }
 
     async fn derive_lease_locked(&self, session: &Session) -> WriterLease {
+        self.probe_writer_lease(session, true).await
+    }
+
+    async fn probe_writer_lease(&self, session: &Session, park_failed_resume: bool) -> WriterLease {
         match ExecutionProcess::has_running_coding_agent_for_session(&self.db.pool, session.id)
             .await
         {
@@ -417,7 +447,8 @@ impl CliCollabService {
         } else {
             Ok(None)
         };
-        if let Ok(Some(state)) = resume_state.as_ref()
+        if park_failed_resume
+            && let Ok(Some(state)) = resume_state.as_ref()
             && let Some(reason) = state.park_reason()
             && binding
                 .as_ref()
@@ -592,6 +623,32 @@ impl CliCollabService {
         dispatch_context: Option<RetryDispatchContext>,
     ) -> Result<DispatchOutcome, CliCollabError> {
         let guard = self.session_lock(session.id).await.lock_owned().await;
+        if dispatch_context.is_some() && needs_retry_preflight(&executor_config) {
+            let existing = SessionQueuedMessage::find_active(&self.db.pool, session.id).await?;
+            if let Some(row) = &existing
+                && (!replace || row.state != QueuedMessageState::Queued)
+            {
+                return Ok(DispatchOutcome::Conflict {
+                    status: Self::status_from_row(row.clone())?,
+                });
+            }
+            let outcome = self
+                .dispatch_executor_supervised(
+                    session,
+                    prompt,
+                    executor_config,
+                    dispatch_context,
+                    source,
+                    existing,
+                    replace,
+                    guard,
+                )
+                .await?;
+            if matches!(outcome, DispatchOutcome::Queued { .. }) {
+                self.notify.notify_one();
+            }
+            return Ok(outcome);
+        }
         let existing = self
             .prepare_existing_slot(
                 session.id,
@@ -674,6 +731,7 @@ impl CliCollabService {
                     dispatch_context,
                     source,
                     existing,
+                    false,
                     guard,
                 )
                 .await?
@@ -908,6 +966,7 @@ impl CliCollabService {
         dispatch_context: Option<RetryDispatchContext>,
         source: QueuedMessageSource,
         existing: Option<SessionQueuedMessage>,
+        replace_after_preflight: bool,
         guard: OwnedMutexGuard<()>,
     ) -> Result<DispatchOutcome, CliCollabError> {
         let cancel = CancellationToken::new();
@@ -924,6 +983,7 @@ impl CliCollabService {
                     dispatch_context.as_ref(),
                     source,
                     existing,
+                    replace_after_preflight,
                     cancel,
                 )
                 .await
@@ -941,9 +1001,29 @@ impl CliCollabService {
         executor_config: &ExecutorConfig,
         dispatch_context: Option<&RetryDispatchContext>,
         source: QueuedMessageSource,
-        existing: Option<SessionQueuedMessage>,
+        mut existing: Option<SessionQueuedMessage>,
+        replace_after_preflight: bool,
         cancel: CancellationToken,
     ) -> Result<DispatchOutcome, CliCollabError> {
+        let guarded_retry = dispatch_context.filter(|_| needs_retry_preflight(executor_config));
+        let defer = |existing: Option<SessionQueuedMessage>| async move {
+            if guarded_retry.is_some()
+                && let Some(row) = &existing
+            {
+                return Ok(DispatchOutcome::Conflict {
+                    status: Self::status_from_row(row.clone())?,
+                });
+            }
+            self.queue_or_status(
+                session.id,
+                prompt,
+                executor_config,
+                dispatch_context,
+                source,
+                existing,
+            )
+            .await
+        };
         let reservation = match WorkspaceSpawnReservation::acquire(
             &self.db.pool,
             session.workspace_id,
@@ -952,52 +1032,83 @@ impl CliCollabService {
         .await
         {
             Ok(Some(reservation)) => reservation,
-            Ok(None) => {
-                return self
-                    .queue_or_status(
-                        session.id,
-                        prompt,
-                        executor_config,
-                        dispatch_context,
-                        source,
-                        existing,
-                    )
-                    .await;
-            }
+            Ok(None) => return defer(existing).await,
             Err(error) => {
                 tracing::warn!(?error, session_id = %session.id, "spawn reservation failed closed");
-                return self
-                    .queue_or_status(
-                        session.id,
-                        prompt,
-                        executor_config,
-                        dispatch_context,
-                        source,
-                        existing,
-                    )
-                    .await;
+                return defer(existing).await;
             }
         };
 
         // The reservation can follow a newer CLI launch than the caller's Free lease.
-        if !matches!(self.derive_lease_locked(session).await, WriterLease::Free) {
+        if !matches!(
+            self.probe_writer_lease(session, guarded_retry.is_none())
+                .await,
+            WriterLease::Free
+        ) {
             WorkspaceSpawnReservation::release(
                 &self.db.pool,
                 session.workspace_id,
                 &reservation.fence,
             )
             .await?;
-            return self
-                .queue_or_status(
-                    session.id,
-                    prompt,
-                    executor_config,
-                    dispatch_context,
-                    source,
-                    existing,
-                )
-                .await;
+            return defer(existing).await;
         }
+
+        let prepared = if let Some(retry) = guarded_retry {
+            let preflight = async {
+                let launch = self
+                    .dispatcher
+                    .prepare_retry(session, prompt, executor_config, retry, cancel.clone())
+                    .await
+                    .map_err(|error| CliCollabError::RetryPreflight(error.to_string()))?;
+                let current =
+                    WorkspaceSpawnReservation::find(&self.db.pool, session.workspace_id).await?;
+                if !current.is_some_and(|row| {
+                    row.fence == reservation.fence && row.expires_at > Utc::now()
+                }) {
+                    return Err(CliCollabError::RetryPreflight(
+                        "executor reservation expired".into(),
+                    ));
+                }
+                if cancel.is_cancelled() {
+                    return Err(CliCollabError::RetryPreflight("request cancelled".into()));
+                }
+                if replace_after_preflight && existing.is_some() {
+                    let result = self
+                        .store_slot_result(
+                            session.id,
+                            prompt,
+                            executor_config,
+                            dispatch_context,
+                            source,
+                            true,
+                        )
+                        .await?;
+                    match result {
+                        StoreQueuedMessageResult::Stored(row) => existing = Some(row),
+                        StoreQueuedMessageResult::Conflict(_) => {
+                            return Err(CliCollabError::RetryPreflight("queue slot is busy".into()));
+                        }
+                    }
+                }
+                Ok(launch)
+            }
+            .await;
+            match preflight {
+                Ok(launch) => launch,
+                Err(error) => {
+                    WorkspaceSpawnReservation::release(
+                        &self.db.pool,
+                        session.workspace_id,
+                        &reservation.fence,
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
 
         let claimed = if let Some(row) = existing {
             match SessionQueuedMessage::claim_for_executor(
@@ -1025,14 +1136,17 @@ impl CliCollabService {
         };
 
         let (spawn_notice, mut spawned) = watch::channel(None);
-        let dispatch = self.dispatcher.dispatch_cancellable(
-            session,
-            prompt,
-            executor_config,
-            dispatch_context,
-            cancel.clone(),
-            spawn_notice.clone(),
-        );
+        let dispatch = match prepared {
+            Some(launch) => launch(cancel.clone(), spawn_notice.clone()),
+            None => self.dispatcher.dispatch_cancellable(
+                session,
+                prompt,
+                executor_config,
+                dispatch_context,
+                cancel.clone(),
+                spawn_notice.clone(),
+            ),
+        };
         tokio::pin!(dispatch);
         let early_result = if cancel.is_cancelled() {
             Some(Err(super::container::ContainerError::from(
@@ -1572,7 +1686,8 @@ impl CliCollabService {
                 return Ok(false);
             }
         };
-        match self.derive_lease_locked(&session).await {
+        let guarded_retry = dispatch_context.is_some() && needs_retry_preflight(&executor_config);
+        match self.probe_writer_lease(&session, !guarded_retry).await {
             WriterLease::Executor | WriterLease::CliAmbiguous | WriterLease::Busy => Ok(false),
             WriterLease::Cli { .. } if dispatch_context.is_some() => Ok(false),
             WriterLease::Cli {
@@ -1605,6 +1720,7 @@ impl CliCollabService {
                         dispatch_context,
                         source,
                         Some(row),
+                        false,
                         guard,
                     )
                     .await?;

@@ -56,6 +56,35 @@ impl CodingAgentTurn {
         .await
     }
 
+    /// Predict the latest native turn after dropping the boundary and all later turns.
+    pub async fn find_session_info_before_reset(
+        pool: &SqlitePool,
+        session_id: Uuid,
+        boundary_id: Uuid,
+    ) -> Result<Option<CodingAgentResumeInfo>, sqlx::Error> {
+        let row = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT cat.agent_session_id, cat.agent_message_id
+             FROM execution_processes ep
+             JOIN coding_agent_turns cat ON ep.id = cat.execution_process_id
+             WHERE ep.session_id = ?1
+               AND ep.run_reason = 'codingagent'
+               AND ep.dropped = FALSE
+               AND cat.agent_session_id IS NOT NULL
+               AND ep.created_at < (SELECT created_at FROM execution_processes
+                                    WHERE id = ?2 AND session_id = ?1)
+             ORDER BY ep.created_at DESC
+             LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(boundary_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.map(|(session_id, message_id)| CodingAgentResumeInfo {
+            session_id,
+            message_id,
+        }))
+    }
+
     /// Find coding agent turn by execution process ID
     pub async fn find_by_execution_process_id(
         pool: &SqlitePool,

@@ -665,6 +665,22 @@ pub trait ContainerService {
         chained
     }
 
+    async fn session_reset_target(
+        &self,
+        session_id: Uuid,
+        target_process_id: Uuid,
+    ) -> Result<ExecutionProcess, ContainerError> {
+        let process = ExecutionProcess::find_by_id(&self.db().pool, target_process_id)
+            .await?
+            .ok_or_else(|| ContainerError::Other(anyhow!("Process not found")))?;
+        if process.session_id != session_id {
+            return Err(ContainerError::Other(anyhow!(
+                "Process does not belong to this session"
+            )));
+        }
+        Ok(process)
+    }
+
     /// Reset a session to a specific process: restore worktrees, stop processes, drop later processes.
     async fn reset_session_to_process(
         &self,
@@ -673,17 +689,9 @@ pub trait ContainerService {
         perform_git_reset: bool,
         force_when_dirty: bool,
     ) -> Result<(), ContainerError> {
+        self.session_reset_target(session_id, target_process_id)
+            .await?;
         let pool = &self.db().pool;
-
-        let process = ExecutionProcess::find_by_id(pool, target_process_id)
-            .await?
-            .ok_or_else(|| ContainerError::Other(anyhow!("Process not found")))?;
-        if process.session_id != session_id {
-            return Err(ContainerError::Other(anyhow!(
-                "Process does not belong to this session"
-            )));
-        }
-
         let session = Session::find_by_id(pool, session_id)
             .await?
             .ok_or_else(|| ContainerError::Other(anyhow!("Session not found")))?;
