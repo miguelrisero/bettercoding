@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use db::models::cli_pane_binding::CliPaneBinding;
 use services::services::cli_collab::{
-    CliPasteTransport, INTERRUPTED_RESUME_REASON, QueuedResumeState,
+    CliPasteTransport, GuardedPane, INTERRUPTED_RESUME_REASON, QueuedResumeState,
 };
 use uuid::Uuid;
 
@@ -17,6 +17,7 @@ impl CliPasteTransport for LocalCliPasteTransport {
         workspace_id: Uuid,
         program: &str,
         native_id: Option<&str>,
+        guarded_pane: Option<&str>,
         text: &str,
     ) -> bool {
         // Close the lease-to-paste TOCTOU window with a fresh pane-subtree
@@ -30,24 +31,26 @@ impl CliPasteTransport for LocalCliPasteTransport {
         let Some(target) = pty::locate_cli_tmux_target(workspace_id).await else {
             return false;
         };
-        pty::send_collaboration_keys(&target, &self.0, program, native_id, text).await
+        pty::send_collaboration_keys(&target, &self.0, program, native_id, guarded_pane, text).await
     }
 
-    async fn guarded_pane_blocks(
+    async fn guarded_pane(
         &self,
         workspace_id: Uuid,
         native_id: Option<&str>,
-    ) -> Option<bool> {
+    ) -> Option<GuardedPane> {
         let target = pty::locate_cli_tmux_target(workspace_id).await?;
-        match pty::workspace_claude_resume(&target, native_id, &self.0).await? {
-            pty::ClaudePaneResume::Unguarded => Some(false),
-            pty::ClaudePaneResume::Pending => Some(true),
-            pty::ClaudePaneResume::Confirmed => Some(
-                pty::confirmed_claude_pane(&target, native_id?, &self.0)
-                    .await
-                    .is_none(),
-            ),
-        }
+        Some(
+            match pty::workspace_claude_resume(&target, native_id, &self.0).await? {
+                pty::ClaudePaneResume::Unguarded => GuardedPane::Unguarded,
+                pty::ClaudePaneResume::Pending => GuardedPane::Blocked,
+                pty::ClaudePaneResume::Confirmed => {
+                    pty::confirmed_claude_pane(&target, native_id?, &self.0)
+                        .await
+                        .map_or(GuardedPane::Blocked, GuardedPane::Confirmed)
+                }
+            },
+        )
     }
 
     async fn resume_waiter_ready(&self, workspace_id: Uuid) -> anyhow::Result<bool> {

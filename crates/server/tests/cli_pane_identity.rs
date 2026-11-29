@@ -853,7 +853,11 @@ async fn queued_resume_preserves_control(
         ("queued-missing", false, true),
         ("queued-interrupted", false, false),
         ("queued-busy-attach", false, false),
+        #[cfg(debug_assertions)]
+        ("queued-recipient-closed", false, false),
     ] {
+        #[cfg(debug_assertions)]
+        let close_recipient = name == "queued-recipient-closed";
         let interrupted = name == "queued-interrupted";
         let busy_attach = name == "queued-busy-attach";
         let (workspace, cwd, native) = resume_workspace(pool, root, name, dirs).await;
@@ -932,7 +936,8 @@ async fn queued_resume_preserves_control(
             let other = cwd.join("other-window");
             fs::create_dir(&other).unwrap();
             fs::write(other.join(".read-parked-prompt"), "").unwrap();
-            let prompt = "keep the busy attach prompt parked ".repeat(2048);
+            let prompt = "keep the busy attach prompt parked ".repeat(4096);
+            assert!(prompt.len() > 100_000);
             Session::set_pending_cli_prompt(pool, binding.session_id, &prompt)
                 .await
                 .unwrap();
@@ -1254,6 +1259,12 @@ async fn queued_resume_preserves_control(
         #[cfg(debug_assertions)]
         if !corrupt && !missing_helper {
             let bin = root.join("bin");
+            for file in ["paste-race-lease", "paste-race-ready", "paste-race-gate"] {
+                let path = bin.join(file);
+                if path.exists() {
+                    fs::remove_file(path).unwrap();
+                }
+            }
             fs::write(bin.join("paste-race-target"), &session_name).unwrap();
             fifo(&bin.join("paste-race-gate"));
             let other = cwd.join("replacement-window");
@@ -1277,6 +1288,7 @@ async fn queued_resume_preserves_control(
                 claimed.state,
                 db::models::session_queued_message::QueuedMessageState::Pasting
             );
+            let other_native = Uuid::new_v4().to_string();
             let replacement = Command::new("/usr/bin/tmux")
                 .args([
                     "-L",
@@ -1292,6 +1304,7 @@ async fn queued_resume_preserves_control(
                 ])
                 .arg(&other)
                 .arg(bin.join("claude"))
+                .args(["--resume", &other_native])
                 .output()
                 .unwrap();
             assert!(replacement.status.success());
@@ -1326,6 +1339,30 @@ async fn queued_resume_preserves_control(
                 .trim()
                 .parse()
                 .unwrap();
+            if close_recipient {
+                assert!(
+                    Command::new("/usr/bin/tmux")
+                        .args(["-L", socket, "kill-pane", "-t", &original])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                let panes = Command::new("/usr/bin/tmux")
+                    .args([
+                        "-L",
+                        socket,
+                        "list-panes",
+                        "-s",
+                        "-t",
+                        &session_name,
+                        "-F",
+                        "#{pane_id}",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(panes.status.success());
+                assert_eq!(String::from_utf8(panes.stdout).unwrap().trim_end(), pane);
+            }
             fs::remove_file(bin.join("paste-race-target")).unwrap();
             release_gate(&bin.join("paste-race-gate")).await;
             assert!(!drain.await.unwrap());
@@ -1343,6 +1380,15 @@ async fn queued_resume_preserves_control(
                 Some("CLI paste failed; queued for retry")
             );
             assert!(!other.join(".parked-input").exists());
+            if close_recipient {
+                local_deployment::pty::kill_cli_tmux_session(workspace, "test:recipient_closed")
+                    .await;
+                pty.close_session(client).await.unwrap();
+                for pid in pids.into_iter().chain([agent]) {
+                    wait_process_exit(pid).await;
+                }
+                continue;
+            }
             assert!(
                 Command::new("/usr/bin/tmux")
                     .args(["-L", socket, "kill-window", "-t", window])

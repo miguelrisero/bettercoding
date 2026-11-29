@@ -3538,13 +3538,15 @@ pub(crate) async fn send_collaboration_keys(
     pty: &PtyService,
     program: &str,
     native_id: Option<&str>,
+    guarded_pane: Option<&str>,
     text: &str,
 ) -> bool {
-    let (target, pty, program, native_id, text) = (
+    let (target, pty, program, native_id, guarded_pane, text) = (
         target.clone(),
         pty.clone(),
         program.to_owned(),
         native_id.map(str::to_owned),
+        guarded_pane.map(str::to_owned),
         text.to_owned(),
     );
     tokio::spawn(async move {
@@ -3557,9 +3559,12 @@ pub(crate) async fn send_collaboration_keys(
                 let Some(pane) = confirmed_claude_pane(&target, native_id, &pty).await else {
                     return false;
                 };
+                if guarded_pane.as_ref() != Some(&pane) {
+                    return false;
+                }
                 pane
             }
-            Some(ClaudePaneResume::Unguarded) => {
+            Some(ClaudePaneResume::Unguarded) if guarded_pane.is_none() => {
                 // Pin even an unguarded destination before testing its owner.
                 let Some((pane, pid)) = selected_cli_pane(&target).await else {
                     return false;

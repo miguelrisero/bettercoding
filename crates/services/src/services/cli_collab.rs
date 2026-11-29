@@ -99,20 +99,21 @@ pub trait CliPasteTransport: Send + Sync {
     /// Paste `text` and submit it, only if `program` still owns the pane when
     /// the send lock is held. `program` is the agent the lease was derived
     /// for, so the lease probe and the delivery can never disagree about
-    /// which agent receives the text.
+    /// which agent receives the text. A guarded send also pins the pane ID.
     async fn paste_and_submit(
         &self,
         workspace_id: Uuid,
         program: &str,
         native_id: Option<&str>,
+        guarded_pane: Option<&str>,
         text: &str,
     ) -> bool;
-    async fn guarded_pane_blocks(
+    async fn guarded_pane(
         &self,
         _workspace_id: Uuid,
         _native_id: Option<&str>,
-    ) -> Option<bool> {
-        Some(false)
+    ) -> Option<GuardedPane> {
+        Some(GuardedPane::Unguarded)
     }
     async fn resume_waiter_ready(&self, _workspace_id: Uuid) -> AnyhowResult<bool> {
         Ok(false)
@@ -131,6 +132,12 @@ pub trait CliPasteTransport: Send + Sync {
     ) -> AnyhowResult<Option<QueuedResumeState>> {
         Ok(None)
     }
+}
+
+pub enum GuardedPane {
+    Unguarded,
+    Blocked,
+    Confirmed(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +210,7 @@ pub enum WriterLease {
     Cli {
         claude_session_id: Option<String>,
         program: String,
+        guarded_pane: Option<String>,
     },
     CliAmbiguous,
     Free,
@@ -428,15 +436,16 @@ impl CliCollabService {
                     .as_ref()
                     .is_some_and(|binding| binding.session_id == session.id)
         });
-        match self
+        let guarded_pane = match self
             .transport
-            .guarded_pane_blocks(session.workspace_id, guarded_sid)
+            .guarded_pane(session.workspace_id, guarded_sid)
             .await
         {
             None => return WriterLease::Busy,
-            Some(true) => return WriterLease::CliAmbiguous,
-            Some(false) => {}
-        }
+            Some(GuardedPane::Blocked) => return WriterLease::CliAmbiguous,
+            Some(GuardedPane::Unguarded) => None,
+            Some(GuardedPane::Confirmed(pane)) => Some(pane),
+        };
         match report.agent_running {
             None => return WriterLease::Busy,
             Some(false) if resume_state == Some(QueuedResumeState::Confirmed) => {
@@ -487,12 +496,14 @@ impl CliCollabService {
                 WriterLease::Cli {
                     claude_session_id: Some(expected.to_string()),
                     program,
+                    guarded_pane,
                 }
             }
             (None, SidEvidence::NoResumeArg) if binding.claude_session_id.is_none() => {
                 WriterLease::Cli {
                     claude_session_id: None,
                     program,
+                    guarded_pane: None,
                 }
             }
             _ => WriterLease::CliAmbiguous,
@@ -600,6 +611,7 @@ impl CliCollabService {
             WriterLease::Cli {
                 claude_session_id,
                 program,
+                guarded_pane,
             } if !self.routing_disabled => {
                 let row = match existing {
                     Some(row) => row,
@@ -608,8 +620,14 @@ impl CliCollabService {
                             .await?
                     }
                 };
-                self.paste_slot(session, row, claude_session_id.as_deref(), &program)
-                    .await?
+                self.paste_slot(
+                    session,
+                    row,
+                    claude_session_id.as_deref(),
+                    &program,
+                    guarded_pane.as_deref(),
+                )
+                .await?
             }
             WriterLease::Cli { .. } => {
                 self.queue_or_status(
@@ -805,6 +823,7 @@ impl CliCollabService {
         row: SessionQueuedMessage,
         claude_session_id: Option<&str>,
         program: &str,
+        guarded_pane: Option<&str>,
     ) -> Result<DispatchOutcome, CliCollabError> {
         let Some(claimed) = SessionQueuedMessage::claim_for_paste(
             &self.db.pool,
@@ -824,6 +843,7 @@ impl CliCollabService {
                 session.workspace_id,
                 program,
                 claude_session_id,
+                guarded_pane,
                 &claimed.prompt,
             )
             .await
@@ -1377,12 +1397,19 @@ impl CliCollabService {
             WriterLease::Cli {
                 claude_session_id,
                 program,
+                guarded_pane,
             } => {
                 if self.original_paste_binding_is_active(&row).await? {
                     return Ok(false);
                 }
                 let routed = self
-                    .paste_slot(&session, row, claude_session_id.as_deref(), &program)
+                    .paste_slot(
+                        &session,
+                        row,
+                        claude_session_id.as_deref(),
+                        &program,
+                        guarded_pane.as_deref(),
+                    )
                     .await?;
                 Ok(matches!(routed, DispatchOutcome::RoutedToCli { .. }))
             }
@@ -1784,6 +1811,7 @@ mod tests {
             _workspace_id: Uuid,
             _program: &str,
             _native_id: Option<&str>,
+            _guarded_pane: Option<&str>,
             _text: &str,
         ) -> bool {
             true
@@ -1828,6 +1856,7 @@ mod tests {
             _workspace_id: Uuid,
             program: &str,
             _native_id: Option<&str>,
+            _guarded_pane: Option<&str>,
             text: &str,
         ) -> bool {
             let state = SessionQueuedMessage::find_active(&self.db.pool, self.session_id)
@@ -1873,6 +1902,7 @@ mod tests {
             _workspace_id: Uuid,
             _program: &str,
             _native_id: Option<&str>,
+            _guarded_pane: Option<&str>,
             _text: &str,
         ) -> bool {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -1923,6 +1953,7 @@ mod tests {
             _workspace_id: Uuid,
             _program: &str,
             _native_id: Option<&str>,
+            _guarded_pane: Option<&str>,
             _text: &str,
         ) -> bool {
             true
@@ -1956,7 +1987,14 @@ mod tests {
 
     #[async_trait]
     impl CliPasteTransport for BlockedResumeTransport {
-        async fn paste_and_submit(&self, _: Uuid, _: &str, _: Option<&str>, _: &str) -> bool {
+        async fn paste_and_submit(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &str,
+        ) -> bool {
             panic!("a blocked pane must receive no prompt")
         }
 
@@ -2416,6 +2454,7 @@ mod tests {
             WriterLease::Cli {
                 claude_session_id: Some("11111111-1111-4111-8111-111111111111".to_string()),
                 program: "claude".to_string(),
+                guarded_pane: None,
             }
         );
 
@@ -2571,6 +2610,7 @@ mod tests {
             WriterLease::Cli {
                 claude_session_id: Some(sid.to_string()),
                 program: "claude".to_string(),
+                guarded_pane: None,
             }
         );
         transport_state.lock().unwrap().waiter_gone = true;
@@ -2961,7 +3001,8 @@ mod tests {
             service.derive_lease(&session).await,
             WriterLease::Cli {
                 claude_session_id: Some(sid.into()),
-                program: "claude".into()
+                program: "claude".into(),
+                guarded_pane: None,
             }
         );
     }
@@ -3129,6 +3170,7 @@ mod tests {
             WriterLease::Cli {
                 claude_session_id: Some(thread.to_string()),
                 program: "codex".to_string(),
+                guarded_pane: None,
             }
         );
     }
