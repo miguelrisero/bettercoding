@@ -1108,6 +1108,7 @@ async fn prepare_cli_attach(
         .is_some_and(|binding| {
             binding.bound_via == CliPaneBoundVia::CliFresh && binding.claude_session_id.is_none()
         });
+    let busy_claude = cfg!(target_os = "linux") && executor_active && spec.program == "claude";
     let claude_reattach = cfg!(target_os = "linux") && attach_only && spec.program == "claude";
     if let Some((peeked, claim, clear_session_id)) = carried {
         // Match the bootstrap's resume predicate EXACTLY (it filters the
@@ -1119,7 +1120,7 @@ async fn prepare_cli_attach(
         let resume_will_apply = resume_session_id
             .as_deref()
             .is_some_and(|id| Uuid::parse_str(id).is_ok());
-        let fresh_launch = !resume_will_apply && !attach_only;
+        let fresh_launch = !resume_will_apply && !attach_only && !busy_claude;
         let routed = if fresh_launch {
             route_initial_prompt(Some(peeked.clone()), &spec.prompt_arg)
         } else {
@@ -1148,6 +1149,7 @@ async fn prepare_cli_attach(
                     peeked,
                     deferred: None,
                     claude_reattach: false,
+                    require_guarded_claude: false,
                     expected_claude_id: None,
                     program: spec.program.clone(),
                     claim,
@@ -1168,8 +1170,13 @@ async fn prepare_cli_attach(
                     clear_session_id,
                     peeked,
                     deferred: Some(prompt),
-                    claude_reattach,
-                    expected_claude_id: resume_session_id.clone(),
+                    claude_reattach: claude_reattach || busy_claude,
+                    require_guarded_claude: busy_claude,
+                    expected_claude_id: if busy_claude {
+                        known_claude_session_id.clone()
+                    } else {
+                        resume_session_id.clone()
+                    },
                     program: spec.program.clone(),
                     claim,
                 });
@@ -1337,8 +1344,10 @@ struct PromptDelivery {
     /// Prompt to paste once the agent owns the pane (`None` = baked into the
     /// launch's temp-file transport instead).
     deferred: Option<String>,
-    /// Distinguish a guarded resume from a fresh Claude pane on Linux reattach.
+    /// Check the guarded resume state before delivering to an existing pane.
     claude_reattach: bool,
+    /// A busy attach may only deliver to the confirmed resume target.
+    require_guarded_claude: bool,
     expected_claude_id: Option<String>,
     /// The agent binary this launch runs — delivery is only ever confirmed
     /// against THIS process owning the pane, so a fallback shell (or anything
@@ -1484,9 +1493,11 @@ async fn spawn_terminal(
                 let _claim = delivery.claim;
                 let delivered = match &delivery.deferred {
                     Some(text) => {
-                        let reattach = delivery
-                            .claude_reattach
-                            .then_some((&pty, delivery.expected_claude_id.as_deref()));
+                        let reattach = delivery.claude_reattach.then_some((
+                            &pty,
+                            delivery.expected_claude_id.as_deref(),
+                            delivery.require_guarded_claude,
+                        ));
                         deliver_deferred_prompt(workspace_id, text, &delivery.program, reattach)
                             .await
                     }
@@ -1854,21 +1865,21 @@ async fn deliver_deferred_prompt(
     workspace_id: Uuid,
     text: &str,
     program: &str,
-    reattach: Option<(&local_deployment::pty::PtyService, Option<&str>)>,
+    reattach: Option<(&local_deployment::pty::PtyService, Option<&str>, bool)>,
 ) -> bool {
     let Some(target) = locate_cli_tmux_target(workspace_id).await else {
         return false;
     };
-    let guarded = if let Some((pty, native_id)) = reattach {
+    let guarded = if let Some((pty, native_id, required)) = reattach {
         match workspace_claude_resume(&target, native_id, pty).await {
-            Some(ClaudePaneResume::Unguarded) => None,
+            Some(ClaudePaneResume::Unguarded) if !required => None,
             Some(ClaudePaneResume::Confirmed) => {
                 let Some(native_id) = native_id else {
                     return false;
                 };
                 Some((native_id, pty))
             }
-            Some(ClaudePaneResume::Pending) | None => return false,
+            Some(ClaudePaneResume::Unguarded | ClaudePaneResume::Pending) | None => return false,
         }
     } else {
         None
@@ -1907,7 +1918,7 @@ async fn deliver_deferred_prompt(
                         continue;
                     }
                     // A Restart can replace a fresh pane during the readiness wait.
-                    let _guard = if let Some((pty, native_id)) = reattach {
+                    let _guard = if let Some((pty, native_id, _)) = reattach {
                         let guard = super::cli_agent::cli_lifecycle_lock(workspace_id)
                             .lock_owned()
                             .await;

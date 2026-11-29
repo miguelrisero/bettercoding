@@ -125,7 +125,10 @@ pub trait CliPasteTransport: Send + Sync {
         sid: &str,
         attempt: Uuid,
     ) -> AnyhowResult<()>;
-    fn resume_state(&self, _binding: &CliPaneBinding) -> AnyhowResult<Option<QueuedResumeState>> {
+    async fn resume_state(
+        &self,
+        _binding: &CliPaneBinding,
+    ) -> AnyhowResult<Option<QueuedResumeState>> {
         Ok(None)
     }
 }
@@ -136,10 +139,23 @@ pub enum QueuedResumeState {
     Blocked,
     Confirmed,
     Expired,
+    Interrupted,
 }
 
-const EXPIRED_RESUME_REASON: &str =
-    "The waiting pane did not consume the Claude resume signal. Use Restart to retry.";
+pub const INTERRUPTED_RESUME_REASON: &str =
+    "The waiting pane or Claude resume helper exited before confirmation. Use Restart to retry.";
+
+impl QueuedResumeState {
+    fn park_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Expired => Some(
+                "The waiting pane did not consume the Claude resume signal. Use Restart to retry.",
+            ),
+            Self::Interrupted => Some(INTERRUPTED_RESUME_REASON),
+            _ => None,
+        }
+    }
+}
 
 /// Deployment-owned executor bridge. The trait lives in services so
 /// `CliCollabService` never imports local-deployment; the local implementation
@@ -350,6 +366,31 @@ impl CliCollabService {
                 return WriterLease::Busy;
             }
         };
+        // Resolve a terminal receipt even when tmux cannot read the selected pane.
+        let resume_state = if let Some(binding) = &binding {
+            self.transport
+                .resume_state(binding)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        %error,
+                        session_id = %session.id,
+                        attempt_id = %binding.id,
+                        "could not resolve CLI resume receipt"
+                    );
+                })
+        } else {
+            Ok(None)
+        };
+        if let Ok(Some(state)) = resume_state.as_ref()
+            && let Some(reason) = state.park_reason()
+            && binding
+                .as_ref()
+                .is_some_and(|binding| binding.session_id == session.id)
+            && let Err(error) = self.park_resume(session.id, reason).await
+        {
+            tracing::warn!(%error, session_id = %session.id, "could not record failed CLI resume");
+        }
         let report = self
             .probe
             .probe(
@@ -366,23 +407,17 @@ impl CliCollabService {
         if !report.pane_session_exists {
             return WriterLease::Free;
         }
-        let resume_state = match binding
-            .as_ref()
-            .map(|binding| self.transport.resume_state(binding))
-            .transpose()
-        {
-            Ok(state) => state.flatten(),
-            Err(_) => return WriterLease::Busy,
+        let Ok(resume_state) = resume_state else {
+            return WriterLease::Busy;
         };
-        if resume_state == Some(QueuedResumeState::Expired) {
-            if let Err(error) = self.park_expired_resume(session.id).await {
-                tracing::warn!(%error, session_id = %session.id, "could not record expired CLI resume");
-            }
-            return WriterLease::CliAmbiguous;
-        }
         if matches!(
             resume_state,
-            Some(QueuedResumeState::Blocked | QueuedResumeState::Pending)
+            Some(
+                QueuedResumeState::Blocked
+                    | QueuedResumeState::Pending
+                    | QueuedResumeState::Expired
+                    | QueuedResumeState::Interrupted
+            )
         ) {
             return WriterLease::CliAmbiguous;
         }
@@ -1067,13 +1102,12 @@ impl CliCollabService {
         .await?)
     }
 
-    async fn park_expired_resume(&self, session_id: Uuid) -> Result<(), CliCollabError> {
+    async fn park_resume(&self, session_id: Uuid, reason: &str) -> Result<(), CliCollabError> {
         if let Some(row) = SessionQueuedMessage::find_active(&self.db.pool, session_id).await?
             && row.state == QueuedMessageState::Queued
-            && row.failure_reason.as_deref() != Some(EXPIRED_RESUME_REASON)
+            && row.failure_reason.as_deref() != Some(reason)
         {
-            SessionQueuedMessage::set_failure_reason(&self.db.pool, row.id, EXPIRED_RESUME_REASON)
-                .await?;
+            SessionQueuedMessage::set_failure_reason(&self.db.pool, row.id, reason).await?;
         }
         Ok(())
     }
@@ -1099,15 +1133,16 @@ impl CliCollabService {
                 .remove(&binding.id);
             return Ok(false);
         }
-        let resume_state =
-            self.transport
-                .resume_state(&binding)
-                .map_err(|source| CliCollabError::Transport {
-                    workspace_id: session.workspace_id,
-                    source,
-                })?;
-        if resume_state == Some(QueuedResumeState::Expired) {
-            self.park_expired_resume(session.id).await?;
+        let resume_state = self
+            .transport
+            .resume_state(&binding)
+            .await
+            .map_err(|source| CliCollabError::Transport {
+                workspace_id: session.workspace_id,
+                source,
+            })?;
+        if let Some(reason) = resume_state.and_then(QueuedResumeState::park_reason) {
+            self.park_resume(session.id, reason).await?;
             return Ok(true);
         }
         if matches!(
@@ -1917,7 +1952,7 @@ mod tests {
         }
     }
 
-    struct BlockedResumeTransport(Uuid);
+    struct BlockedResumeTransport(Uuid, QueuedResumeState);
 
     #[async_trait]
     impl CliPasteTransport for BlockedResumeTransport {
@@ -1937,11 +1972,11 @@ mod tests {
             panic!("a blocked binding must receive no signal")
         }
 
-        fn resume_state(
+        async fn resume_state(
             &self,
             binding: &CliPaneBinding,
         ) -> AnyhowResult<Option<QueuedResumeState>> {
-            Ok((binding.id == self.0).then_some(QueuedResumeState::Blocked))
+            Ok((binding.id == self.0).then_some(self.1))
         }
     }
 
@@ -2876,7 +2911,10 @@ mod tests {
         let (service, probe) = service_with_components(
             db.clone(),
             report(true, Some(false), SidEvidence::Unknown),
-            Arc::new(BlockedResumeTransport(binding.id)),
+            Arc::new(BlockedResumeTransport(
+                binding.id,
+                QueuedResumeState::Blocked,
+            )),
             Arc::new(NeverDispatcher),
         );
         let serialized = serde_json::to_string(&executor_config()).unwrap();
@@ -2925,6 +2963,40 @@ mod tests {
                 claude_session_id: Some(sid.into()),
                 program: "claude".into()
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_resume_parks_prompt_when_selected_pane_probe_fails() {
+        let (db, workspace, session) = fixture().await;
+        let binding = bind_confirmed_cli(
+            &db,
+            &workspace,
+            &session,
+            "22222222-2222-4222-8222-222222222222",
+        )
+        .await;
+        store_message(&db, session.id, "keep queued", QueuedMessageSource::Ui).await;
+        let (service, _) = service_with_components(
+            db.clone(),
+            ProbeReport::failed(),
+            Arc::new(BlockedResumeTransport(
+                binding.id,
+                QueuedResumeState::Interrupted,
+            )),
+            Arc::new(NeverDispatcher),
+        );
+
+        assert!(!service.drain_session(session.id).await.unwrap());
+        let row = SessionQueuedMessage::find_active(&db.pool, session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, QueuedMessageState::Queued);
+        assert_eq!(row.prompt, "keep queued");
+        assert_eq!(
+            row.failure_reason.as_deref(),
+            Some(INTERRUPTED_RESUME_REASON)
         );
     }
 

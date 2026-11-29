@@ -170,7 +170,7 @@ fn cli_bootstrap_with_exit(
         let consume = waiter.map_or_else(
             || format!("rm -f -- {qfile}"),
             |id| {
-                format!("mv -- {qfile} \"$bc_result_dir/consumed\" && rm -f -- {qfile}.waiter-{id}")
+                format!("mv -- {qfile}.waiter-{id} \"$bc_result_dir/consumer\" && mv -- {qfile} \"$bc_result_dir/consumed\"")
             },
         );
         format!(
@@ -885,6 +885,20 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                 && !directory.join("expired").try_exists()?,
             "queued resume signal expired or did not match this attempt"
         );
+        let consumer = std::fs::read_to_string(directory.join("consumer"))?;
+        let mut fields = consumer.split_whitespace();
+        anyhow::ensure!(
+            fields.next() == receipt.get(3).copied() && fields.next() == Some(pane),
+            "queued resume signal names a different pane"
+        );
+        let helper = std::process::id();
+        let start = process_start(helper)
+            .ok_or_else(|| anyhow::anyhow!("could not identify the queued resume helper"))?;
+        write_private_file(
+            &directory.join("helper.tmp"),
+            format!("{helper} {start}\n").as_bytes(),
+        )?;
+        std::fs::rename(directory.join("helper.tmp"), directory.join("helper"))?;
         Some(attempt)
     } else {
         None
@@ -1736,6 +1750,62 @@ pub(crate) async fn ready_resume_waiter(target: &CliTmuxTarget) -> anyhow::Resul
         );
     }
     Ok(waiter)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn queued_resume_consumer_alive(
+    target: &CliTmuxTarget,
+    directory: &Path,
+) -> anyhow::Result<bool> {
+    let consumer = std::fs::read_to_string(directory.join("consumer"))?;
+    let mut fields = consumer.split_whitespace();
+    let waiter: Uuid = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing resume consumer attempt"))?
+        .parse()?;
+    let pane = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing resume consumer pane"))?;
+    let root: u32 = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing resume consumer PID"))?
+        .parse()?;
+    let rows = run_cli_tmux(&[
+        "-L",
+        &target.socket,
+        "list-panes",
+        "-s",
+        "-t",
+        &target.session_name,
+        "-F",
+        "#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
+    ])
+    .await
+    .map_err(anyhow::Error::msg)?;
+    let expected = format!("{}\t{pane}\t{root}\t0", target.session_name);
+    if !String::from_utf8_lossy(&rows.stdout)
+        .lines()
+        .any(|row| row == expected)
+    {
+        return Ok(false);
+    }
+    let identity = match std::fs::read_to_string(directory.join("helper")) {
+        Ok(identity) => identity,
+        // Before the helper starts, the pane must still be the exact bootstrap.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(process_argv(root).is_some_and(|args| {
+                let marker = format!(".waiter-{waiter}");
+                args.iter().any(|arg| arg.contains(&marker))
+            }));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let (pid, start) = identity
+        .trim_end()
+        .split_once(' ')
+        .ok_or_else(|| anyhow::anyhow!("missing queued helper identity"))?;
+    let pid: u32 = pid.parse()?;
+    Ok(process_start(pid).as_deref() == Some(start) && descendant_pids(root).contains(&pid))
 }
 
 pub(crate) fn queued_resume_directory(path: &Path, attempt: Uuid) -> PathBuf {
@@ -6530,6 +6600,88 @@ mod tests {
                 .stderr(std::process::Stdio::null())
                 .status();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn queued_resume_consumer_probe_reports_live_then_killed_pane() {
+        if !tmux_available() {
+            return;
+        }
+        let scratch =
+            tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")).unwrap();
+        let server = ScratchTmuxServer {
+            socket: format!("bc-consumer-{}", Uuid::new_v4().simple()),
+        };
+        let target = owned_cli_tmux_target_on(Uuid::new_v4(), &server.socket);
+        let waiter = Uuid::new_v4();
+        let marker = format!(".waiter-{waiter}");
+        let pane = std::process::Command::new("tmux")
+            .args([
+                "-L",
+                &target.socket,
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id} #{pane_pid}",
+                "-s",
+                &target.session_name,
+                "/bin/sh",
+                "-c",
+                r#"tmux -L "$1" wait-for -S "$0"; read -r line"#,
+                &marker,
+                &target.socket,
+            ])
+            .env("HOME", scratch.path())
+            .env("CLAUDE_CONFIG_DIR", scratch.path().join("claude"))
+            .env("BC_DATA_DIR", scratch.path().join("data"))
+            .env("DISABLE_CLI_TRANSCRIPT_INGEST", "1")
+            .env("DISABLE_CLI_SESSION_REAP", "1")
+            .output()
+            .unwrap();
+        assert!(
+            pane.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pane.stderr)
+        );
+        let pane_row = String::from_utf8(pane.stdout).unwrap();
+        let (pane, pid) = pane_row.trim_end().split_once(' ').unwrap();
+        std::fs::write(
+            scratch.path().join("consumer"),
+            format!("{waiter} {pane} {pid}\n"),
+        )
+        .unwrap();
+
+        run_cli_tmux(&["-L", &target.socket, "wait-for", &marker])
+            .await
+            .unwrap();
+        run_cli_tmux(&[
+            "-L",
+            &target.socket,
+            "new-window",
+            "-d",
+            "-t",
+            &target.session_name,
+            "/bin/sh",
+        ])
+        .await
+        .unwrap();
+        assert!(
+            queued_resume_consumer_alive(&target, scratch.path())
+                .await
+                .unwrap()
+        );
+        run_cli_tmux(&["-L", &target.socket, "kill-pane", "-t", pane])
+            .await
+            .unwrap();
+        assert!(
+            !queued_resume_consumer_alive(&target, scratch.path())
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

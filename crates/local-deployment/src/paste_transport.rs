@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use db::models::cli_pane_binding::CliPaneBinding;
-use services::services::cli_collab::{CliPasteTransport, QueuedResumeState};
+use services::services::cli_collab::{
+    CliPasteTransport, INTERRUPTED_RESUME_REASON, QueuedResumeState,
+};
 use uuid::Uuid;
 
 use crate::pty;
@@ -86,12 +88,25 @@ impl CliPasteTransport for LocalCliPasteTransport {
         )?)
     }
 
-    fn resume_state(&self, binding: &CliPaneBinding) -> anyhow::Result<Option<QueuedResumeState>> {
+    async fn resume_state(
+        &self,
+        binding: &CliPaneBinding,
+    ) -> anyhow::Result<Option<QueuedResumeState>> {
         let path = pty::cli_resume_ready_file_path(binding.workspace_id);
         let directory = pty::queued_resume_directory(&path, binding.id);
-        Ok(if directory.join("blocked").try_exists()? {
-            Some(QueuedResumeState::Blocked)
-        } else if directory.join("confirmed").try_exists()? {
+        let blocked = directory.join("blocked");
+        match std::fs::read_to_string(&blocked) {
+            Ok(reason) => {
+                return Ok(Some(if reason.trim_end() == INTERRUPTED_RESUME_REASON {
+                    QueuedResumeState::Interrupted
+                } else {
+                    QueuedResumeState::Blocked
+                }));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(if directory.join("confirmed").try_exists()? {
             Some(QueuedResumeState::Confirmed)
         } else if directory.join("expired").try_exists()? {
             Some(QueuedResumeState::Expired)
@@ -102,7 +117,35 @@ impl CliPasteTransport for LocalCliPasteTransport {
                 .modified()?
                 .elapsed()
                 .is_ok_and(|age| age.as_secs() > pty::RESUME_READY_TTL_SECS);
-            if expired && !directory.join("consumed").try_exists()? {
+            let consumed = directory.join("consumed").try_exists()?;
+            #[cfg(target_os = "linux")]
+            if consumed {
+                let interrupted = if directory.join("consumer").try_exists()? {
+                    let target = pty::locate_cli_tmux_target(binding.workspace_id)
+                        .await
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("could not locate the CLI resume consumer")
+                        })?;
+                    !pty::queued_resume_consumer_alive(&target, &directory).await?
+                } else {
+                    // Older consumed signals have no identity receipt.
+                    expired
+                };
+                if interrupted && !directory.join("confirmed").try_exists()? {
+                    use std::io::Write;
+                    match std::fs::File::create_new(&blocked) {
+                        Ok(mut file) => {
+                            writeln!(file, "{INTERRUPTED_RESUME_REASON}")?;
+                            return Ok(Some(QueuedResumeState::Interrupted));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            return Ok(Some(QueuedResumeState::Blocked));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            if expired && !consumed {
                 // The pane also checks the signal timestamp before consuming it.
                 std::fs::File::create(directory.join("expired"))?;
                 return Ok(Some(QueuedResumeState::Expired));
