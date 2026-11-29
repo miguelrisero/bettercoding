@@ -499,6 +499,7 @@ mod tests {
                     target_branch: "main".to_string(),
                 }],
             }),
+            workspace_directory: None,
             mode: McpMode::Global,
         };
 
@@ -514,6 +515,7 @@ mod tests {
             base_url: "http://127.0.0.1:3000".to_string(),
             tool_router: ToolRouter::default(),
             context: None,
+            workspace_directory: None,
             mode: McpMode::Orchestrator,
         };
 
