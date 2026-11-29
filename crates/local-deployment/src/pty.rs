@@ -104,7 +104,7 @@ fn cli_bootstrap(
         resume_session_id,
         prompt_file,
         deferred_prompt_pending,
-        busy_resume_file,
+        busy_resume_file.map(|path| (path, None)),
         "",
         None,
     )
@@ -115,7 +115,7 @@ fn cli_bootstrap_with_exit(
     resume_session_id: Option<&str>,
     prompt_file: Option<&Path>,
     deferred_prompt_pending: bool,
-    busy_resume_file: Option<&Path>,
+    busy_resume: Option<(&Path, Option<&str>)>,
     on_exit: &str,
     claude_resume: Option<&ClaudeResumeAttempt>,
 ) -> String {
@@ -149,24 +149,31 @@ fn cli_bootstrap_with_exit(
         CliContinue::Fresh => base.clone(),
     };
 
-    let launch = if let Some(file) = busy_resume_file {
+    let queued_claude = busy_resume.is_some_and(|(_, helper)| helper.is_some());
+    let launch = if let Some((file, helper)) = busy_resume {
         let qfile = shell_single_quote(&file.to_string_lossy());
         let resume = match &spec.resume {
-            CliResume::Flag(flag) => format!("{base} {flag} \"$bc_sid\""),
-            CliResume::Subcommand(sub) => format!("{head} {sub} \"$bc_sid\""),
-            CliResume::Unsupported => base.clone(),
+            CliResume::Flag(flag) => format!("exec {base} {flag} \"$bc_sid\""),
+            CliResume::Subcommand(sub) => format!("exec {head} {sub} \"$bc_sid\""),
+            CliResume::Unsupported => format!("exec {base}"),
         };
+        let resume = helper.map_or_else(
+            || format!("printf '\\n' > \"$bc_result_dir/confirmed\"; {resume}"),
+            str::to_owned,
+        );
         format!(
             "printf '\\nagent busy in UI — this pane will resume the conversation when it finishes\\n\\n'; \
              while :; do \
                if [ -f {qfile} ]; then \
-                 bc_ready=0; bc_sid=''; IFS=' ' read -r bc_ready bc_sid < {qfile} || true; \
+                 bc_ready=0; bc_sid=''; bc_attempt=''; IFS=' ' read -r bc_ready bc_sid bc_attempt < {qfile} || true; \
                  bc_now=$(date +%s); \
                  case \"$bc_ready\" in ''|*[!0-9]*) bc_ready=0;; esac; \
+                 case \"$bc_attempt\" in ''|*[!0-9a-f-]*) bc_attempt='';; esac; \
                  if [ \"$bc_ready\" -gt 0 ] && [ \"$bc_now\" -ge \"$bc_ready\" ] \
                     && [ $((bc_now-bc_ready)) -le {RESUME_READY_TTL_SECS} ] \
-                    && [ -n \"$bc_sid\" ]; then \
-                   rm -f -- {qfile}; exec {resume}; \
+                    && [ -n \"$bc_sid\" ] && [ -n \"$bc_attempt\" ]; then \
+                   bc_result_dir={qfile}.\"$bc_attempt\"; \
+                   rm -f -- {qfile}; {resume}; break; \
                  fi; \
                  rm -f -- {qfile}; \
                fi; \
@@ -249,7 +256,7 @@ fn cli_bootstrap_with_exit(
         env.push_str("unset BC_SHORT_TMP; ");
     }
 
-    if claude_resume.is_some() && busy_resume_file.is_none() {
+    if queued_claude || claude_resume.is_some() && busy_resume.is_none() {
         return format!(r#"{env}{launch}; exec "${{SHELL:-/bin/sh}}""#);
     }
 
@@ -265,6 +272,44 @@ fn cli_bootstrap_with_exit(
 
 const CLAUDE_RESUME_COMMAND: &str = "claude-resume";
 const CLAUDE_RESUME_BLOCKED: i32 = 125;
+
+fn queued_claude_resume_command(
+    executable: &Path,
+    decoder: &Path,
+    spec: &CliLaunchSpec,
+    workspace_id: Uuid,
+) -> String {
+    let exe = shell_single_quote(&executable.to_string_lossy());
+    let decoder = shell_single_quote(&decoder.to_string_lossy());
+    let database = shell_single_quote(
+        &utils::assets::asset_dir()
+            .join(utils::assets::DB_FILE_NAME)
+            .to_string_lossy(),
+    );
+    let socket = shell_single_quote(cli_tmux_socket());
+    let flags = spec
+        .session_args
+        .iter()
+        .chain(&spec.base_args)
+        .map(|arg| shell_single_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        r#"if [ -x {exe} ]; then
+        {exe} claude-resume {database} "$bc_sid" "$bc_result_dir/result" {decoder} {workspace_id} --queued {socket} "${{TMUX_PANE:-}}" {flags}
+        bc_status=$?
+        if [ ! -f "$bc_result_dir/confirmed" ] && [ ! -f "$bc_result_dir/blocked" ]; then
+            bc_error="Claude resume blocked: the helper exited with status $bc_status. Use Restart to retry."
+            printf '%s\n' "$bc_error" >&2
+            printf '%s\n' "$bc_error" > "$bc_result_dir/blocked"
+        fi
+    else
+        bc_error='Claude resume blocked: BetterCoding helper is unavailable. Use Restart to retry.'
+        printf '%s\n' "$bc_error" >&2
+        printf '%s\n' "$bc_error" > "$bc_result_dir/blocked"
+    fi"#
+    )
+}
 
 /// An attempt-private receipt pairs preflight with the exact helper and pane.
 #[derive(Debug, Clone)]
@@ -798,6 +843,68 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
     let fence = fence
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("invalid workspace reservation fence"))?;
+    let queued_attempt = if fence == "--queued" {
+        anyhow::ensure!(!diagnostic, "queued resume requires a pane");
+        helper_in_pane(socket, pane, workspace)?;
+        let attempt = Path::new(result)
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once('.'))
+            .and_then(|(_, id)| Uuid::parse_str(id).ok())
+            .ok_or_else(|| anyhow::anyhow!("missing queued resume attempt ID"))?;
+        let ready = database
+            .with_file_name("cli-resume-ready")
+            .join(queued_resume_ready_name(workspace));
+        anyhow::ensure!(
+            Path::new(result) == queued_resume_directory(&ready, attempt).join("result"),
+            "invalid queued resume receipt path"
+        );
+        Some(attempt)
+    } else {
+        None
+    };
+    let queued_reservation;
+    let fence = if let Some(attempt) = queued_attempt {
+        use db::models::{
+            cli_pane_binding::CliPaneBinding, execution_process::ExecutionProcess,
+            workspace_spawn_reservation::SpawnReservationHolder,
+        };
+
+        queued_reservation = read_resume_database(database, false, |pool| async move {
+            let reservation =
+                WorkspaceSpawnReservation::acquire(&pool, workspace, SpawnReservationHolder::Cli)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("another writer is starting"))?;
+            let check = async {
+                let binding = CliPaneBinding::find_active_for_workspace(&pool, workspace)
+                    .await?
+                    .filter(|binding| {
+                        binding.id == attempt
+                            && binding.claude_session_id.as_deref() == Some(native_id)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("queued resume binding is no longer active"))?;
+                anyhow::ensure!(
+                    !ExecutionProcess::has_running_coding_agent_for_session(
+                        &pool,
+                        binding.session_id
+                    )
+                    .await?,
+                    "an executor still owns the conversation"
+                );
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = check {
+                WorkspaceSpawnReservation::release(&pool, workspace, &reservation.fence).await?;
+                return Err(error);
+            }
+            Ok(reservation)
+        })?;
+        queued_reservation.fence.as_str()
+    } else {
+        fence
+    };
     let release = || {
         read_resume_database(database, false, |pool| async move {
             let result = sqlx::query("DELETE FROM workspace_spawn_reservations WHERE workspace_id = ? AND holder = 'cli' AND fence = ?")
@@ -908,6 +1015,17 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                             let expiry =
                                 valid_resume_reservation(&mut tx, workspace, fence).await?;
+                            if let Some(attempt) = queued_attempt {
+                                let current = sqlx::query_scalar::<_, bool>(
+                                    "SELECT EXISTS (SELECT 1 FROM cli_pane_bindings WHERE id = ? AND workspace_id = ? AND claude_session_id = ? AND released_at IS NULL)",
+                                )
+                                .bind(attempt).bind(workspace).bind(native_id)
+                                .fetch_one(&mut *tx).await?;
+                                anyhow::ensure!(
+                                    current,
+                                    "queued resume binding is no longer active"
+                                );
+                            }
                             anyhow::ensure!(
                                 !lost.load(Ordering::Acquire),
                                 "CLI writer reservation expired or changed owner"
@@ -1477,7 +1595,11 @@ const RESUME_READY_TTL_SECS: u64 = 60;
 pub fn cli_resume_ready_file_path(workspace_id: Uuid) -> PathBuf {
     utils::assets::asset_dir()
         .join("cli-resume-ready")
-        .join(format!("{}.ready", workspace_id.simple()))
+        .join(queued_resume_ready_name(workspace_id))
+}
+
+fn queued_resume_ready_name(workspace_id: Uuid) -> String {
+    format!("{}.resume-v2.ready", workspace_id.simple())
 }
 
 fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
@@ -1512,20 +1634,51 @@ fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_cli_resume_ready_file_at(path: &Path, sid: &str, now: SystemTime) -> std::io::Result<()> {
+pub(crate) fn queued_resume_directory(path: &Path, attempt: Uuid) -> PathBuf {
+    let mut directory = path.as_os_str().to_owned();
+    directory.push(format!(".{attempt}"));
+    directory.into()
+}
+
+fn write_cli_resume_ready_file_at(
+    path: &Path,
+    sid: &str,
+    attempt: Uuid,
+    now: SystemTime,
+) -> std::io::Result<()> {
     let _ = Uuid::parse_str(sid)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let timestamp = now
         .duration_since(UNIX_EPOCH)
         .map_err(std::io::Error::other)?
         .as_secs();
-    write_private_file(path, format!("{timestamp} {sid}\n").as_bytes())
+    let directory = queued_resume_directory(path, attempt);
+    let gate = directory.join("gate");
+    if gate.try_exists()? {
+        return Ok(());
+    }
+    let staging = directory.join("signal");
+    write_private_file(
+        &staging,
+        format!("{timestamp} {sid} {attempt}\n").as_bytes(),
+    )?;
+    std::fs::File::create_new(&gate)?;
+    if let Err(error) = std::fs::rename(&staging, path) {
+        let _ = std::fs::remove_file(gate);
+        return Err(error);
+    }
+    Ok(())
 }
 
-pub fn write_cli_resume_ready_file(workspace_id: Uuid, sid: &str) -> std::io::Result<()> {
+pub fn write_cli_resume_ready_file(
+    workspace_id: Uuid,
+    sid: &str,
+    attempt: Uuid,
+) -> std::io::Result<()> {
     write_cli_resume_ready_file_at(
         &cli_resume_ready_file_path(workspace_id),
         sid,
+        attempt,
         SystemTime::now(),
     )
 }
@@ -4050,6 +4203,18 @@ impl PtyService {
         let (output_tx, output_rx) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
         let shell = get_interactive_shell().await;
 
+        let queued_decoder = if cfg!(target_os = "linux")
+            && !attach_only
+            && matches!(&command, PtyCommand::TmuxCli { busy_wait_for_resume: true, spec, .. } if spec.program == "claude")
+        {
+            utils::shell::resolve_executable_path("zstd")
+                .await
+                .filter(|path| path.is_absolute())
+                .unwrap_or_default()
+        } else {
+            PathBuf::new()
+        };
+        let resume_executable = self.resume_executable.clone();
         let result = tokio::task::spawn_blocking(move || {
             let pty_system = NativePtySystem::default();
 
@@ -4167,14 +4332,17 @@ impl PtyService {
                     PtyCommand::TmuxCli { claude_resume, .. } => claude_resume.as_ref(),
                     PtyCommand::Shell => None,
                 };
+                let ready = tmux_busy_wait.then(|| cli_resume_ready_file_path(workspace_id));
+                let queued_helper = ready.as_ref().filter(|_| cfg!(target_os = "linux") && spec.program == "claude").map(|_| {
+                    let exe = resume_executable.get().cloned().map_or_else(std::env::current_exe, Ok).unwrap_or_default();
+                    queued_claude_resume_command(&exe, &queued_decoder, spec, workspace_id)
+                });
                 let bootstrap = cli_bootstrap_with_exit(
                     spec,
                     tmux_resume_id.as_deref(),
                     prompt_file.as_deref(),
                     tmux_deferred,
-                    tmux_busy_wait
-                        .then(|| cli_resume_ready_file_path(workspace_id))
-                        .as_deref(),
+                    ready.as_deref().map(|path| (path, queued_helper.as_deref())),
                     "",
                     claude_resume,
                 );
@@ -5275,6 +5443,16 @@ mod tests {
         assert!(b.contains(&format!("--resume {id}")));
     }
 
+    #[test]
+    fn queued_resume_signal_uses_only_the_versioned_path() {
+        let workspace = Uuid::new_v4().simple().to_string();
+        let path = cli_resume_ready_file_path(Uuid::parse_str(&workspace).unwrap());
+        assert_eq!(
+            path.file_name().unwrap(),
+            format!("{workspace}.resume-v2.ready").as_str()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn busy_notice_resume_ready_file_lifecycle() {
@@ -5293,7 +5471,13 @@ mod tests {
 
         let ready = temp.path().join("resume.ready");
         let sid = "28b98f08-5f5f-4b1e-8c4e-41ae87c0c706";
-        write_cli_resume_ready_file_at(&ready, sid, SystemTime::now()).unwrap();
+        let attempt = Uuid::new_v4();
+        write_cli_resume_ready_file_at(&ready, sid, attempt, SystemTime::now()).unwrap();
+        let signal = std::fs::read_to_string(&ready).unwrap();
+        assert_eq!(
+            signal.split_whitespace().skip(1).collect::<Vec<_>>(),
+            [sid, &attempt.to_string()]
+        );
         assert_eq!(
             std::fs::metadata(&ready).unwrap().permissions().mode() & 0o777,
             0o600
@@ -5324,6 +5508,36 @@ mod tests {
             format!("--resume {sid}")
         );
         assert!(!ready.exists(), "ready file must be consumed before exec");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_codex_keeps_session_args_and_omits_base_args() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let codex = temp.path().join("codex");
+        std::fs::write(&codex, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let signal = temp.path().join("resume-v2.ready");
+        let sid = "28b98f08-5f5f-4b1e-8c4e-41ae87c0c706";
+        write_cli_resume_ready_file_at(&signal, sid, Uuid::new_v4(), SystemTime::now()).unwrap();
+        let mut spec = CliLaunchSpec::new(codex.to_string_lossy(), vec!["--base-only".into()]);
+        spec.session_args = vec!["-c".into(), "fixture=value with spaces".into()];
+        spec.resume = CliResume::Subcommand("resume".into());
+        let result = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                &cli_bootstrap(&spec, None, None, false, Some(&signal)),
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            stdout.ends_with(&format!("\n-c\nfixture=value with spaces\nresume\n{sid}\n")),
+            "{stdout}"
+        );
     }
 
     #[test]

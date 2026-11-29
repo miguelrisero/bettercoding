@@ -786,6 +786,7 @@ fi
     )
     .await;
     codex_registration_failure_closes_pane(&app, pool, root, &dirs).await;
+    queued_resume_preserves_control(&app, &deployment, root, &dirs, &socket.0).await;
     shutdown.cancel();
     let paths = dirs
         .0
@@ -797,6 +798,191 @@ fi
     drop(socket);
     drop(dirs);
     assert!(paths.iter().all(|path| !path.exists()));
+}
+
+async fn queued_resume_preserves_control(
+    app: &axum::Router,
+    deployment: &LocalDeployment,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+    socket: &str,
+) {
+    use std::os::unix::fs::MetadataExt;
+
+    use db::models::session_queued_message::{QueuedMessageSource, SessionQueuedMessage};
+    use executors::{
+        executors::{
+            BaseCodingAgent,
+            cli::{CliContinue, CliLaunchSpec, CliPromptArg, CliResume},
+        },
+        profile::ExecutorConfig,
+    };
+    use local_deployment::pty::{
+        PtyCommand, PtyService, cli_resume_ready_file_path, cli_tmux_session_name,
+    };
+    use utils::claude_transcript_restore::{ConversationLock, RestoreError};
+
+    let pool = &deployment.db().pool;
+    let config = root.join("claude config");
+    let starts_path = root.join("bin/claude.starts");
+    for (name, corrupt, missing_helper) in [
+        ("queued-clean", false, false),
+        ("queued-corrupt", true, false),
+        ("queued-missing", false, true),
+    ] {
+        let (workspace, cwd, native) = resume_workspace(pool, root, name, dirs).await;
+        let transcript = archive_fixture(&config, &native, corrupt);
+        let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+            .await
+            .unwrap()
+            .unwrap();
+        let ready = cli_resume_ready_file_path(workspace);
+        let legacy = ready.with_file_name(format!("{}.ready", workspace.simple()));
+        let receipts = ready.with_file_name(format!(
+            "{}.resume-v2.ready.{}",
+            workspace.simple(),
+            binding.id
+        ));
+        let session_name = cli_tmux_session_name(workspace);
+        let executor_config =
+            serde_json::to_string(&ExecutorConfig::new(BaseCodingAgent::ClaudeCode)).unwrap();
+        SessionQueuedMessage::store(
+            pool,
+            binding.session_id,
+            "keep queued",
+            Some(&executor_config),
+            QueuedMessageSource::Ui,
+            false,
+        )
+        .await
+        .unwrap();
+        let before = fs::read(&starts_path).unwrap();
+        let pty = PtyService::new();
+        let helper = if missing_helper {
+            root.join("missing-helper")
+        } else {
+            PathBuf::from(env!("CARGO_BIN_EXE_server"))
+        };
+        pty.set_resume_executable(helper).unwrap();
+        let uid = fs::metadata(&config).unwrap().uid();
+        let lock =
+            || ConversationLock::acquire(&root.join("home"), Some(&config), &cwd, &native, uid);
+        let executor_lock = lock().unwrap();
+        let (client, mut output) = pty
+            .create_session(
+                cwd.clone(),
+                100,
+                30,
+                PtyCommand::TmuxCli {
+                    workspace_id: workspace,
+                    attach_only: false,
+                    resume_session_id: None,
+                    claude_resume: None,
+                    busy_wait_for_resume: true,
+                    initial_prompt: None,
+                    deferred_prompt_pending: false,
+                    connect_hidden: false,
+                    spec: CliLaunchSpec {
+                        program: "claude".into(),
+                        session_args: vec![],
+                        base_args: vec![],
+                        resume: CliResume::Flag("--resume".into()),
+                        continue_fallback: CliContinue::Flag("--continue".into()),
+                        prompt_arg: CliPromptArg::Positional,
+                        short_tmp: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let mut screen = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !screen.contains("agent busy in UI") {
+                screen.push_str(&String::from_utf8_lossy(&output.recv().await.unwrap()));
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!ready.exists());
+        assert_eq!(fs::read(&starts_path).unwrap(), before);
+        // Slice 6 supplies the executor's real group-reap and lock-drop steps here.
+        drop(executor_lock);
+        let finish = || {
+            deployment.cli_collab().on_executor_finished(
+                binding.session_id,
+                db::models::execution_process::ExecutionProcessStatus::Completed,
+                true,
+            )
+        };
+        assert!(!finish().await.unwrap());
+        assert!(!legacy.exists());
+        let blocked = receipts.join("blocked");
+        let confirmed = receipts.join("confirmed");
+        if corrupt || missing_helper {
+            wait_for_file(&blocked).await;
+            let reason = fs::read_to_string(&blocked).unwrap();
+            assert!(reason.starts_with("Claude resume blocked:"), "{reason}");
+            assert!(reason.contains("Use Restart"), "{reason}");
+            assert!(!confirmed.exists());
+            assert_eq!(fs::read(&starts_path).unwrap(), before);
+            let shell_proof = cwd.join("interactive");
+            assert!(
+                Command::new("tmux")
+                    .args(["-L", socket, "send-keys", "-t", &session_name])
+                    .arg(format!("printf shell > '{}'", shell_proof.display()))
+                    .arg("Enter")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            wait_for_file(&shell_proof).await;
+            assert!(!finish().await.unwrap());
+            assert!(!ready.exists());
+            let active = SessionQueuedMessage::find_active(pool, binding.session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(active.prompt, "keep queued");
+            assert_eq!(fs::read(&starts_path).unwrap(), before);
+            if corrupt {
+                fs::remove_file(transcript.with_extension("jsonl.zst")).unwrap();
+                fs::remove_file(transcript.with_extension("jsonl.zst.meta")).unwrap();
+                fs::write(&transcript, "fixture transcript\n").unwrap();
+                fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/api/workspaces/{workspace}/cli/restart"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let current = CliPaneBinding::find_active_for_workspace(pool, workspace)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(current.id, binding.id);
+            assert!(
+                CliPaneBinding::find_by_id(pool, binding.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .released_at
+                    .is_some()
+            );
+        } else {
+            wait_for_file(&confirmed).await;
+            assert!(transcript.exists());
+        }
+        assert_guarded_child(workspace, &native).await;
+        assert!(matches!(lock(), Err(RestoreError::Busy { .. })));
+        assert!(!legacy.exists());
+        local_deployment::pty::kill_cli_tmux_session(workspace, "test:queued_resume").await;
+        pty.close_session(client).await.unwrap();
+    }
 }
 
 struct DetachedGrandchild(PathBuf);

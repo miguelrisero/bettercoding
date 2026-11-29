@@ -103,7 +103,22 @@ pub trait CliPasteTransport: Send + Sync {
     async fn paste_and_submit(&self, workspace_id: Uuid, program: &str, text: &str) -> bool;
     async fn pane_alive(&self, workspace_id: Uuid) -> AnyhowResult<bool>;
     async fn agent_running(&self, workspace_id: Uuid) -> Option<bool>;
-    async fn signal_resume_ready(&self, workspace_id: Uuid, sid: &str) -> AnyhowResult<()>;
+    async fn signal_resume_ready(
+        &self,
+        workspace_id: Uuid,
+        sid: &str,
+        attempt: Uuid,
+    ) -> AnyhowResult<()>;
+    fn resume_state(&self, _binding: &CliPaneBinding) -> AnyhowResult<Option<QueuedResumeState>> {
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedResumeState {
+    Pending,
+    Blocked,
+    Confirmed,
 }
 
 /// Deployment-owned executor bridge. The trait lives in services so
@@ -327,8 +342,25 @@ impl CliCollabService {
         if !report.pane_session_exists {
             return WriterLease::Free;
         }
+        let resume_state = match binding
+            .as_ref()
+            .map(|binding| self.transport.resume_state(binding))
+            .transpose()
+        {
+            Ok(state) => state.flatten(),
+            Err(_) => return WriterLease::Busy,
+        };
+        if matches!(
+            resume_state,
+            Some(QueuedResumeState::Blocked | QueuedResumeState::Pending)
+        ) {
+            return WriterLease::CliAmbiguous;
+        }
         match report.agent_running {
             None => return WriterLease::Busy,
+            Some(false) if resume_state == Some(QueuedResumeState::Confirmed) => {
+                return WriterLease::Free;
+            }
             Some(false) => {
                 let handoff_pending = match binding.as_ref() {
                     Some(binding) => self
@@ -941,8 +973,7 @@ impl CliCollabService {
                 .hold_or_resume_bound_pane_locked(&session, binding)
                 .await?
         {
-            // Give the 1 s bootstrap poll a chance to exec the resumed TUI;
-            // the durable queue remains untouched during this transition.
+            // Keep the prompt in the queue until the pane finishes the handoff.
             self.notify.notify_one();
             return Ok(false);
         }
@@ -997,6 +1028,19 @@ impl CliCollabService {
                 .remove(&binding.id);
             return Ok(false);
         }
+        let resume_state =
+            self.transport
+                .resume_state(&binding)
+                .map_err(|source| CliCollabError::Transport {
+                    workspace_id: session.workspace_id,
+                    source,
+                })?;
+        if matches!(
+            resume_state,
+            Some(QueuedResumeState::Blocked | QueuedResumeState::Pending)
+        ) {
+            return Ok(true);
+        }
         match self.transport.agent_running(session.workspace_id).await {
             Some(true) => {
                 self.resume_signaled_bindings
@@ -1048,7 +1092,7 @@ impl CliCollabService {
             return Ok(true);
         }
 
-        self.signal_resume_ready_with_retry(session.workspace_id, &sid)
+        self.signal_resume_ready_with_retry(session.workspace_id, &sid, binding.id)
             .await?;
         self.resume_signaled_bindings
             .lock()
@@ -1068,10 +1112,15 @@ impl CliCollabService {
         &self,
         workspace_id: Uuid,
         sid: &str,
+        attempt_id: Uuid,
     ) -> Result<(), CliCollabError> {
         let mut last_error = None;
         for attempt in 1..=RESUME_SIGNAL_ATTEMPTS {
-            match self.transport.signal_resume_ready(workspace_id, sid).await {
+            match self
+                .transport
+                .signal_resume_ready(workspace_id, sid, attempt_id)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     tracing::warn!(
@@ -1571,7 +1620,12 @@ mod tests {
             Some(true)
         }
 
-        async fn signal_resume_ready(&self, _workspace_id: Uuid, _sid: &str) -> AnyhowResult<()> {
+        async fn signal_resume_ready(
+            &self,
+            _workspace_id: Uuid,
+            _sid: &str,
+            _attempt: Uuid,
+        ) -> AnyhowResult<()> {
             Ok(())
         }
     }
@@ -1613,7 +1667,12 @@ mod tests {
             Some(true)
         }
 
-        async fn signal_resume_ready(&self, _workspace_id: Uuid, _sid: &str) -> AnyhowResult<()> {
+        async fn signal_resume_ready(
+            &self,
+            _workspace_id: Uuid,
+            _sid: &str,
+            _attempt: Uuid,
+        ) -> AnyhowResult<()> {
             Ok(())
         }
     }
@@ -1643,7 +1702,12 @@ mod tests {
             Some(true)
         }
 
-        async fn signal_resume_ready(&self, _workspace_id: Uuid, _sid: &str) -> AnyhowResult<()> {
+        async fn signal_resume_ready(
+            &self,
+            _workspace_id: Uuid,
+            _sid: &str,
+            _attempt: Uuid,
+        ) -> AnyhowResult<()> {
             Ok(())
         }
     }
@@ -1672,7 +1736,12 @@ mod tests {
             Some(false)
         }
 
-        async fn signal_resume_ready(&self, workspace_id: Uuid, sid: &str) -> AnyhowResult<()> {
+        async fn signal_resume_ready(
+            &self,
+            workspace_id: Uuid,
+            sid: &str,
+            _attempt: Uuid,
+        ) -> AnyhowResult<()> {
             let mut state = self.state.lock().unwrap();
             state.signals.push((workspace_id, sid.to_string()));
             if state.failures_remaining > 0 {
@@ -1680,6 +1749,34 @@ mod tests {
                 anyhow::bail!("intentional resume signal failure");
             }
             Ok(())
+        }
+    }
+
+    struct BlockedResumeTransport(Uuid);
+
+    #[async_trait]
+    impl CliPasteTransport for BlockedResumeTransport {
+        async fn paste_and_submit(&self, _: Uuid, _: &str, _: &str) -> bool {
+            panic!("a blocked pane must receive no prompt")
+        }
+
+        async fn pane_alive(&self, _: Uuid) -> AnyhowResult<bool> {
+            Ok(true)
+        }
+
+        async fn agent_running(&self, _: Uuid) -> Option<bool> {
+            Some(false)
+        }
+
+        async fn signal_resume_ready(&self, _: Uuid, _: &str, _: Uuid) -> AnyhowResult<()> {
+            panic!("a blocked binding must receive no signal")
+        }
+
+        fn resume_state(
+            &self,
+            binding: &CliPaneBinding,
+        ) -> AnyhowResult<Option<QueuedResumeState>> {
+            Ok((binding.id == self.0).then_some(QueuedResumeState::Blocked))
         }
     }
 
@@ -1729,6 +1826,36 @@ mod tests {
                 state.retry_contexts.push(retry.cloned());
                 state.reservation_seen = reservation_seen;
             }
+            Ok(create_running_executor(&self.db, session.id, prompt).await)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct LockCheckingDispatcher {
+        db: DBService,
+        home: PathBuf,
+        sid: String,
+        uid: u32,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_trait]
+    impl CliExecutorDispatcher for LockCheckingDispatcher {
+        async fn dispatch(
+            &self,
+            session: &Session,
+            prompt: &str,
+            _: &ExecutorConfig,
+            _: Option<&RetryDispatchContext>,
+        ) -> AnyhowResult<ExecutionProcess> {
+            let _lock = utils::claude_transcript_restore::ConversationLock::acquire(
+                &self.home,
+                Some(&self.home),
+                &self.home,
+                &self.sid,
+                self.uid,
+            )
+            .expect("the follow-up must acquire the conversation lock on its first attempt");
             Ok(create_running_executor(&self.db, session.id, prompt).await)
         }
     }
@@ -2506,6 +2633,130 @@ mod tests {
         assert_eq!(
             transport_state.lock().unwrap().signals,
             vec![(workspace.id, sid.to_string()); RESUME_SIGNAL_ATTEMPTS as usize]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn finish_hook_follow_up_takes_released_lock_on_first_attempt() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        use utils::claude_transcript_restore::ConversationLock;
+
+        let (db, _, session) = fixture().await;
+        let temp = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")).unwrap();
+        let home = temp.path().to_path_buf();
+        let projects = home.join("projects");
+        std::fs::create_dir(&projects).unwrap();
+        std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::fs::metadata(&home).unwrap().uid();
+        let sid = Uuid::new_v4().to_string();
+        let executor_lock =
+            ConversationLock::acquire(&home, Some(&home), &home, &sid, uid).unwrap();
+        let finished = create_running_executor(&db, session.id, "first turn").await;
+        let serialized = serde_json::to_string(&executor_config()).unwrap();
+        SessionQueuedMessage::store(
+            &db.pool,
+            session.id,
+            "follow-up",
+            Some(&serialized),
+            QueuedMessageSource::Ui,
+            false,
+        )
+        .await
+        .unwrap();
+        let (service, _) = service_with_components(
+            db.clone(),
+            report(false, Some(false), SidEvidence::Unknown),
+            Arc::new(FakeTransport),
+            Arc::new(LockCheckingDispatcher {
+                db: db.clone(),
+                home,
+                sid,
+                uid,
+            }),
+        );
+        // Slice 6 must release the real executor lock before this completion write.
+        drop(executor_lock);
+        ExecutionProcess::update_completion(
+            &db.pool,
+            finished.id,
+            ExecutionProcessStatus::Completed,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        assert!(
+            service
+                .on_executor_finished(session.id, ExecutionProcessStatus::Completed, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            SessionQueuedMessage::find_active(&db.pool, session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn blocked_resume_binding_holds_queue_until_release() {
+        let (db, workspace, session) = fixture().await;
+        let sid = "22222222-2222-4222-8222-222222222222";
+        let binding = bind_confirmed_cli(&db, &workspace, &session, sid).await;
+        let (service, probe) = service_with_components(
+            db.clone(),
+            report(true, Some(false), SidEvidence::Unknown),
+            Arc::new(BlockedResumeTransport(binding.id)),
+            Arc::new(NeverDispatcher),
+        );
+        let serialized = serde_json::to_string(&executor_config()).unwrap();
+        SessionQueuedMessage::store(
+            &db.pool,
+            session.id,
+            "keep queued",
+            Some(&serialized),
+            QueuedMessageSource::Ui,
+            false,
+        )
+        .await
+        .unwrap();
+        // Use a fresh service: the durable marker must work without an in-memory signal.
+        assert!(!service.drain_session(session.id).await.unwrap());
+        assert!(
+            !service
+                .on_executor_finished(session.id, ExecutionProcessStatus::Completed, true)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            service.derive_lease(&session).await,
+            WriterLease::CliAmbiguous
+        );
+        assert_eq!(
+            SessionQueuedMessage::find_active(&db.pool, session.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .prompt,
+            "keep queued"
+        );
+        assert!(CliPaneBinding::release(&db.pool, binding.id).await.unwrap());
+        *probe.0.lock().unwrap() =
+            report(true, Some(true), SidEvidence::ConfirmedResume(sid.into()));
+        assert!(!service.drain_session(session.id).await.unwrap());
+        assert_eq!(
+            service.derive_lease(&session).await,
+            WriterLease::CliAmbiguous
+        );
+        bind_confirmed_cli(&db, &workspace, &session, sid).await;
+        assert_eq!(
+            service.derive_lease(&session).await,
+            WriterLease::Cli {
+                claude_session_id: Some(sid.into()),
+                program: "claude".into()
+            }
         );
     }
 

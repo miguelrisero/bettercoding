@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use services::services::cli_collab::CliPasteTransport;
+use db::models::cli_pane_binding::CliPaneBinding;
+use services::services::cli_collab::{CliPasteTransport, QueuedResumeState};
 use uuid::Uuid;
 
 use crate::pty;
@@ -37,7 +38,30 @@ impl CliPasteTransport for LocalCliPasteTransport {
             .map(|program| program.is_some())
     }
 
-    async fn signal_resume_ready(&self, workspace_id: Uuid, sid: &str) -> anyhow::Result<()> {
-        Ok(pty::write_cli_resume_ready_file(workspace_id, sid)?)
+    async fn signal_resume_ready(
+        &self,
+        workspace_id: Uuid,
+        sid: &str,
+        attempt: Uuid,
+    ) -> anyhow::Result<()> {
+        Ok(pty::write_cli_resume_ready_file(
+            workspace_id,
+            sid,
+            attempt,
+        )?)
+    }
+
+    fn resume_state(&self, binding: &CliPaneBinding) -> anyhow::Result<Option<QueuedResumeState>> {
+        let path = pty::cli_resume_ready_file_path(binding.workspace_id);
+        let directory = pty::queued_resume_directory(&path, binding.id);
+        Ok(if directory.join("blocked").try_exists()? {
+            Some(QueuedResumeState::Blocked)
+        } else if directory.join("confirmed").try_exists()? {
+            Some(QueuedResumeState::Confirmed)
+        } else if directory.join("gate").try_exists()? {
+            Some(QueuedResumeState::Pending)
+        } else {
+            None
+        })
     }
 }
