@@ -91,9 +91,16 @@ pub struct NativeImportContext {
     /// foreign writer. A Codex thread is imported in full when a pane first
     /// links it, and its earlier turns say nothing about who writes now.
     pub foreign_since: Option<DateTime<Utc>>,
-    /// Exclusive end of the verified prefix during a Claude replacement import.
-    /// `Some(0)` means the replacement has no verified records.
-    pub replay_prefix_end: Option<i64>,
+    /// Verification applies only during a Claude replacement import.
+    pub replay_prefix: Option<VerifiedReplayPrefix>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifiedReplayPrefix {
+    /// Exclusive end of the exact record matches.
+    pub exact_end: i64,
+    /// Exclusive end of the matches that exclude record identity fields.
+    pub prompt_end: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -381,9 +388,13 @@ impl CliNativeRecord {
         let mut result = ImportBatchResult::default();
 
         for record in records {
-            let linked_to_execution = if context
-                .replay_prefix_end
-                .is_none_or(|end| record.line_seq < end)
+            let exact_replay = context
+                .replay_prefix
+                .is_some_and(|prefix| record.line_seq < prefix.exact_end);
+            let can_match_prompt = context
+                .replay_prefix
+                .is_none_or(|prefix| record.line_seq < prefix.prompt_end);
+            let linked_to_execution = if (context.replay_prefix.is_none() || exact_replay)
                 && let Some(native_uuid) = record.uuid.as_deref()
             {
                 sqlx::query_scalar!(
@@ -399,7 +410,8 @@ impl CliNativeRecord {
                 false
             };
 
-            let bound_turn_id = if record.kind == "user" && !linked_to_execution {
+            let bound_turn_id = if can_match_prompt && record.kind == "user" && !linked_to_execution
+            {
                 match (record.user_prompt.as_deref(), session_id) {
                     (Some(prompt), Some(session_id)) => {
                         // Prompt equality is only a backfill bridge for an app
@@ -550,9 +562,7 @@ impl CliNativeRecord {
                 .execute(&mut **tx)
                 .await?;
             } else if context.app_pane_absent
-                && context
-                    .replay_prefix_end
-                    .is_none_or(|end| record.line_seq >= end)
+                && !exact_replay
                 && record.kind == "user"
                 && context.foreign_since.is_none_or(|since| {
                     record.recorded_at.is_some_and(|recorded| recorded >= since)

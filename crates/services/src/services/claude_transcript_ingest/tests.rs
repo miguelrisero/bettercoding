@@ -2471,6 +2471,7 @@ async fn staged_truncation_keeps_old_generation_until_replacement_batch_commits(
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn rescan_purge_frees_prompt_binding_for_rewritten_record() {
     let temp = TempDir::new().unwrap();
@@ -2539,6 +2540,102 @@ async fn rescan_purge_frees_prompt_binding_for_rewritten_record() {
         service.snapshot(session.id).await.unwrap().entries[0].origin,
         NativeFeedOrigin::App
     );
+}
+
+#[tokio::test]
+async fn changed_attachment_with_same_uuid_and_prompt_sets_the_ingest_marker() {
+    use db::models::execution_process::ExecutionProcessStatus;
+
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let temp = tempfile::tempdir_in(scratch).unwrap();
+    let workspace_root = temp.path().join("worktree");
+    let projects_dir = temp.path().join("projects");
+    fs::create_dir_all(&workspace_root).unwrap();
+    let db = test_db().await;
+    let (workspace, session) = create_workspace_and_session(&db, &workspace_root).await;
+    let sid = "34343434-3434-4434-8434-343434343434";
+    let process_id = create_coding_turn(&db, session.id, "rewrite prompt").await;
+    CodingAgentTurn::update_agent_session_id(&db.pool, process_id, sid)
+        .await
+        .unwrap();
+    let cwd = effective_cwd(&workspace, &session).unwrap();
+    let native_dir = store_dir(&projects_dir, &cwd);
+    fs::create_dir_all(&native_dir).unwrap();
+    let native_file = native_dir.join(format!("{sid}.jsonl"));
+    let recorded_at =
+        (Utc::now() + ChronoDuration::seconds(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let user_record = |image_data: &str| {
+        serde_json::json!({
+            "type": "user",
+            "sessionId": sid,
+            "uuid": "attachment-user",
+            "timestamp": recorded_at,
+            "message": {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "rewrite prompt" },
+                    { "type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": image_data
+                    } }
+                ]
+            }
+        })
+        .to_string()
+    };
+    fs::write(&native_file, format!("{}\n", user_record("AA=="))).unwrap();
+
+    let service = Arc::new(ClaudeTranscriptIngest::new(db.clone(), projects_dir));
+    service
+        .reconcile_registry(false, CancellationToken::new())
+        .await
+        .unwrap();
+    let old_row = CliNativeRecord::list_for_session(&db.pool, session.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(old_row.linked_execution_process_id, None);
+    assert_eq!(old_row.bound_turn_execution_process_id, Some(process_id));
+    assert_eq!(
+        ClaudeSessionLink::find(&db.pool, sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .foreign_writer_seen_at,
+        None
+    );
+    ExecutionProcess::update_completion(
+        &db.pool,
+        process_id,
+        ExecutionProcessStatus::Completed,
+        Some(0),
+    )
+    .await
+    .unwrap();
+
+    let replacement = user_record("AQ==");
+    fs::write(&native_file, format!("{replacement}\n")).unwrap();
+    service
+        .reconcile_registry(false, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let rows = CliNativeRecord::list_for_session(&db.pool, session.id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0].file_id, old_row.file_id);
+    assert_eq!(rows[0].uuid, old_row.uuid);
+    assert_eq!(rows[0].raw, replacement);
+    assert!(
+        ClaudeSessionLink::find(&db.pool, sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .foreign_writer_seen_at
+            .is_some()
+    );
+    assert_eq!(rows[0].bound_turn_execution_process_id, None);
 }
 
 #[tokio::test]

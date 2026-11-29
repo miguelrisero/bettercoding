@@ -33,7 +33,7 @@ use db::{
         cli_native_file::{CliNativeFile, RegisterCliNativeFile},
         cli_native_record::{
             CliNativeRecord, CliNativeRecordDisposition, ImportedCursor, NativeImportContext,
-            NewCliNativeRecord,
+            NewCliNativeRecord, VerifiedReplayPrefix,
         },
         cli_pane_binding::{CliPaneBinding, CliPaneBoundVia, is_codex_thread_id},
         session::Session,
@@ -1251,7 +1251,7 @@ impl ClaudeTranscriptIngest {
                 app_pane_absent: !(report.probe_failed
                     || report.pane_session_exists && report.agent_running == Some(true)),
                 foreign_since: is_codex.then_some(mutation.link.created_at),
-                replay_prefix_end: None,
+                replay_prefix: None,
             }
         } else {
             NativeImportContext::default()
@@ -1302,7 +1302,7 @@ impl ClaudeTranscriptIngest {
                 .await
                 .expect("the import semaphore is never closed");
             // The first replacement commit removes the rows needed for verification.
-            import_context.replay_prefix_end = Some(
+            import_context.replay_prefix = Some(
                 verify_replay_prefix(&self.db.pool, native_file.id, &mut reader, path, &metadata)
                     .await,
             );
@@ -1414,12 +1414,12 @@ impl ClaudeTranscriptIngest {
                     .expect("the import semaphore is never closed"),
             };
             if import_context
-                .replay_prefix_end
-                .is_some_and(|end| next_line_seq < end)
+                .replay_prefix
+                .is_some_and(|prefix| next_line_seq < prefix.prompt_end)
                 && !matches_replay_stamp(reader.get_ref(), path, &metadata)
             {
                 // A fresh read after a file change cannot reuse the comparison evidence.
-                import_context.replay_prefix_end = Some(0);
+                import_context.replay_prefix = Some(VerifiedReplayPrefix::default());
             }
             let imported = if activate_replacement {
                 let replacement =
@@ -2253,19 +2253,19 @@ async fn verify_replay_prefix(
     reader: &mut BufReader<File>,
     path: &Path,
     metadata: &Metadata,
-) -> i64 {
+) -> VerifiedReplayPrefix {
+    let mut verified = VerifiedReplayPrefix::default();
     if !matches_replay_stamp(reader.get_ref(), path, metadata) {
-        return 0;
+        return verified;
     }
 
     let mut stored = CliNativeRecord::stream_replay_lines(pool, file_id);
     let mut cursor_offset = 0;
-    let mut verified_end = 0;
     loop {
         let tail = match read_complete_line_batch(
             reader,
             cursor_offset,
-            verified_end,
+            verified.prompt_end,
             IMPORT_BATCH_LINE_LIMIT,
         ) {
             Ok(tail) => tail,
@@ -2274,29 +2274,46 @@ async fn verify_replay_prefix(
                 break;
             }
         };
-        let mut matched_end = verified_end;
+        let mut matched = verified;
         for line in &tail.lines {
-            match stored.try_next().await {
-                Ok(Some((seq, raw))) if seq == line.line_seq && raw == line.raw => {
-                    matched_end = seq + 1;
-                }
+            let raw = match stored.try_next().await {
+                Ok(Some((seq, raw))) if seq == line.line_seq => raw,
                 Ok(_) => break,
                 Err(error) => {
                     tracing::warn!(%error, path = %path.display(), "cannot verify native transcript replay prefix");
                     break;
                 }
+            };
+            if raw == line.raw {
+                if matched.exact_end == line.line_seq {
+                    matched.exact_end += 1;
+                }
+            } else if prompt_replay_digest(&raw)
+                .is_none_or(|digest| prompt_replay_digest(&line.raw) != Some(digest))
+            {
+                break;
             }
+            matched.prompt_end += 1;
         }
         if !matches_replay_stamp(reader.get_ref(), path, metadata) {
             break;
         }
-        verified_end = matched_end;
-        if verified_end != tail.next_line_seq || tail.lines.len() < IMPORT_BATCH_LINE_LIMIT {
+        verified = matched;
+        if verified.prompt_end != tail.next_line_seq || tail.lines.len() < IMPORT_BATCH_LINE_LIMIT {
             break;
         }
         cursor_offset = tail.cursor_offset;
     }
-    verified_end
+    verified
+}
+
+fn prompt_replay_digest(raw: &str) -> Option<String> {
+    let mut record: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let fields = record.as_object_mut()?;
+    fields.remove("uuid");
+    fields.remove("parentUuid");
+    record.sort_all_objects();
+    Some(hash_bytes(&serde_json::to_vec(&record).ok()?))
 }
 
 fn matches_replay_stamp(file: &File, path: &Path, metadata: &Metadata) -> bool {
