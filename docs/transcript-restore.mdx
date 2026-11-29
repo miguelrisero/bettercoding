@@ -111,6 +111,9 @@ Keep live compression disabled until it has separate owner approval.
 <Warning>
   Keep the merged build off the live `:4111` server until all three transcript checks pass.
   Exclude live data and the live `:4111` server from the checks.
+  Attach only a source repository that you initialise or clone for the check.
+  Require an unshared Git directory and zero object alternates.
+  Keep live checkouts outside the test stack.
   Obtain separate owner approval for host installation.
   Obtain separate owner approval for compression.
 </Warning>
@@ -140,10 +143,19 @@ Start the server with a clean environment that includes these values.
 | `BACKEND_PORT` | Free loopback port distinct from `:4111` | `crates/server/src/main.rs:118–130` |
 | `PREVIEW_PROXY_PORT` | Different free loopback port distinct from `:4111` | `crates/server/src/main.rs:132–142` |
 
+Create a disposable source repository with `git init` or a fresh clone made for the check.
+Verify that the repository has its own Git directory and no object alternates.
+Attach only this repository to the test stack.
+Keep live checkouts outside the test stack.
+
+`BC_WORKTREE_BASE` selects the checkout location (`crates/worktree-manager/src/worktree_manager.rs:567–570`).
+Workspace setup creates the branch in the attached source repository (`crates/worktree-manager/src/worktree_manager.rs:78–101`).
+
 ### Transcript checks
 
 <Steps>
   <Step title="Assign the transcript">
+    Create the test workspace from the disposable source repository.
     Encode the effective working directory of the test session as `<encoded cwd>`.
     Keep ASCII letters, digits, and hyphens in the encoded directory name.
     Replace each other character with a hyphen.
@@ -163,21 +175,25 @@ Start the server with a clean environment that includes these values.
     Name the executable test wrapper `claude`.
     Put its directory first on `PATH` in the private tmux server's environment.
     Ensure that the test pane's shell keeps that `PATH` for launch.
+    Disable external tools in the private Claude configuration before you launch the pane.
     Use a fresh launch record for each resume attempt.
+
+    A private symlink named `claude` can point to the real binary from a directory separate from the wrapper.
 
     ```text
     Record wrapper entry.
     Compare the restored UID, GID, mode, and nanosecond modification time with the recorded values.
     Compare the restored file's SHA-256 with the recorded digest.
+    Verify that the supplied arguments end with --resume <id> for the assigned transcript.
     Exit with a non-zero status if any check fails.
-    Add the options that disable external tools before the final --resume UUID pair.
+    Keep every argument unchanged, with --resume <id> last.
     Record the Claude launch attempt.
-    Exec the real Claude binary by absolute path with the resulting arguments.
+    Exec the real Claude binary through an absolute path whose final component is claude.
     ```
 
     The pane helper restores the transcript before launch (`crates/local-deployment/src/pty.rs:1178–1187`).
     The helper launches `claude` by name (`crates/local-deployment/src/pty.rs:1461–1472`).
-    The helper checks the final resume arguments (`crates/local-deployment/src/pty.rs:1644–1653`).
+    The helper checks the process name `claude` and the final `--resume <id>` pair (`crates/local-deployment/src/pty.rs:1644–1653`).
   </Step>
   <Step title="Resume in the pane and verify one turn">
     Open the Claude pane for the assigned session.
