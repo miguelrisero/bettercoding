@@ -156,7 +156,6 @@ describe('Input file link boundary', () => {
     `${origin}${route}folder/%2e%2e/report.html`,
     `${origin}${route}a%2fb.html`,
     `${origin}${route}a%5cb.html`,
-    `${origin}${route}%252e%252e/report.html`,
     `https://user:secret@app.test${route}report.html`,
     `https://@app.test${route}report.html`,
     `${origin}${route}report.html?x=1`,
@@ -178,6 +177,15 @@ describe('Input file link boundary', () => {
     expect(inputFileLinkUrl(source, 'w', null, origin)).toBe(source);
     expect(inputFileLinkUrl(`${source}a`, 'w', null, origin)).toBeNull();
   });
+
+  it.each(['Q1%23draft.html', 'a%3Fb.html', '100%25.html'])(
+    'keeps encoded filename characters in %s',
+    (file) => {
+      expect(
+        inputFileLinkUrl(`https://files.test${route}${file}`, 'w', null, origin)
+      ).toBe(`${origin}${route}${file}`);
+    }
+  );
 });
 
 // Execute the exact trusted script appended by the backend. DOM stand-ins keep
@@ -255,15 +263,15 @@ function runtime(blocks: string[], source = '') {
 
 describe('trusted Input rich content runtime', () => {
   it.each([
-    ['click', 0],
-    ['auxclick', 1],
-  ])('requests a file link on %s with button %i', (type, button) => {
+    ['click', 0, route],
+    ['auxclick', 1, '/api/host/h/workspaces/w/files/preview/'],
+  ])('opens a preview on %s with button %i at %s', (type, button, prefix) => {
     const page = runtime([]);
     page.listeners.message({
       source: page.parent,
-      data: { ...page.init, open_file_links: true },
+      data: { ...page.init, preview_prefixes: [prefix] },
     });
-    const url = `${origin}${route}report.html`;
+    const url = `${origin}${prefix}Q1%23draft%3F100%25.html`;
     let prevented = false;
     page.listeners[type]({
       type,
@@ -290,13 +298,21 @@ describe('trusted Input rich content runtime', () => {
   it.each([
     [false, `${origin}${route}report.html`],
     [true, `${origin}/plain.html`],
+    [true, `${origin}/api/workspaces/other/files/preview/report.html`],
+    [true, `${origin}${route}a%2Fb.html`],
+    [true, `${origin}${route}a%5Cb.html`],
+    [true, `${origin}${route}folder/%2e%2e/report.html`],
+    [true, `${origin}${route}folder//report.html`],
+    [true, `${origin}${route}a%00b.html`],
+    [true, `${origin}${route}report.html#`],
+    [true, `${origin}${route}report.html?`],
   ])(
-    'leaves the default click intact with open_file_links=%s for %s',
+    'leaves the default click intact with file links enabled: %s for %s',
     (enabled, url) => {
       const page = runtime([]);
       page.listeners.message({
         source: page.parent,
-        data: { ...page.init, open_file_links: enabled },
+        data: { ...page.init, preview_prefixes: enabled ? [route] : [] },
       });
       page.listeners.click({
         isTrusted: true,

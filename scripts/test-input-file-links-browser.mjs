@@ -181,6 +181,7 @@ try {
     try {
       for (const [name, viewport] of cases) {
         const observed = await verify(browser, viewport, false);
+        if (engine === chromium) assert.equal(observed, 'direct');
         const blocked = await verify(browser, viewport, true);
         console.log(`${engine.name()} ${name}: ${observed}; forced block: ${blocked}`);
       }

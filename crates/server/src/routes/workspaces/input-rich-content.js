@@ -3,17 +3,44 @@
   let config;
   let images = [];
   function openFileLink(event) {
-    if (!config?.open_file_links || !event.isTrusted) return;
+    if (!config?.preview_prefixes?.length || !event.isTrusted) return;
     if (event.button !== (event.type === "auxclick" ? 1 : 0)) return;
     const href = event.target?.closest?.("a[href]")?.getAttribute("href");
-    if (!href || !/^(https?:\/\/|\/api\/)/i.test(href)) return;
+    if (!href || href.length > 8192 || !/^(https?:\/\/|\/api\/)/i.test(href)) return;
     let url;
     try {
-      url = new URL(href, document.baseURI);
+      url = href.startsWith("/") ? new URL(document.baseURI).origin + href : href;
+      if (url.length > 8192) return;
+      // Match inputFileLinkUrl before cancelling the browser's default action.
+      const match = /^https?:\/\/[^/@\\\s?#]+(\/[^\\?#]*)$/i.exec(url);
+      if (
+        !match ||
+        Array.from(url).some((character) => character.charCodeAt(0) < 32)
+      )
+        return;
+      const path = match[1];
+      const prefix = config.preview_prefixes.find((candidate) =>
+        path.startsWith(candidate),
+      );
+      if (!prefix) return;
+      const parts = path.slice(prefix.length).split("/").map(decodeURIComponent);
+      if (
+        parts.some(
+          (part) =>
+            !part ||
+            part === "." ||
+            part === ".." ||
+            /[\\/]/.test(part) ||
+            Array.from(part).some((character) => character.charCodeAt(0) < 32),
+        )
+      )
+        return;
+      new URL(url);
+      // The parent re-encodes the segments and rejects invalid Unicode.
+      encodeURI(path);
     } catch {
       return;
     }
-    if (!/^\/api\/(?:host\/[^/]+\/)?workspaces\/[^/]+\/files\/preview\//.test(url.pathname)) return;
     event.preventDefault();
     parent.postMessage(
       {
@@ -23,7 +50,7 @@
         input_id: config.input_id,
         version: config.version,
         // Keep the raw path so the parent can detect segments URL parsing removes.
-        url: href.startsWith("/") ? url.origin + href : href,
+        url,
       },
       "*",
     );

@@ -2,7 +2,7 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     extract::{
-        Path, Request, State,
+        OriginalUri, Path, Request, State,
         ws::{WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
     http::{StatusCode, Uri},
@@ -24,12 +24,13 @@ pub(super) fn router() -> Router<DeploymentImpl> {
 
 async fn proxy_host_request(
     State(deployment): State<DeploymentImpl>,
-    Path((host_id, tail)): Path<(Uuid, String)>,
+    Path((host_id, _)): Path<(Uuid, String)>,
+    OriginalUri(original_uri): OriginalUri,
     ws_upgrade: MaybeWsUpgrade,
     mut request: Request,
 ) -> Result<Response, ApiError> {
-    let query = request.uri().query().map(str::to_owned);
-    let upstream_uri = upstream_api_uri(&tail, query.as_deref())?;
+    // The nested request URI has already lost its /api prefix.
+    let upstream_uri = upstream_api_uri(&original_uri)?;
     *request.uri_mut() = upstream_uri;
 
     match ws_upgrade {
@@ -104,11 +105,15 @@ async fn forward_ws(
 }
 
 #[allow(clippy::result_large_err)]
-fn upstream_api_uri(tail: &str, query: Option<&str>) -> Result<Uri, ApiError> {
-    let mut uri = String::from("/api/");
-    uri.push_str(tail);
+fn upstream_api_uri(original_uri: &Uri) -> Result<Uri, ApiError> {
+    let (_, tail) = original_uri
+        .path()
+        .strip_prefix("/api/host/")
+        .and_then(|path| path.split_once('/'))
+        .ok_or_else(|| ApiError::BadRequest("Invalid rewritten relay path".to_string()))?;
+    let mut uri = format!("/api/{tail}");
 
-    if let Some(query) = query {
+    if let Some(query) = original_uri.query() {
         uri.push('?');
         uri.push_str(query);
     }
@@ -134,4 +139,20 @@ fn relay_http_response(response: ProxiedResponse) -> Response {
             )
                 .into_response()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upstream_api_uri;
+
+    #[test]
+    fn upstream_uri_preserves_encoded_file_names_and_query() {
+        let uri = "/api/host/00000000-0000-4000-8000-000000000001/workspaces/00000000-0000-4000-8000-000000000002/files/preview/a%20report%23draft.html?view=a%23b"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            upstream_api_uri(&uri).unwrap().to_string(),
+            "/api/workspaces/00000000-0000-4000-8000-000000000002/files/preview/a%20report%23draft.html?view=a%23b"
+        );
+    }
 }

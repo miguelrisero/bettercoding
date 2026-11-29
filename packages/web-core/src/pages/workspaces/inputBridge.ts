@@ -1,5 +1,6 @@
 import type { InputAnswer, InputContract } from 'shared/types';
 import mermaidSource from 'mermaid/dist/mermaid.min.js?raw';
+import { inputPreviewPrefixes } from './inputRichContent';
 
 export type InputBridge = {
   id: string;
@@ -82,11 +83,13 @@ export function inputEmbeddingDocument(
   const url = new URL(contentUrl, window.location.href);
   if (!['http:', 'https:'].includes(url.protocol))
     throw new Error('Invalid Input content URL');
-  const path =
-    /^\/api\/(?:host\/[^/]+\/)?workspaces\/[^/]+\/inputs\/[^/]+\/versions\/\d+\/content$/;
+  const local =
+    /^\/api\/(?:host\/([^/]+)\/)?workspaces\/([^/]+)\/inputs\/[^/]+\/versions\/\d+\/content$/.exec(
+      url.pathname
+    );
   const relayPath =
     /^\/v1\/relay\/h\/[^/]+\/s\/[^/]+\/api\/workspaces\/[^/]+\/inputs\/[^/]+\/versions\/\d+\/content$/;
-  if (!path.test(url.pathname) && !relayPath.test(url.pathname))
+  if (!local && !relayPath.test(url.pathname))
     throw new Error('Invalid Input content route');
   const nonce = crypto.randomUUID();
   const config = JSON.stringify({
@@ -95,7 +98,7 @@ export function inputEmbeddingDocument(
     version: bridge.version,
     bridge_id: bridge.id,
     content_hash: contentHash,
-    open_file_links: path.test(url.pathname),
+    preview_prefixes: local ? inputPreviewPrefixes(local[2], local[1]) : [],
     mermaid_source: mermaidSource,
   }).replace(/</g, '\\u003c');
   const frameSource = `${url.origin}${url.pathname}`;
@@ -107,7 +110,7 @@ let loads=0, valid=true;
 frame.addEventListener('load',()=>{
   loads++;
   if(loads>1){ valid=false; parent.postMessage({type:'bc.input.navigated',bridge_id:config.bridge_id},'*'); frame.remove(); return; }
-  frame.contentWindow.postMessage({type:'bc.input.init',protocol:1,input_id:config.input_id,version:config.version,content_hash:config.content_hash,bridge_id:config.bridge_id,open_file_links:config.open_file_links,mermaid_source:config.mermaid_source},'*');
+  frame.contentWindow.postMessage({type:'bc.input.init',protocol:1,input_id:config.input_id,version:config.version,content_hash:config.content_hash,bridge_id:config.bridge_id,preview_prefixes:config.preview_prefixes,mermaid_source:config.mermaid_source},'*');
   parent.postMessage({type:'bc.input.loaded',bridge_id:config.bridge_id},'*');
 });
 window.addEventListener('message',event=>{
@@ -116,7 +119,12 @@ window.addEventListener('message',event=>{
   if(!d || d.protocol!==1 || d.bridge_id!==config.bridge_id || d.input_id!==config.input_id || d.version!==config.version) return;
   if(event.source===parent && d.type==='bc.input.image') { frame.contentWindow.postMessage(d,'*'); return; }
   if(event.source!==frame.contentWindow) return;
-  if(d.type!=='bc.input.propose' && d.type!=='bc.input.image.request' && !(config.open_file_links && d.type==='bc.input.open')) return;
+  if(d.type==='bc.input.open') {
+    if(!config.preview_prefixes.length || typeof d.url!=='string' || d.url.length>8192) return;
+    parent.postMessage({type:d.type,protocol:1,bridge_id:config.bridge_id,input_id:config.input_id,version:config.version,url:d.url},'*');
+    return;
+  }
+  if(d.type!=='bc.input.propose' && d.type!=='bc.input.image.request') return;
   try{if(JSON.stringify(d).length>262144)return;}catch{return;}
   parent.postMessage(d,'*');
 });

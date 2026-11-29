@@ -120,11 +120,21 @@ describe('Input proposal bridge', () => {
     ).toBe(true);
   });
   it.each([
-    ['/api/workspaces/w/inputs/i/versions/1/content', true],
-    ['/v1/relay/h/h/s/s/api/workspaces/w/inputs/i/versions/1/content', false],
+    [
+      '/api/workspaces/w/inputs/i/versions/1/content',
+      ['/api/workspaces/w/files/preview/'],
+    ],
+    [
+      '/api/host/h/workspaces/w/inputs/i/versions/1/content',
+      [
+        '/api/workspaces/w/files/preview/',
+        '/api/host/h/workspaces/w/files/preview/',
+      ],
+    ],
+    ['/v1/relay/h/h/s/s/api/workspaces/w/inputs/i/versions/1/content', []],
   ])(
-    'relays Input messages for %s with file links enabled: %s',
-    (route, fileLinks) => {
+    'relays Input messages for %s with preview prefixes %j',
+    (route, previewPrefixes) => {
       vi.stubGlobal('window', {
         location: { href: 'https://app.test/workspaces/w' },
       });
@@ -170,7 +180,7 @@ describe('Input proposal bridge', () => {
         bridge_id: 'bridge',
         input_id: 'input',
         version: 1,
-        open_file_links: fileLinks,
+        preview_prefixes: previewPrefixes,
       });
       expect((sent[0] as { mermaid_source?: string }).mermaid_source).toContain(
         'globalThis["mermaid"]'
@@ -201,15 +211,21 @@ describe('Input proposal bridge', () => {
         url: 'https://example.test/api/workspaces/w/files/preview/a.html',
       };
       const beforeOpen = sent.length;
-      listeners.message({ source: child, data: open });
-      expect(sent.slice(beforeOpen)).toEqual(fileLinks ? [open] : []);
+      listeners.message({
+        source: child,
+        data: { ...open, extra: new ArrayBuffer(16) },
+      });
+      expect(sent.slice(beforeOpen)).toEqual(
+        previewPrefixes.length ? [open] : []
+      );
       const count = sent.length;
       for (const data of [
         { ...open, protocol: 2 },
         { ...open, bridge_id: 'old' },
         { ...open, input_id: 'other' },
         { ...open, version: 2 },
-        { ...open, url: 'a'.repeat(262144) },
+        { ...open, url: 1 },
+        { ...open, url: 'a'.repeat(8193) },
       ])
         listeners.message({ source: child, data });
       listeners.message({ source: parent, data: open });

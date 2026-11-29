@@ -75,7 +75,7 @@ export function inputImagePath(
   );
 }
 
-function safeFileSegments(path: string): string[] | null {
+function safeFileSegments(path: string, preview = false): string[] | null {
   try {
     const parts = path.split('/').map(decodeURIComponent);
     return parts.some(
@@ -83,7 +83,7 @@ function safeFileSegments(path: string): string[] | null {
         !part ||
         part === '.' ||
         part === '..' ||
-        /[%\\/?#]/.test(part) ||
+        (preview ? /[\\/]/ : /[%\\/?#]/).test(part) ||
         Array.from(part).some((character) => character.charCodeAt(0) < 32)
     )
       ? null
@@ -91,6 +91,14 @@ function safeFileSegments(path: string): string[] | null {
   } catch {
     return null;
   }
+}
+
+export function inputPreviewPrefixes(
+  workspaceId: string,
+  hostId: string | null = null
+): [string, string?] {
+  const root = `/api/workspaces/${workspaceId}/files/preview/`;
+  return hostId ? [root, `/api/host/${hostId}${root.slice(4)}`] : [root];
 }
 
 export function inputFileLinkUrl(
@@ -107,16 +115,18 @@ export function inputFileLinkUrl(
     Array.from(source).some((character) => character.charCodeAt(0) < 32)
   )
     return null;
-  const root = `/api/workspaces/${workspaceId}/files/preview/`;
-  const relayRoot = hostId ? `/api/host/${hostId}${root.slice(4)}` : root;
+  const [root, relayRoot] = inputPreviewPrefixes(workspaceId, hostId);
   const path = match[1];
-  const prefix = path.startsWith(relayRoot) ? relayRoot : root;
+  const prefix = relayRoot && path.startsWith(relayRoot) ? relayRoot : root;
   if (!path.startsWith(prefix)) return null;
-  const parts = safeFileSegments(path.slice(prefix.length));
+  if (!prefix) return null;
+  const parts = safeFileSegments(path.slice(prefix.length), true);
   if (!parts) return null;
   try {
     new URL(source);
-    return origin + relayRoot + parts.map(encodeURIComponent).join('/');
+    return (
+      origin + (relayRoot ?? root) + parts.map(encodeURIComponent).join('/')
+    );
   } catch {
     return null;
   }
