@@ -842,8 +842,22 @@ mod tests {
 
         #[tokio::test]
         async fn file_writes_require_an_absolute_container_ref() {
-            for container_ref in [Value::Null, json!("workspace")] {
-                let f = Fixture::with_context("workspace", |_| container_ref).await;
+            for use_relative_ref in [false, true] {
+                let f = Fixture::with_context("workspace", |workspace| {
+                    if !use_relative_ref {
+                        return Value::Null;
+                    }
+                    let cwd = std::env::current_dir().unwrap();
+                    let mut relative = PathBuf::new();
+                    for _ in cwd.strip_prefix("/").unwrap().components() {
+                        relative.push("..");
+                    }
+                    relative.push(workspace.strip_prefix("/").unwrap());
+                    assert!(!relative.is_absolute());
+                    assert_eq!(cwd.join(&relative).canonicalize().unwrap(), workspace);
+                    json!(relative)
+                })
+                .await;
                 f.assert_refusal(
                     Some(file_content(&f.file)),
                     "HTML_FILE_NO_WORKSPACE_CONTEXT",
