@@ -216,16 +216,20 @@ Supply `workspace_id` when you call it outside a workspace.
 HTML pages open sandboxed.
 Keep them self-contained with inline scripts and styles, and embed images as `data:` URLs.
 Link other files in the same tab with their own `file_link` URLs.
-The sandbox blocks links that open new tabs.
+The HTML preview sandbox blocks links in the preview from opening new tabs.
 
-In an Input card, a link to a `file_link` URL opens the preview in a new tab.
-If the browser blocks the new tab, or the owner used the card controls in the last 5 seconds, the card shows an **Open linked page** link instead.
+In an Input card in the instance's web app, a link to a `file_link` URL for the Input's workspace opens the preview in a new tab, outside the Input frame.
+The card shows an **Open linked page** link instead when one of these is true:
+- The browser blocks the new tab.
+- Focus is outside the Input frame.
+- The owner used the pointer, touch or keyboard on the BetterCoding page outside the frame in the last 5 seconds.
 
 Previews opened through the host relay (`/api/host/<host id>/…`) have two known limits:
-- The page cannot load relative assets, because the preview content policy allows only the direct preview path.
-- The relay tunnel returns 403 for file routes. Only the WebRTC relay path reaches the preview.
+- In HTML and SVG previews, the browser blocks relative assets whose URLs resolve under `/api/host/<host id>/…`.
+- Host-relayed previews require a WebRTC connection to the host. The fallback tunnel returns HTTP 403 (Forbidden) for file requests.
 
-Links on the instance's own origin have neither limit.
+Open the preview directly on the instance to avoid these limits.
+Direct previews can load relative assets from the same workspace's preview path.
 
 The server uses the first valid HTTP origin in `BC_ALLOWED_ORIGINS` as the public link base.
 Set this origin to the address the owner opens in their browser.
