@@ -637,8 +637,8 @@ impl WorkspaceInput {
         version: Option<i64>,
         html: bool,
     ) -> Result<InputDetail> {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        expire_on(&mut tx, Some(workspace), Some(id), &utc_string(Utc::now())).await?;
+        Self::reconcile_expiry(pool, Some(workspace), Some(id)).await?;
+        let mut tx = pool.begin().await?;
         let input = sqlx::query_as("SELECT * FROM workspace_inputs WHERE workspace_id=? AND id=?")
             .bind(workspace)
             .bind(id)
@@ -706,9 +706,9 @@ impl WorkspaceInput {
             return Err(InputError::Code("INVALID_TRANSITION"));
         }
         let filter = statuses.join(",");
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::reconcile_expiry(pool, Some(workspace), None).await?;
+        let mut tx = pool.begin().await?;
         let now = utc_string(Utc::now());
-        expire_on(&mut tx, Some(workspace), None, &now).await?;
         let rows: Vec<WorkspaceInput> = sqlx::query_as("SELECT * FROM workspace_inputs WHERE workspace_id=? AND id>? AND (?='' OR instr(','||?||',', ','||status||',')>0) AND (status!='open' OR show_at IS NULL OR show_at<=?) ORDER BY id LIMIT ?")
             .bind(workspace).bind(cursor).bind(&filter).bind(&filter).bind(&now).bind(limit.clamp(1, 100)+1).fetch_all(&mut *tx).await?;
         let more = rows.len() > limit.clamp(1, 100) as usize;
@@ -1184,6 +1184,11 @@ impl WorkspaceInput {
         workspace: Option<Uuid>,
         id: Option<&str>,
     ) -> Result<usize> {
+        let due = sqlx::query_scalar::<_, i64>("SELECT 1 FROM workspace_inputs WHERE status='open' AND expires_at<=? AND (? IS NULL OR workspace_id=?) AND (? IS NULL OR id=?) LIMIT 1")
+            .bind(utc_string(Utc::now())).bind(workspace).bind(workspace).bind(id).bind(id).fetch_optional(pool).await?;
+        if due.is_none() {
+            return Ok(0);
+        }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let count = expire_on(&mut tx, workspace, id, &utc_string(Utc::now())).await?;
         tx.commit().await?;
@@ -1256,7 +1261,6 @@ impl WorkspaceInput {
         pool: &SqlitePool,
         claim: &InputNotificationClaim,
     ) -> Result<bool> {
-        Self::reconcile_expiry(pool, Some(claim.workspace_id), None).await?;
         let now = utc_string(Utc::now());
         let live: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM workspace_input_availability a JOIN workspace_inputs i ON i.id=a.input_id AND i.workspace_id=a.workspace_id JOIN workspaces w ON w.id=i.workspace_id WHERE a.generation=? AND a.claim_token=? AND a.claim_until>? AND a.finished_at IS NULL AND a.available_event_id IS NOT NULL AND a.generation=i.availability_generation AND i.status='open' AND (i.expires_at IS NULL OR i.expires_at>?) AND (i.show_at IS NULL OR i.show_at<=?)")
             .bind(&claim.generation).bind(&claim.token).bind(&now).bind(&now).bind(&now).fetch_optional(pool).await?;
@@ -2761,12 +2765,63 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn input_reads_without_due_expiry_do_not_wait_for_a_writer() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let directory = tempfile::tempdir_in(scratch).unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(directory.path().join("inputs.sqlite"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::ZERO);
+        let pool = SqlitePoolOptions::new()
+            .min_connections(2)
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let (pool, workspace) = setup_on(pool).await;
+        let id = seed(&pool, workspace).await.input_id;
+        let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+
+        let input = WorkspaceInput::get(&pool, workspace, &id).await.unwrap();
+        assert_eq!(input.status, "open");
+        let detail = WorkspaceInput::detail(&pool, workspace, &id, None, false)
+            .await
+            .unwrap();
+        assert_eq!(detail.input.id, id);
+        let page = WorkspaceInput::list(&pool, workspace, Some("open"), "", 1)
+            .await
+            .unwrap();
+        assert_eq!(page.pending_count, 1);
+        let events = WorkspaceInput::events(&pool, workspace, Some(&id), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.events.len(), 1);
+        assert!(
+            WorkspaceInput::verify(&pool, workspace, &id)
+                .await
+                .unwrap()
+                .valid
+        );
+
+        writer.rollback().await.unwrap();
+        pool.close().await;
+    }
+
     async fn setup() -> (SqlitePool, Uuid) {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .unwrap();
+        setup_on(pool).await
+    }
+
+    async fn setup_on(pool: SqlitePool) -> (SqlitePool, Uuid) {
         sqlx::query("PRAGMA foreign_keys=ON")
             .execute(&pool)
             .await

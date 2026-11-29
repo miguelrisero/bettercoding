@@ -229,13 +229,17 @@ describe('Input status actions', () => {
       expect.anything()
     );
   });
-  it.each(['VERSION_CONFLICT', 'SEQUENCE_CONFLICT: current_sequence=9'])(
+  it.each([
+    ['VERSION_CONFLICT', 409],
+    ['SEQUENCE_CONFLICT: current_sequence=9', 409],
+    ['INVALID_TRANSITION', 400],
+  ])(
     'refetches current metadata after %s without another write',
-    async (code) => {
+    async (code, status) => {
       const request = vi.fn(
         async () =>
           new Response(JSON.stringify({ success: false, message: code }), {
-            status: 409,
+            status,
           })
       );
       setLocalApiTransport({ request, openWebSocket: vi.fn() });

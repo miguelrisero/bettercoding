@@ -20,7 +20,9 @@ export async function refreshInputAfterConflict(
 ): Promise<boolean> {
   if (
     !(error instanceof Error) ||
-    !/^(VERSION_CONFLICT|SEQUENCE_CONFLICT)(:|$)/.test(error.message)
+    !/^(VERSION_CONFLICT|SEQUENCE_CONFLICT|INVALID_TRANSITION)(:|$)/.test(
+      error.message
+    )
   )
     return false;
   await refresh();

@@ -479,6 +479,7 @@ mod tests {
             handoffs.is_empty(),
             "expired Input reached push handoff after asynchronous preparation"
         );
+        assert_eq!(WorkspaceInput::release_due(&pool).await.unwrap(), 0);
         let (status,): (String,) = sqlx::query_as("SELECT status FROM workspace_inputs WHERE id=?")
             .bind(&created.input_id)
             .fetch_one(&pool)

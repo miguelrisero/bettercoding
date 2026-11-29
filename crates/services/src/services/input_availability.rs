@@ -170,6 +170,7 @@ mod tests {
         .unwrap();
         drop(config_lock);
         delivery.await.unwrap();
+        assert_eq!(WorkspaceInput::release_due(&pool).await.unwrap(), 0);
         let (status,): (String,) = sqlx::query_as("SELECT status FROM workspace_inputs WHERE id=?")
             .bind(&created.input_id)
             .fetch_one(&pool)
