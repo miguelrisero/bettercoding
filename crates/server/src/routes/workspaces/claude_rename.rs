@@ -121,8 +121,8 @@ async fn propagate_rename(pool: &SqlitePool, workspace_id: Uuid, name: &str) -> 
     }
 
     #[cfg(target_os = "linux")]
-    if !write_linux_rename_files(pool, &session, &claude_session_id, name).await? {
-        return Ok(());
+    if let Err(error) = write_linux_rename_files(pool, &session, &claude_session_id, name).await {
+        tracing::warn!(%workspace_id, %error, "Claude title file update failed");
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -173,12 +173,12 @@ async fn write_linux_rename_files(
     session: &Session,
     native_id: &str,
     name: &str,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     use db::models::workspace::Workspace;
     use utils::claude_transcript_restore::{ConversationLock, RestoreError};
 
     let Some(home) = dirs::home_dir() else {
-        return Ok(false);
+        return Ok(());
     };
     let cwd = Workspace::find_by_id(pool, session.workspace_id)
         .await
@@ -190,12 +190,18 @@ async fn write_linux_rename_files(
         Some(config) if Path::new(&config).is_absolute() => PathBuf::from(config),
         Some(config) => match &cwd {
             Some(cwd) => cwd.join(config),
-            None => return Ok(false),
+            None => return Ok(()),
         },
         None => home.join(".claude"),
     };
-    let Some(transcript) = find_linux_title_location(&config, native_id)? else {
-        return Ok(false);
+    let Some(transcript) = find_linux_title_location(
+        &config,
+        native_id,
+        #[cfg(test)]
+        |_| {},
+    )?
+    else {
+        return Ok(());
     };
     write_sidecar(&transcript, native_id, name)?;
 
@@ -226,12 +232,16 @@ async fn write_linux_rename_files(
             tracing::warn!(%native_id, %error, "Claude title transcript append skipped");
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Find the sidecar location even when another process owns the lock or the transcript is archived.
 #[cfg(target_os = "linux")]
-fn find_linux_title_location(config: &Path, native_id: &str) -> Result<Option<PathBuf>, String> {
+fn find_linux_title_location(
+    config: &Path,
+    native_id: &str,
+    #[cfg(test)] mut after_transcript_miss: impl FnMut(&Path),
+) -> Result<Option<PathBuf>, String> {
     let projects = match config.join("projects").canonicalize() {
         Ok(projects) => projects,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -248,15 +258,20 @@ fn find_linux_title_location(config: &Path, native_id: &str) -> Result<Option<Pa
             continue;
         }
         let transcript = entry.path().join(format!("{native_id}.jsonl"));
-        if [&transcript, &transcript.with_extension("jsonl.zst")]
-            .iter()
-            .any(|path| std::fs::symlink_metadata(path).is_ok_and(|info| info.is_file()))
-        {
-            if found.is_some() {
-                return Err("conversation UUID appears in multiple project directories".into());
+        let is_file =
+            |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|info| info.is_file());
+        if !is_file(&transcript) {
+            #[cfg(test)]
+            after_transcript_miss(&transcript);
+            // Restore publishes the transcript before removing the archive.
+            if !is_file(&transcript.with_extension("jsonl.zst")) && !is_file(&transcript) {
+                continue;
             }
-            found = Some(transcript);
         }
+        if found.is_some() {
+            return Err("conversation UUID appears in multiple project directories".into());
+        }
+        found = Some(transcript);
     }
     Ok(found)
 }
@@ -278,11 +293,19 @@ fn find_transcript_path(claude_session_id: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn write_sidecar(transcript_path: &Path, native_id: &str, name: &str) -> Result<(), String> {
+    let payload = serde_json::json!({ "customTitle": name }).to_string();
+    utils::claude_transcript_restore::write_title_sidecar(transcript_path, payload.as_bytes())
+        .map_err(|error| format!("write sidecar for {native_id}: {error}"))
+}
+
 /// Write `{"customTitle":"<name>"}` next to the transcript, atomically
 /// (temp file + rename) so a concurrent claude read never sees a torn file.
 /// Overwriting is the intended operation: the sidecar holds only the title.
 /// Dir and file are created 0700/0600 to match the project's private-file
 /// convention (`write_private_file` in local-deployment pty).
+#[cfg(not(target_os = "linux"))]
 fn write_sidecar(
     transcript_path: &Path,
     claude_session_id: &str,
@@ -310,30 +333,29 @@ fn write_sidecar(
     std::fs::create_dir_all(dir).map_err(|e| format!("create sidecar dir: {e}"))?;
 
     let payload = serde_json::json!({ "customTitle": name });
-    // Pid-suffixed so two racing propagations (a rapid double-rename) cannot
-    // interleave on one temp file.
     let temp_path =
-        sidecar_path.with_file_name(format!("custom-title.json.{}.tmp", std::process::id()));
+        sidecar_path.with_file_name(format!("custom-title.json.{}.tmp", Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp_path)
-            .map_err(|e| format!("write sidecar temp for {claude_session_id}: {e}"))?;
+    options.mode(0o600);
+    let mut file = options
+        .open(&temp_path)
+        .map_err(|e| format!("create sidecar temp for {claude_session_id}: {e}"))?;
+    let result = (|| {
+        #[cfg(unix)]
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("set sidecar temp mode: {e}"))?;
         file.write_all(payload.to_string().as_bytes())
             .map_err(|e| format!("write sidecar temp for {claude_session_id}: {e}"))?;
+        drop(file);
+        std::fs::rename(&temp_path, &sidecar_path)
+            .map_err(|e| format!("rename sidecar into place for {claude_session_id}: {e}"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
     }
-    #[cfg(not(unix))]
-    std::fs::write(&temp_path, payload.to_string())
-        .map_err(|e| format!("write sidecar temp for {claude_session_id}: {e}"))?;
-    std::fs::rename(&temp_path, &sidecar_path)
-        .map_err(|e| format!("rename sidecar into place for {claude_session_id}: {e}"))?;
-    Ok(())
+    result
 }
 
 /// Append the transcript record claude re-reads to learn the new title.
@@ -369,6 +391,34 @@ fn write_transcript_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn title_lookup_rechecks_transcript_after_archive_disappears() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let project = dir.path().join("projects/project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let native_id = Uuid::new_v4().to_string();
+        let transcript = project.join(format!("{native_id}.jsonl"));
+        let archive = transcript.with_extension("jsonl.zst");
+        std::fs::write(&archive, b"fixture archive").unwrap();
+        let found = find_linux_title_location(dir.path(), &native_id, |candidate| {
+            assert!(!candidate.exists());
+            std::fs::write(candidate, b"restored transcript\n").unwrap();
+            std::fs::remove_file(&archive).unwrap();
+        })
+        .unwrap();
+        assert_eq!(found.as_deref(), Some(transcript.as_path()));
+        write_sidecar(&found.unwrap(), &native_id, "restored title").unwrap();
+        assert_eq!(
+            std::fs::read(custom_title_sidecar_path(&transcript).unwrap()).unwrap(),
+            br#"{"customTitle":"restored title"}"#
+        );
+    }
 
     #[test]
     fn sidecar_path_derivation() {

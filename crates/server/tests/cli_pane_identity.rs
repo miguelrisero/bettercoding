@@ -3509,19 +3509,25 @@ async fn rename_preserves_transcript_and_pane_delivery(
     let observe = bin.join("observe-rename-decoder");
     fs::File::create_new(&idle).unwrap();
     fs::File::create_new(&observe).unwrap();
-    for mode in ["busy", "normal", "archived"] {
+    for mode in ["busy", "normal", "archived", "missing"] {
         let title = format!("rename-{mode}");
         let (workspace, cwd, native) = resume_workspace(pool, root, &title, dirs).await;
         let project = config.join("projects").join(&title);
-        let transcript = archive_fixture_in_project(&project, &native, false);
+        let transcript = project.join(format!("{native}.jsonl"));
         let archive = transcript.with_extension("jsonl.zst");
         let record = transcript.with_extension("jsonl.zst.meta");
-        if mode == "normal" {
-            fs::write(&record, b"invalid recovery record\n").unwrap();
-        }
-        let recovery = (fs::read(&archive).unwrap(), fs::read(&record).unwrap());
+        let recovery = if mode == "missing" {
+            fs::create_dir(&project).unwrap();
+            None
+        } else {
+            archive_fixture_in_project(&project, &native, false);
+            if mode == "normal" {
+                fs::write(&record, b"invalid recovery record\n").unwrap();
+            }
+            Some((fs::read(&archive).unwrap(), fs::read(&record).unwrap()))
+        };
         let original = b"fixture transcript\n";
-        if mode != "archived" {
+        if matches!(mode, "busy" | "normal") {
             fs::write(&transcript, original).unwrap();
             fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).unwrap();
         }
@@ -3599,11 +3605,16 @@ async fn rename_preserves_transcript_and_pane_delivery(
         let sidecar =
             server::routes::workspaces::claude_rename::custom_title_sidecar_path(&transcript)
                 .unwrap();
-        let sidecar: Value = serde_json::from_slice(&fs::read(sidecar).unwrap()).unwrap();
-        assert_eq!(sidecar["customTitle"], title);
+        if mode == "missing" {
+            assert!(!sidecar.exists());
+            assert!(!lock_path.exists());
+        } else {
+            let sidecar: Value = serde_json::from_slice(&fs::read(sidecar).unwrap()).unwrap();
+            assert_eq!(sidecar["customTitle"], title);
+        }
         match mode {
             "busy" => assert_eq!(fs::read(&transcript).unwrap(), original),
-            "archived" => assert!(!transcript.exists()),
+            "archived" | "missing" => assert!(!transcript.exists()),
             "normal" => {
                 let bytes = fs::read(&transcript).unwrap();
                 let appended = bytes.strip_prefix(original).unwrap();
@@ -3616,10 +3627,12 @@ async fn rename_preserves_transcript_and_pane_delivery(
             }
             _ => unreachable!(),
         }
-        assert_eq!(
-            (fs::read(archive).unwrap(), fs::read(record).unwrap()),
-            recovery
-        );
+        if let Some(recovery) = recovery {
+            assert_eq!(
+                (fs::read(archive).unwrap(), fs::read(record).unwrap()),
+                recovery
+            );
+        }
         assert!(!bin.join("rename-decoder-called").exists());
         if let Some(child) = holder.as_mut() {
             assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));

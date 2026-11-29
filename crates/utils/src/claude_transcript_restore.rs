@@ -16,7 +16,7 @@ use std::{
 use nix::{
     NixPath,
     errno::Errno,
-    fcntl::{AtFlags, Flock, FlockArg, OFlag, openat},
+    fcntl::{AtFlags, Flock, FlockArg, OFlag, openat, renameat},
     libc,
     sys::{
         stat::{FileStat, Mode, SFlag, fchmod, fstat, fstatat, futimens, major, minor, mkdirat},
@@ -638,6 +638,67 @@ fn open_file<P: ?Sized + NixPath>(
     )?;
     // openat returns a new owned descriptor on success.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Publish a title sidecar without following links or opening an existing file for writing.
+pub fn write_title_sidecar(transcript: &Path, payload: &[u8]) -> Result<()> {
+    let project_path = transcript
+        .parent()
+        .filter(|path| path.is_absolute())
+        .ok_or(RestoreError::Refused("invalid title project path"))?;
+    let name = transcript
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_suffix(".jsonl"))
+        .filter(|name| !matches!(*name, "" | "." | ".."))
+        .ok_or(RestoreError::Refused(
+            "invalid title sidecar directory name",
+        ))?;
+    let uid = nix::unistd::geteuid().as_raw();
+    let project = open_absolute_dir(project_path).at("open title project directory")?;
+    let info = fstat(project.as_raw_fd()).at("inspect title project directory")?;
+    if info.st_uid != uid || info.st_mode & 0o022 != 0 {
+        return Err(RestoreError::Refused(
+            "unsafe title project directory owner or mode",
+        ));
+    }
+    match mkdirat(Some(project.as_raw_fd()), name, Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => (),
+        result => result.at("create title sidecar directory")?,
+    }
+    let dir = open_file(Some(&project), name, DIRECTORY, 0).at("open title sidecar directory")?;
+    let fd = dir.as_raw_fd();
+    let info = fstat(fd).at("inspect title sidecar directory")?;
+    if info.st_uid != uid || info.st_mode & 0o022 != 0 {
+        return Err(RestoreError::Refused(
+            "unsafe title sidecar directory owner or mode",
+        ));
+    }
+
+    let temp = format!("custom-title.json.{}.tmp", Uuid::new_v4());
+    publish_title_sidecar(&dir, &temp, payload)
+}
+
+fn publish_title_sidecar(dir: &File, temp: &str, payload: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let fd = dir.as_raw_fd();
+    let mut file = open_file(
+        Some(dir),
+        temp,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
+        0o600,
+    )
+    .at("create exclusive title sidecar temp file")?;
+    let result = (|| {
+        fchmod(file.as_raw_fd(), Mode::S_IRUSR | Mode::S_IWUSR).at("set title sidecar mode")?;
+        file.write_all(payload).at("write title sidecar")?;
+        renameat(Some(fd), temp, Some(fd), "custom-title.json").at("publish title sidecar")
+    })();
+    if result.is_err() {
+        let _ = unlinkat(Some(fd), temp, UnlinkatFlags::NoRemoveDir);
+    }
+    result
 }
 
 fn resolve_projects(path: &Path) -> Result<PathBuf> {
@@ -1604,6 +1665,25 @@ mod tests {
         assert!(err.to_string().contains(&pid.to_string()));
         drop(child.0.stdin.take());
         assert!(child.wait().success());
+    }
+
+    #[test]
+    fn title_sidecar_rejects_an_existing_temp_symlink() {
+        let f = Fixture::new();
+        write_private(&f.source, SOURCE);
+        let sidecar_dir = f.project.join(SID);
+        fs::create_dir(&sidecar_dir).unwrap();
+        fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let temp = "custom-title.json.fixture.tmp";
+        symlink(&f.source, sidecar_dir.join(temp)).unwrap();
+        let dir = super::open_absolute_dir(&sidecar_dir).unwrap();
+        let result = super::publish_title_sidecar(&dir, temp, br#"{"customTitle":"new title"}"#);
+        assert!(
+            matches!(result, Err(RestoreError::Io { operation: "create exclusive title sidecar temp file", source }) if source.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read(&f.source).unwrap(), SOURCE);
+        assert_eq!(fs::read_link(sidecar_dir.join(temp)).unwrap(), f.source);
+        assert!(!sidecar_dir.join("custom-title.json").exists());
     }
 
     #[test]
