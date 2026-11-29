@@ -55,9 +55,48 @@ async fn request(
 struct Socket(String);
 impl Drop for Socket {
     fn drop(&mut self) {
-        let _ = Command::new("tmux")
+        let _ = Command::new("/usr/bin/tmux")
             .args(["-L", &self.0, "kill-server"])
             .status();
+    }
+}
+
+fn fixture_processes(root: &std::path::Path) -> Vec<(u32, String)> {
+    let marker = format!("BC_HANDOVER_TEST_ROOT={}", root.display());
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+            let start = stat
+                .rsplit_once(')')?
+                .1
+                .split_whitespace()
+                .nth(19)?
+                .to_owned();
+            let env = fs::read(entry.path().join("environ")).ok()?;
+            env.split(|byte| *byte == 0)
+                .any(|field| field == marker.as_bytes())
+                .then_some((pid, start))
+        })
+        .collect()
+}
+
+fn stop_fixture_processes(root: &std::path::Path) {
+    let processes = fixture_processes(root);
+    for signal in ["-TERM", "-KILL"] {
+        let live = fixture_processes(root);
+        for (pid, start) in &processes {
+            if live.contains(&(*pid, start.clone())) {
+                let _ = Command::new("/bin/kill")
+                    .args([signal, &pid.to_string()])
+                    .status();
+            }
+        }
+        if signal == "-TERM" && !live.is_empty() {
+            std::thread::park_timeout(std::time::Duration::from_secs(2));
+        }
     }
 }
 
@@ -68,6 +107,28 @@ fn durable_handover_success_retries_crash_deadline_restart_and_binding_fences() 
 
 #[test]
 fn guarded_handover_restore_permit_and_legacy_recovery() {
+    if std::env::var_os("BC_HANDOVER_RECONCILE_CHILD").is_some() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let deployment = LocalDeployment::new(CancellationToken::new())
+                    .await
+                    .unwrap();
+                deployment
+                    .pty()
+                    .set_resume_executable(env!("CARGO_BIN_EXE_server").into())
+                    .unwrap();
+                server::routes::session_handover::reconcile(
+                    &deployment,
+                    Utc::now() + Duration::hours(1),
+                )
+                .await
+                .unwrap();
+            });
+        return;
+    }
     handover_fixture(true);
 }
 
@@ -97,7 +158,7 @@ fn handover_fixture(guarded: bool) {
     } else {
         child.env_remove("DISABLE_CLI_TRANSCRIPT_INGEST");
     }
-    let status = child
+    let mut child = child
         .args([
             "--exact",
             if guarded {
@@ -131,8 +192,24 @@ fn handover_fixture(guarded: bool) {
                 std::env::var("PATH").unwrap()
             ),
         )
-        .status()
+        .spawn()
         .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            drop(socket);
+            stop_fixture_processes(root);
+            panic!("handover fixture exceeded its watchdog");
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(20));
+    };
+    drop(socket);
+    stop_fixture_processes(root);
     assert!(status.success());
 }
 
@@ -178,13 +255,40 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
     let legacy_and_permit = [
         "legacy_rebuilt",
         "legacy_refused",
+        "legacy_missing_allowlist",
+        "legacy_all",
+        "legacy_mismatch",
         "slow_restore",
         "expired_restore",
         "stale_permit",
         "permit_replay",
         "permit_restart",
+        "server_exit_before_claude",
+        "server_exit_after_claude",
     ];
     if guarded {
+        let tmux = root.join("bin/tmux");
+        fs::write(
+            &tmux,
+            r#"#!/bin/sh
+set -eu
+if [ "${3:-}" = display-message ] && [ -p before-start.gate ]; then
+    if [ -f helper-queried ]; then
+        printf 'ready\n' > server-exit.ready
+        IFS= read -r go < before-start.gate
+    else
+        : > helper-queried
+    fi
+fi
+if [ "${3:-}" = display-message ] && [ -n "${BC_HANDOVER_AFTER_START_GATE:-}" ] && [ "${6:-}" = "$BC_HANDOVER_AFTER_START_PANE" ]; then
+    printf 'ready\n' > "$BC_HANDOVER_AFTER_START_GATE.ready"
+    IFS= read -r go < "$BC_HANDOVER_AFTER_START_GATE"
+fi
+exec /usr/bin/tmux "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
         let decoder = root.join("bin/zstd");
         fs::write(&decoder, "#!/bin/sh\nif [ \"$2\" = -d ] && [ -p decoder.gate ]; then\n  printf '%s\\n' \"$$\" > decoder.pid\n  printf 'ready\\n' > decoder.ready\n  read -r go < decoder.gate\nfi\nexec /usr/bin/zstd \"$@\"\n").unwrap();
         fs::set_permissions(&decoder, fs::Permissions::from_mode(0o755)).unwrap();
@@ -223,6 +327,15 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
         .await
         .unwrap();
         short_dirs.track(workspace.id);
+        if scenario.starts_with("legacy_") && scenario != "legacy_all" {
+            let policies = root.join("data/cli-mcp");
+            fs::create_dir_all(&policies).unwrap();
+            fs::write(
+                policies.join(format!("{}.servers.json", workspace.id)),
+                b"{\"allowlist\":[\"approved\"]}",
+            )
+            .unwrap();
+        }
         let cwd = root.join("worktrees").join(scenario);
         fs::create_dir(&cwd).unwrap();
         Workspace::update_container_ref(pool, workspace.id, cwd.to_str().unwrap())
@@ -539,7 +652,14 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
         if scenario == "fallback_intent_restart" {
             sqlx::query("UPDATE session_handovers SET rollback_started = 1, fallback_started_at = ? WHERE operation_id = ?").bind(Utc::now()).bind(operation_id).execute(pool).await.unwrap();
         }
-        if matches!(scenario, "legacy_rebuilt" | "legacy_refused") {
+        if matches!(
+            scenario,
+            "legacy_rebuilt"
+                | "legacy_refused"
+                | "legacy_missing_allowlist"
+                | "legacy_all"
+                | "legacy_mismatch"
+        ) {
             let saved = db::models::session_handover::SessionHandover::find(pool, operation_id)
                 .await
                 .unwrap()
@@ -577,6 +697,19 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
             if scenario == "legacy_refused" {
                 legacy.push_str("; echo unexpected > legacy-executed");
             }
+            if matches!(scenario, "legacy_missing_allowlist" | "legacy_mismatch") {
+                let settings = spec
+                    .base_args
+                    .windows(2)
+                    .find(|args| args[0] == "--settings")
+                    .unwrap();
+                let replacement = if scenario == "legacy_mismatch" {
+                    r#"{"allowedMcpServers":[{"serverName":"different"}]}"#
+                } else {
+                    "{}"
+                };
+                fs::write(&settings[1], replacement).unwrap();
+            }
             launch.as_object_mut().unwrap().remove("fallback");
             launch["fallback_bootstrap"] = json!(legacy);
             sqlx::query("UPDATE session_handovers SET launch_json = ? WHERE operation_id = ?")
@@ -593,6 +726,8 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
                 | "stale_permit"
                 | "permit_replay"
                 | "permit_restart"
+                | "server_exit_before_claude"
+                | "server_exit_after_claude"
         ) {
             exercise_permit(
                 &deployment,
@@ -615,7 +750,10 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
         server::routes::session_handover::reconcile(&deployment, now)
             .await
             .unwrap();
-        if scenario == "legacy_refused" {
+        if matches!(
+            scenario,
+            "legacy_refused" | "legacy_missing_allowlist" | "legacy_all" | "legacy_mismatch"
+        ) {
             let refused = db::models::session_handover::SessionHandover::find(pool, operation_id)
                 .await
                 .unwrap()
@@ -871,17 +1009,69 @@ async fn exercise_permit(
         restore: Some(Wait::from_secs(2)),
         native: Some(Wait::from_secs(2)),
     };
-    let deployment = deployment.clone();
-    let task = tokio::spawn(async move {
-        reconcile_with_windows(&deployment, Utc::now() + Duration::hours(1), windows)
+    let restore_started = tokio::time::Instant::now();
+    let separate = scenario.starts_with("server_exit_");
+    let mut server = if separate {
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "guarded_handover_restore_permit_and_legacy_recovery",
+                "--nocapture",
+            ])
+            .env("BC_HANDOVER_RECONCILE_CHILD", "1")
+            .kill_on_drop(true);
+        if scenario == "server_exit_before_claude" {
+            assert!(
+                Command::new("mkfifo")
+                    .args([cwd.join("before-start.gate"), cwd.join("server-exit.ready")])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            let gate = cwd.join("after-start.gate");
+            assert!(
+                Command::new("mkfifo")
+                    .args([&gate, &gate.with_extension("gate.ready")])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            command.env("BC_HANDOVER_AFTER_START_GATE", gate).env(
+                "BC_HANDOVER_AFTER_START_PANE",
+                local_deployment::pty::cli_workspace_pane_id(workspace_id)
+                    .await
+                    .unwrap(),
+            );
+        }
+        Some(command.spawn().unwrap())
+    } else {
+        None
+    };
+    let reconcile_deployment = deployment.clone();
+    let task = (!separate).then(|| {
+        tokio::spawn(async move {
+            reconcile_with_windows(
+                &reconcile_deployment,
+                Utc::now() + Duration::hours(1),
+                windows,
+            )
             .await
             .unwrap();
+        })
     });
     let mut ready = [0; 6];
-    tokio::time::timeout(Wait::from_secs(4), readiness.read_exact(&mut ready))
+    if tokio::time::timeout(Wait::from_secs(4), readiness.read_exact(&mut ready))
         .await
-        .unwrap()
-        .unwrap();
+        .is_err()
+    {
+        let pending = read().await;
+        panic!(
+            "{scenario}: decoder did not report readiness; phase={}, failure={:?}",
+            pending.phase, pending.failure
+        );
+    }
     assert_eq!(&ready, b"ready\n");
     let decoder: u32 = fs::read_to_string(cwd.join("decoder.pid"))
         .unwrap()
@@ -899,6 +1089,64 @@ async fn exercise_permit(
         .map(|entry| entry.path().join("permit"))
         .find(|path| path.exists())
         .unwrap();
+    if let Some(mut server) = server.take() {
+        let before_start = scenario == "server_exit_before_claude";
+        let before_gate = cwd.join("before-start.gate");
+        let after_gate = cwd.join("after-start.gate");
+        let mut reader = tokio::net::unix::pipe::OpenOptions::new()
+            .read_write(true)
+            .open_receiver(if before_start {
+                cwd.join("server-exit.ready")
+            } else {
+                after_gate.with_extension("gate.ready")
+            })
+            .unwrap();
+        let mut writer = tokio::net::unix::pipe::OpenOptions::new()
+            .read_write(true)
+            .open_sender(if before_start {
+                &before_gate
+            } else {
+                &after_gate
+            })
+            .unwrap();
+        gate.write_all(b"go\n").await.unwrap();
+        tokio::time::timeout(Wait::from_secs(4), reader.read_exact(&mut ready))
+            .await
+            .unwrap()
+            .unwrap();
+        if before_start {
+            assert!(read().await.fallback_started_at.is_none());
+        } else {
+            bounded_until(|| {
+                fs::read_to_string(cwd.join("agent-pid"))
+                    .is_ok_and(|pid| pid.parse::<u32>().is_ok() && pid != before)
+            })
+            .await;
+            tokio::time::timeout(Wait::from_secs(2), async {
+                while read().await.fallback_started_at.is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        server.kill().await.unwrap();
+        writer.write_all(b"go\n").await.unwrap();
+        if before_start {
+            bounded_until(|| std::path::Path::new(attempt["exit"].as_str().unwrap()).exists())
+                .await;
+            assert_eq!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
+            fs::remove_file(before_gate).unwrap();
+        }
+        let old = fs::read_to_string(cwd.join("agent-pid")).unwrap();
+        reconcile_with_windows(deployment, Utc::now(), windows)
+            .await
+            .unwrap();
+        let current = fs::read_to_string(cwd.join("agent-pid")).unwrap();
+        assert_eq!(current == old, !before_start);
+        return;
+    }
+    let task = task.unwrap();
     if scenario == "expired_restore" {
         tokio::time::timeout(Wait::from_secs(4), task)
             .await
@@ -986,6 +1234,10 @@ async fn exercise_permit(
     assert!(after.fallback_started_at.is_some(), "{:?}", after.failure);
     assert!(!permit.exists());
     assert_ne!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
+    if scenario == "slow_restore" {
+        tokio::time::sleep_until(restore_started + windows.native.unwrap()).await;
+        assert!(read().await.fallback_ready_at.is_none());
+    }
     let (status, _) = request(
         app,
         "POST",

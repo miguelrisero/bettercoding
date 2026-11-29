@@ -589,8 +589,10 @@ async fn launch_fallback(
 
     let pool = &deployment.db().pool;
     let mut launch: Launch = serde_json::from_str(&op.launch_json).map_err(json_error)?;
+    let legacy = launch.fallback.is_none();
     fallback_policy(op, &mut launch)?;
-    let spec = launch.fallback.as_ref().unwrap().spec();
+    let mut spec = launch.fallback.as_ref().unwrap().spec();
+    terminal::refresh_handover_hooks(op.workspace_id, &mut spec, legacy).await?;
     let request: HandoverWorkspaceSessionRequest =
         serde_json::from_str(&op.request_json).map_err(json_error)?;
     let native_window = windows
@@ -667,53 +669,70 @@ async fn launch_fallback(
     let pid = helper.pid;
     launch.fallback_attempt.as_mut().unwrap().helper = Some(helper);
     let launch_json = serde_json::to_string(&launch).map_err(json_error)?;
-    timeout_at(restore_deadline, async {
+    let granted_at = timeout_at(restore_deadline, async {
         if !op
-            .grant_fallback_permit(pool, attempt_id, &launch_json)
+            .pin_fallback_permit(pool, attempt_id, &launch_json)
             .await?
         {
             return Err(ApiError::Conflict(
                 "Claude fallback permit lost its attempt or binding".into(),
             ));
         }
-        stream.write_all(request.as_bytes()).await?;
-        Ok::<_, ApiError>(())
+        stream.writable().await?;
+        let granted_at = Instant::now();
+        if granted_at >= restore_deadline {
+            return Err(ApiError::BadGateway(
+                "Claude fallback restore deadline expired".into(),
+            ));
+        }
+        let mut grant = request.as_bytes().to_vec();
+        grant.extend_from_slice(&Utc::now().timestamp_millis().to_be_bytes());
+        if stream.try_write(&grant)? != grant.len() {
+            return Err(ApiError::BadGateway(
+                "Claude fallback permit was incomplete".into(),
+            ));
+        }
+        Ok::<_, ApiError>(granted_at)
     })
     .await
     .map_err(|_| ApiError::BadGateway("Claude fallback restore deadline expired".into()))??;
     let helper_fd = tokio::io::unix::AsyncFd::new(helper_fd)?;
-    let native_deadline = Instant::now() + native_window.min(Wait::from_millis(7_500));
+    let native_deadline = granted_at + native_window.min(Wait::from_millis(7_500));
+    let confirmed = attempt.handover_receipts().join("confirmed");
     let started = timeout_at(native_deadline, async {
         while !attempt.handover_agent_running(&pane, pid).await {
             tokio::select! {
-                _ = helper_fd.readable() => return false,
+                _ = helper_fd.readable() => return Ok::<_, std::io::Error>(false),
                 _ = tokio::time::sleep(Wait::from_millis(25)) => (),
             }
         }
-        true
+        stream.write_all(b"+").await?;
+        loop {
+            if std::fs::read_to_string(&confirmed)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+                == Some(pid)
+            {
+                return Ok(true);
+            }
+            tokio::select! {
+                _ = helper_fd.readable() => return Ok(false),
+                _ = tokio::time::sleep(Wait::from_millis(25)) => (),
+            }
+        }
     })
     .await
-    .unwrap_or(false);
+    .is_ok_and(|result| matches!(result, Ok(true)));
     if !started {
-        stream.write_all(b"!").await.ok();
+        let _ = stream.try_write(b"!");
         drop(stream);
-        let _ = helper_fd.readable().await?;
+        local_deployment::pty::stop_handover_helper(helper_fd.get_ref());
+        let _ = tokio::time::timeout(Wait::from_secs(3), helper_fd.readable()).await;
         return Err(ApiError::BadGateway(
             "Claude fallback launch check expired or the process exited".into(),
         ));
     }
-    stream.write_all(b"+").await?;
     drop(stream);
-    let confirmed = attempt.handover_receipts().join("confirmed");
-    let _ = timeout_at(native_deadline, async {
-        while !confirmed.exists() {
-            tokio::select! {
-                _ = helper_fd.readable() => break,
-                _ = tokio::time::sleep(Wait::from_millis(25)) => (),
-            }
-        }
-    })
-    .await;
     terminal::forget_ended_session(pool, op.workspace_id).await;
     Ok(())
 }
@@ -798,63 +817,52 @@ async fn fallback_process_identity(
     launch: &Launch,
     pinned: bool,
 ) -> Option<(u32, String)> {
-    let (_, processes) = cli_pane_agent_processes(op.workspace_id, &["claude"]).await?;
     #[cfg(target_os = "linux")]
-    let helper = if let Some(attempt) = &launch.fallback_attempt {
-        let helper = attempt.helper.as_ref()?;
-        if local_deployment::pty::cli_workspace_pane_id(op.workspace_id)
-            .await
-            .ok()
-            .as_ref()
-            != Some(&helper.pane)
-        {
-            return None;
-        }
-        Some((
-            helper,
+    let helper = launch
+        .fallback_attempt
+        .as_ref()
+        .map(|attempt| attempt.helper.as_ref());
+    #[cfg(target_os = "linux")]
+    if let Some(helper) = helper {
+        let helper = helper?;
+        let _fd =
             local_deployment::pty::pin_handover_helper(helper.pid, &helper.start, &helper.result)
-                .ok()?,
-        ))
-    } else {
-        None
-    };
-    #[cfg(not(target_os = "linux"))]
-    let _ = (launch, pinned);
-    let capability = format!("BC_HANDOVER_CAPABILITY={}-fallback", op.capability);
-    for process in processes {
-        if !process.argv.as_ref().is_some_and(|argv| {
-            argv.windows(2)
-                .any(|pair| pair[0] == "--resume" && pair[1] == op.fallback_session_id)
-        }) {
-            continue;
-        }
-        #[cfg(target_os = "linux")]
-        if let Some((helper, _)) = &helper
-            && !local_deployment::pty::handover_native_matches(
+                .ok()?;
+        let pids =
+            local_deployment::pty::claude_processes_in_exact_pane(op.workspace_id, &helper.pane)
+                .await?;
+        return pids.into_iter().find_map(|pid| {
+            let start = process_start_identity(pid)?;
+            (local_deployment::pty::handover_native_matches(
                 helper.pid,
                 &helper.start,
-                process.pid,
+                pid,
                 &op.fallback_session_id,
                 pinned,
-            )
-        {
-            continue;
-        }
-        let Some(start) = process_start_identity(process.pid) else {
-            continue;
-        };
-        let Ok(env) = std::fs::read(format!("/proc/{}/environ", process.pid)) else {
-            continue;
-        };
-        if env
-            .split(|b| *b == 0)
-            .any(|entry| entry == capability.as_bytes())
-            && process_start_identity(process.pid).as_ref() == Some(&start)
-        {
-            return Some((process.pid, start));
-        }
+            ) && fallback_capability_matches(op, pid, &start))
+            .then_some((pid, start))
+        });
     }
-    None
+    #[cfg(not(target_os = "linux"))]
+    let _ = (launch, pinned);
+    let (_, processes) = cli_pane_agent_processes(op.workspace_id, &["claude"]).await?;
+    processes.into_iter().find_map(|process| {
+        let start = process_start_identity(process.pid)?;
+        (process
+            .argv?
+            .ends_with(&["--resume".to_owned(), op.fallback_session_id.clone()])
+            && fallback_capability_matches(op, process.pid, &start))
+        .then_some((process.pid, start))
+    })
+}
+
+fn fallback_capability_matches(op: &SessionHandover, pid: u32, start: &str) -> bool {
+    let capability = format!("BC_HANDOVER_CAPABILITY={}-fallback", op.capability);
+    std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environment| {
+        environment
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == capability.as_bytes())
+    }) && process_start_identity(pid).as_deref() == Some(start)
 }
 
 pub(super) fn process_start_identity(pid: u32) -> Option<String> {
@@ -1007,25 +1015,21 @@ pub async fn reconcile_with_windows(
             }
             #[cfg(target_os = "linux")]
             if let Some(attempt) = &launch.fallback_attempt {
-                // Serialize against the old helper's final spawn transaction before retrying.
-                WorkspaceSpawnReservation::release(pool, op.workspace_id, &attempt.fence).await?;
-                if let Some(helper) = &attempt.helper {
-                    if local_deployment::pty::pin_handover_helper(
+                // The pinned helper owns the fence until it settles the grant or exits.
+                if let Some(helper) = &attempt.helper
+                    && local_deployment::pty::pin_handover_helper(
                         helper.pid,
                         &helper.start,
                         &helper.result,
                     )
                     .is_ok()
-                    {
-                        continue;
-                    }
-                    if fallback_process_identity(&op, &launch, true)
-                        .await
-                        .is_some()
-                    {
-                        finish_fallback(deployment, &op, now).await?;
-                        continue;
-                    }
+                {
+                    continue;
+                }
+                WorkspaceSpawnReservation::release(pool, op.workspace_id, &attempt.fence).await?;
+                if op.fallback_started_at.is_some() {
+                    finish_fallback(deployment, &op, now).await?;
+                    continue;
                 }
             }
             if probe_workspace_agent(op.workspace_id, "claude").await == AgentPresence::Unknown {

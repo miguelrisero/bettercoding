@@ -260,8 +260,13 @@ async fn restart_agent(
     // Re-probe rather than trusting the status the client saw: the agent may
     // have recovered, or a user may have started something in the fallback
     // shell, between the banner rendering and the button being pressed.
-    match probe_workspace_agent(workspace_id, &context.program).await {
+    let presence = probe_workspace_agent(workspace_id, &context.program).await;
+    let guarded = cfg!(target_os = "linux")
+        && context.program == "claude"
+        && context.resume_session_id.is_some();
+    match presence {
         AgentPresence::Absent => {}
+        AgentPresence::Alive if guarded => {}
         AgentPresence::Alive => {
             return Err(ApiError::Conflict(
                 "The agent is already running in this workspace".to_string(),
@@ -290,9 +295,6 @@ async fn restart_agent(
     };
 
     let pool = &deployment.db().pool;
-    let guarded = cfg!(target_os = "linux")
-        && context.program == "claude"
-        && context.resume_session_id.is_some();
     let reservation = if guarded {
         Some(
             WorkspaceSpawnReservation::acquire(pool, workspace_id, SpawnReservationHolder::Cli)
@@ -313,6 +315,20 @@ async fn restart_agent(
         {
             return Err(ApiError::Conflict(
                 "A headless run still owns this conversation".into(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(native_id) = context.resume_session_id.as_deref().filter(|_| guarded)
+            && !local_deployment::pty::wait_for_claude_restart_holder(
+                workspace_id,
+                native_id,
+                presence == AgentPresence::Alive,
+            )
+            .await
+            .map_err(|error| ApiError::BadGateway(error.to_string()))?
+        {
+            return Err(ApiError::Conflict(
+                "The agent is already running in this workspace".into(),
             ));
         }
         let spec = terminal::prepare_cli_launch_spec(

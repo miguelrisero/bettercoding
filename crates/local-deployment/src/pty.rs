@@ -876,8 +876,11 @@ fn wait_for_handover_permit(
     path: &Path,
     attempt: Uuid,
     binding: Uuid,
-) -> anyhow::Result<std::os::unix::net::UnixStream> {
-    use std::{io::Read, os::unix::net::UnixStream};
+) -> anyhow::Result<(
+    std::os::unix::net::UnixStream,
+    chrono::DateTime<chrono::Utc>,
+)> {
+    use std::os::unix::net::UnixStream;
 
     use anyhow::Context;
 
@@ -889,15 +892,24 @@ fn wait_for_handover_permit(
         stream.write_all(request.as_bytes())?;
         let mut reply = [0; 74];
         stream.read_exact(&mut reply)?;
+        let mut timestamp = [0; 8];
+        stream.read_exact(&mut timestamp)?;
         stream.set_nonblocking(true)?;
-        Ok((stream, reply == request.as_bytes()))
+        Ok((
+            stream,
+            reply == request.as_bytes(),
+            i64::from_be_bytes(timestamp),
+        ))
     };
-    let (stream, matched) = exchange().context("handover launch permit closed or unavailable")?;
+    let (stream, matched, timestamp) =
+        exchange().context("handover launch permit closed or unavailable")?;
     anyhow::ensure!(
         matched,
         "handover launch permit names a different attempt or binding"
     );
-    Ok(stream)
+    let granted_at = chrono::DateTime::from_timestamp_millis(timestamp)
+        .ok_or_else(|| anyhow::anyhow!("invalid handover launch permit timestamp"))?;
+    Ok((stream, granted_at))
 }
 
 #[cfg(target_os = "linux")]
@@ -1167,6 +1179,7 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                 supervise_claude_child(
                     flags,
                     native_id,
+                    permit.is_some(),
                     |command| {
                         // The read-only check keeps the helper out of the writer queue for a lost fence.
                         read_resume_database(database, true, |pool| async move {
@@ -1179,10 +1192,15 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                             .open(result)?;
                         writeln!(receipt, "{}", std::process::id())?;
                         drop(receipt);
-                        if let Some((path, attempt, binding)) = permit {
-                            grant.replace(Some(wait_for_handover_permit(path, attempt, binding)?));
+                        let granted_at = if let Some((path, attempt, binding)) = permit {
+                            let (stream, granted_at) =
+                                wait_for_handover_permit(path, attempt, binding)?;
+                            grant.replace(Some(stream));
                             check_permit(false)?;
-                        }
+                            Some(granted_at)
+                        } else {
+                            None
+                        };
                         let _gate = resume_start_gate(attempt_dir, 0)?;
                         if !diagnostic {
                             helper_in_pane(socket, pane, workspace)?;
@@ -1193,9 +1211,11 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                             let expiry =
                                 valid_resume_reservation(&mut tx, workspace, fence).await?;
-                            if let Some((_, attempt, binding)) = permit {
-                                let current = db::models::session_handover::SessionHandover::permit_is_current(
-                                    &mut tx, workspace, attempt, binding, native_id,
+                            if let (Some((_, attempt, binding)), Some(granted_at)) =
+                                (permit, granted_at)
+                            {
+                                let current = db::models::session_handover::SessionHandover::consume_fallback_permit(
+                                    &mut tx, workspace, attempt, binding, native_id, granted_at,
                                 ).await?;
                                 anyhow::ensure!(
                                     current,
@@ -1224,7 +1244,9 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                             );
                             let child = command.spawn()?;
                             if let Err(error) = tx.commit().await {
-                                // This transaction has no writes; the verified child still needs supervision.
+                                if permit.is_some() {
+                                    return Err(error.into());
+                                }
                                 tracing::warn!(%error, "could not close the Claude spawn transaction cleanly");
                             }
                             Ok(child)
@@ -1377,6 +1399,7 @@ fn read_resume_database<T, F: std::future::Future<Output = anyhow::Result<T>>>(
 fn supervise_claude_child(
     flags: &[std::ffi::OsString],
     native_id: &str,
+    handover: bool,
     spawn: impl FnOnce(&mut std::process::Command) -> anyhow::Result<std::process::Child>,
     mut confirm: impl FnMut(bool) -> anyhow::Result<()>,
 ) -> anyhow::Result<std::process::ExitStatus> {
@@ -1390,7 +1413,7 @@ fn supervise_claude_child(
 
     static PENDING: AtomicU32 = AtomicU32::new(0);
     extern "C" fn relay(signal: libc::c_int) {
-        if matches!(signal, libc::SIGHUP | libc::SIGTERM) {
+        if matches!(signal, libc::SIGHUP | libc::SIGTERM | libc::SIGUSR1) {
             PENDING.fetch_or(1 << signal, Ordering::Relaxed);
         }
     }
@@ -1417,6 +1440,9 @@ fn supervise_claude_child(
     for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
         check(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) })?;
     }
+    if handover {
+        check(unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) })?;
+    }
     let mut command = std::process::Command::new("claude");
     command.args(flags).args(["--resume", native_id]);
     unsafe {
@@ -1439,6 +1465,10 @@ fn supervise_claude_child(
     let mut native = HashMap::new();
     let mut native_status = None;
     let result = (|| loop {
+        anyhow::ensure!(
+            PENDING.load(Ordering::Relaxed) & (1 << libc::SIGUSR1) == 0,
+            "handover launch permit revoked"
+        );
         let launcher_status = child.try_wait()?;
         for pid in descendant_pids(std::process::id())
             .into_iter()
@@ -1630,6 +1660,12 @@ fn pidfd_signal(fd: &std::os::fd::OwnedFd, signal: i32) {
             0,
         )
     };
+}
+
+#[cfg(target_os = "linux")]
+pub fn stop_handover_helper(fd: &std::os::fd::OwnedFd) {
+    pidfd_signal(fd, libc::SIGUSR1);
+    pidfd_signal(fd, libc::SIGCONT);
 }
 
 #[cfg(target_os = "linux")]
@@ -2325,6 +2361,60 @@ async fn respawn_cli_tmux_pane_on(
     Err(PtyError::CreateFailed(format!(
         "tmux respawn-pane failed for {session_name} (pane {pane_id}): {stderr}"
     )))
+}
+
+/// Inspect the exact pane that Restart will replace, then wait for its old helper.
+#[cfg(target_os = "linux")]
+pub async fn wait_for_claude_restart_holder(
+    workspace_id: Uuid,
+    native_id: &str,
+    require_old_helper: bool,
+) -> Result<bool, PtyError> {
+    let socket = cli_tmux_socket();
+    let session = cli_tmux_session_name(workspace_id);
+    let pane = resolve_cli_pane_id_on(socket, &session).await?;
+    let root = exact_cli_pane_pid(socket, &session, &pane)
+        .await
+        .ok_or_else(|| PtyError::CreateFailed("Could not verify the restart pane".into()))?;
+    let listing = process_listing()
+        .await
+        .ok_or_else(|| PtyError::CreateFailed("Could not read restart pane processes".into()))?;
+    if pane_subtree_has_program(&listing, root, "claude") {
+        return Ok(false);
+    }
+    let workspace = workspace_id.to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut found_helper = false;
+    for pid in std::iter::once(root).chain(descendant_pids(root)) {
+        let Some(start) = process_start(pid) else {
+            continue;
+        };
+        if !process_argv(pid).is_some_and(|argv| {
+            argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
+                && argv.get(3).is_some_and(|arg| arg == native_id)
+                && argv.get(6) == Some(&workspace)
+                && argv.get(8).is_some_and(|arg| arg == socket)
+                && argv.get(9) == Some(&pane)
+        }) {
+            continue;
+        }
+        let fd = match open_pidfd(pid) {
+            Ok(fd) => fd,
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+            Err(error) => return Err(PtyError::CreateFailed(error.to_string())),
+        };
+        if process_start(pid).as_deref() != Some(&start) || pidfd_exited(&fd) {
+            continue;
+        }
+        found_helper = true;
+        let fd = tokio::io::unix::AsyncFd::new(fd)
+            .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
+        // Claude can exit before its parent reaps it and drops the conversation lock.
+        let _ = tokio::time::timeout_at(deadline, fd.readable()).await
+            .map_err(|_| PtyError::CreateFailed(format!("Claude resume blocked: conversation lock is busy (holder PIDs: {pid}). Use Restart to retry.")))?
+            .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
+    }
+    Ok(found_helper || !require_old_helper)
 }
 
 /// Read the exact pane identity without changing the terminal.
@@ -3307,6 +3397,44 @@ async fn selected_cli_pane(target: &CliTmuxTarget) -> Option<(String, u32)> {
     let pane = fields.next()?;
     pane.strip_prefix('%')?.parse::<u32>().ok()?;
     Some((pane.to_owned(), fields.next()?.parse().ok()?))
+}
+
+#[cfg(target_os = "linux")]
+async fn exact_cli_pane_pid(socket: &str, session: &str, pane: &str) -> Option<u32> {
+    let output = run_cli_tmux(&[
+        "-L",
+        socket,
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{session_name}\t#{pane_id}\t#{pane_pid}",
+    ])
+    .await
+    .ok()?;
+    let mut fields = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim_end()
+        .split('\t');
+    if fields.next()? != session || fields.next()? != pane {
+        return None;
+    }
+    fields.next()?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+pub async fn claude_processes_in_exact_pane(workspace_id: Uuid, pane: &str) -> Option<Vec<u32>> {
+    let root = exact_cli_pane_pid(
+        cli_tmux_socket(),
+        &cli_tmux_session_name(workspace_id),
+        pane,
+    )
+    .await?;
+    Some(pane_subtree_program_pids(
+        &process_listing().await?,
+        root,
+        "claude",
+    ))
 }
 
 async fn pane_process_listing(target: &CliTmuxTarget) -> Option<(u32, String)> {
@@ -5307,6 +5435,7 @@ mod tests {
                 assert_eq!(actual, expected.as_bytes());
                 if let Some(response) = response {
                     stream.write_all(response.as_bytes()).unwrap();
+                    stream.write_all(&0_i64.to_be_bytes()).unwrap();
                 }
             });
             assert_eq!(

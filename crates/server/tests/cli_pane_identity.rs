@@ -3186,24 +3186,56 @@ async fn passive_launch_and_resume(
     native: &str,
     detached: &DetachedGrandchild,
 ) {
+    use std::time::Duration;
+
     let args_file = bin.join("claude.args");
+    let starts = bin.join("claude.starts");
+    let mut stopped = None;
     for operation in ["attach", "restart", "launch"] {
         if operation == "restart" {
+            let (pid, parent) = fs::read_to_string(&starts)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .split_once(' ')
+                .map(|(pid, parent)| (pid.parse().unwrap(), parent.parse().unwrap()))
+                .unwrap();
+            let helper = StoppedResumeHelper::pause(pid, parent).await;
             fs::write(bin.join("claude.detach"), "").unwrap();
             fs::write(bin.join("claude.exit"), "exit").unwrap();
-            for _ in 0..100 {
-                if local_deployment::cli_activity::probe_workspace_agent(workspace, "claude").await
-                    == local_deployment::cli_activity::AgentPresence::Absent
-                {
-                    break;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while StoppedResumeHelper::identity(pid).unwrap().0 != "Z" {
+                    tokio::task::yield_now().await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            })
+            .await
+            .unwrap();
             wait_for_file(&detached.0).await;
             assert!(detached.live_pid().is_some());
             fs::remove_file(bin.join("claude.exit")).unwrap();
             fs::remove_file(bin.join("claude.detach")).unwrap();
             fs::remove_file(&args_file).unwrap();
+
+            let before = fs::read(&starts).unwrap();
+            let pane_before = fixture_pane_pid(workspace);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("{prefix}/restart"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let body = to_bytes(response.into_body(), 16384).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains(&format!(
+                "conversation lock is busy (holder PIDs: {parent})"
+            )));
+            assert_eq!(fixture_pane_pid(workspace), pane_before);
+            assert_eq!(fs::read(&starts).unwrap(), before);
+            stopped = Some(helper);
         } else if operation == "launch" {
             local_deployment::pty::kill_cli_tmux_session(workspace, "test:background_restore")
                 .await;
@@ -3246,15 +3278,33 @@ async fn passive_launch_and_resume(
             drop(ws);
             listener.abort();
         } else {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::post(format!("{prefix}/{operation}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+            let request = app.clone().oneshot(
+                Request::post(format!("{prefix}/{operation}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+            let response = if let Some(helper) = stopped.take() {
+                let restart = tokio::spawn(request);
+                // Observe the pidfd in this test server before allowing the old helper to exit.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !helper.waiter_pinned() {
+                        assert!(
+                            !restart.is_finished(),
+                            "Restart finished without waiting for the old helper"
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                })
                 .await
                 .unwrap();
+                drop(helper);
+                let response = restart.await.unwrap();
+                assert!(detached.live_pid().is_some());
+                response
+            } else {
+                request.await
+            }
+            .unwrap();
             let status = response.status();
             let body = to_bytes(response.into_body(), 16384).await.unwrap();
             assert_eq!(
@@ -3276,6 +3326,94 @@ async fn passive_launch_and_resume(
         wait_for_file(&args_file).await;
         assert_guarded_child(workspace, native).await;
     }
+}
+
+struct StoppedResumeHelper {
+    pid: u32,
+    start: String,
+}
+
+impl StoppedResumeHelper {
+    fn identity(pid: u32) -> Option<(String, String)> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        Some((fields.next()?.into(), fields.nth(18)?.into()))
+    }
+
+    async fn pause(claude: u32, pid: u32) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_, start) = Self::identity(pid).unwrap();
+        let stat = fs::read_to_string(format!("/proc/{claude}/stat")).unwrap();
+        assert_eq!(
+            stat.rsplit_once(')')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .nth(1)
+                .unwrap(),
+            pid.to_string()
+        );
+        let exe = fs::metadata(env!("CARGO_BIN_EXE_server")).unwrap();
+        let helper = fs::metadata(format!("/proc/{pid}/exe")).unwrap();
+        assert_eq!((helper.dev(), helper.ino()), (exe.dev(), exe.ino()));
+        let helper = Self { pid, start };
+        helper.signal("-STOP");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while Self::identity(pid).unwrap().0 != "T" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        helper
+    }
+
+    fn signal(&self, signal: &str) {
+        if Self::identity(self.pid).is_some_and(|(_, start)| start == self.start) {
+            assert!(
+                Command::new("/bin/kill")
+                    .args([signal, &self.pid.to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+
+    fn waiter_pinned(&self) -> bool {
+        let needle = format!("Pid:\t{}", self.pid);
+        fs::read_dir("/proc/self/fdinfo")
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                fs::read_to_string(entry.path())
+                    .is_ok_and(|info| info.lines().any(|line| line == needle))
+            })
+    }
+}
+
+impl Drop for StoppedResumeHelper {
+    fn drop(&mut self) {
+        self.signal("-CONT");
+    }
+}
+
+fn fixture_pane_pid(workspace: Uuid) -> String {
+    let output = Command::new("/usr/bin/tmux")
+        .args([
+            "-L",
+            &std::env::var("BC_CLI_TMUX_SOCKET").unwrap(),
+            "display-message",
+            "-p",
+            "-t",
+            &local_deployment::pty::cli_tmux_session_name(workspace),
+            "#{pane_pid}",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
 }
 
 async fn assert_guarded_child(workspace: Uuid, native: &str) {

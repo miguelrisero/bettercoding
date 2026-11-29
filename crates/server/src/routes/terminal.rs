@@ -698,6 +698,83 @@ fn codex_mcp_args_for(exe: &str, url: &str) -> Vec<String> {
     ]
 }
 
+/// Keep the saved policy but route the fallback hooks to the current server.
+pub(crate) async fn refresh_handover_hooks(
+    workspace_id: Uuid,
+    spec: &mut CliLaunchSpec,
+    legacy: bool,
+) -> Result<(), ApiError> {
+    let index = spec
+        .base_args
+        .iter()
+        .position(|arg| arg == "--settings")
+        .ok_or_else(|| ApiError::BadGateway("Fallback settings are missing".into()))?
+        + 1;
+    let path = spec
+        .base_args
+        .get(index)
+        .ok_or_else(|| ApiError::BadGateway("Fallback settings path is missing".into()))?;
+    let mut settings: serde_json::Value = serde_json::from_slice(&tokio::fs::read(path).await?)
+        .map_err(|_| ApiError::BadGateway("Fallback settings are invalid".into()))?;
+    settings
+        .as_object_mut()
+        .ok_or_else(|| ApiError::BadGateway("Fallback settings must be an object".into()))?
+        .remove("hooks");
+    if legacy {
+        let policy = claude_mcp_policy(workspace_id).await?;
+        let unrestricted = runs_unrestricted(spec);
+        let mcp = spec
+            .base_args
+            .windows(2)
+            .find(|args| args[0] == "--mcp-config");
+        let strict = spec
+            .base_args
+            .iter()
+            .any(|arg| arg == "--strict-mcp-config");
+        let refused = || {
+            ApiError::BadGateway(
+                "Legacy fallback refused: saved MCP policy differs from the verified policy".into(),
+            )
+        };
+        let positive_policy = match &policy {
+            ClaudeMcpPolicy::All => false,
+            ClaudeMcpPolicy::Allowlist(_) => settings.get("allowedMcpServers").is_some(),
+            ClaudeMcpPolicy::Legacy(_) => strict && mcp.is_some(),
+        };
+        if !positive_policy
+            || settings != policy.settings(unrestricted, unrestricted && mcp.is_some())
+            || strict != policy.legacy_names().is_some()
+        {
+            return Err(refused());
+        }
+        if let Some(args) = mcp {
+            let config: serde_json::Value =
+                serde_json::from_slice(&tokio::fs::read(&args[1]).await?).map_err(|_| refused())?;
+            let saved = config["mcpServers"].as_object().ok_or_else(refused)?;
+            let mut expected = serde_json::Map::new();
+            if let Some(names) = policy.legacy_names() {
+                let home = dirs::home_dir().ok_or_else(refused)?;
+                let user: serde_json::Value =
+                    serde_json::from_slice(&tokio::fs::read(home.join(".claude.json")).await?)
+                        .map_err(|_| refused())?;
+                expected = cli_mcp_servers(Some(&user), Some(&names)).ok_or_else(refused)?;
+            }
+            let mut saved = saved.clone();
+            if unrestricted {
+                saved.remove(MCP_SERVER_NAME);
+            }
+            if saved != expected {
+                return Err(refused());
+            }
+        }
+    }
+    spec.base_args[index] = write_cli_hook_settings(workspace_id, Uuid::new_v4(), settings)
+        .await?
+        .to_string_lossy()
+        .into_owned();
+    Ok(())
+}
+
 /// Write the per-workspace settings file that registers the activity hooks, and
 /// return its path for `claude --settings`.
 ///
