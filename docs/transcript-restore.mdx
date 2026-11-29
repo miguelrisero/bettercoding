@@ -105,3 +105,45 @@ Skip a busy lock and the newest `.jsonl` in each project directory.
 Skip a live process, an open handle, a running execution record, an active pane binding, or an unknown state.
 Include direct CLI sessions and in-CLI session selection only when they share the conversation lock.
 Keep live compression disabled until it has separate owner approval.
+
+## Release check
+
+<Warning>
+  Keep the merged build off the live `:4111` server until both copies pass the real-turn check.
+  Exclude live data and the live `:4111` server from the checks.
+  Obtain separate owner approval for host installation.
+  Obtain separate owner approval for compression.
+</Warning>
+
+Run the real-turn check after merge on a throwaway Linux stack with its own `BC_DATA_DIR`.
+Use a separate, approved Claude test account.
+Use an approved copy of a finished transcript.
+
+<Steps>
+  <Step title="Assign the transcript">
+    Let BetterCoding discover the copy as a `.jsonl` file in the test workspace.
+    Confirm that the transcript has no existing session link.
+    Assign the copy through the unassigned view.
+    Record the copy's UID, GID, mode, nanosecond modification time, and SHA-256 digest.
+    Stage the archive and its recovery record after assignment.
+    Move the test `.jsonl` aside under the conversation lock after both recovery files are durable.
+  </Step>
+  <Step title="Verify the restored file before launch">
+    Verify that the restored file's UID, GID, mode, and nanosecond modification time match the recorded values.
+    Verify that its SHA-256 digest matches the recorded digest.
+  </Step>
+  <Step title="Verify one turn after launch">
+    Disable external tools before launch.
+    Resume the conversation with one prompt.
+    Verify that the resumed conversation uses the same native UUID as the copy.
+    Verify that the transcript starts with the exact bytes of the copy.
+    Verify that the transcript contains exactly one new turn.
+  </Step>
+  <Step title="Check the account retention period">
+    Use a second approved transcript copy with a modification time older than the test account's effective retention period.
+    Record its exact modification time in nanoseconds before you stage its archive.
+    Repeat the assignment and both verification steps for this copy.
+    Hold activation if Claude prunes or skips the older transcript.
+    Report any retention conflict to the CoC.
+  </Step>
+</Steps>
