@@ -124,12 +124,27 @@ Use approved copies of finished transcripts.
 
 ### Test server isolation
 
-Use only a local build of the backend and frontend from the reviewed commit, without pre-release or published binaries.
-Leave `SENTRY_DSN`, `POSTHOG_API_KEY`, `POSTHOG_API_ENDPOINT`, `VITE_SENTRY_DSN`, `VITE_POSTHOG_API_KEY`, and `VITE_POSTHOG_API_ENDPOINT` unset for that build.
+Use only a local backend and frontend build from a fresh clone of the reviewed commit.
+Verify that `git status --porcelain --ignored` returns no output before dependency installation and build steps.
+Run the build with `env -i`.
+Pass only `PATH`, `HOME`, and the toolchain cache settings that the build needs.
+Set `HOME` to a private, empty directory with no `.sentryclirc`.
+Toolchain cache settings include `CARGO_HOME`, `RUSTUP_HOME`, and the pnpm store path.
+Leave `SENTRY_DSN`, `POSTHOG_API_KEY`, `POSTHOG_API_ENDPOINT`, `VITE_SENTRY_DSN`, `VITE_POSTHOG_API_KEY`, `VITE_POSTHOG_API_ENDPOINT`, and `SENTRY_AUTH_TOKEN` unset for that build.
 
-The pre-release workflow supplies telemetry settings at `.github/workflows/pre-release.yml:178–180`, `:336–340`, `:352–356`, `:371–375`, and `:903–907`.
+Verify that `packages/local-web/dist` contains no Sentry DSN or PostHog key after the frontend build.
+Search the output for `sentry.io` and the release PostHog endpoint host.
+Inspect any matches for embedded telemetry settings.
+Stop if the output contains a Sentry DSN or PostHog key.
+Delete all source map files from the frontend output before you embed it in the backend.
+
+The frontend build calls Vite at `packages/local-web/package.json:8`.
+Vite loads the Sentry plugin at `packages/local-web/vite.config.ts:111`.
+Vite enables source maps at `packages/local-web/vite.config.ts:150`.
+The frontend reads its telemetry settings at `packages/local-web/src/app/entry/Bootstrap.tsx:20–41`.
+The pre-release frontend build supplies the upload token and telemetry settings at `.github/workflows/pre-release.yml:174–180`.
+The pre-release workflow supplies backend telemetry settings at `.github/workflows/pre-release.yml:336–340`, `:352–356`, `:371–375`, and `:903–907`.
 The backend reads its build settings at `crates/utils/src/sentry.rs:26–35` and `crates/services/src/services/analytics.rs:22–29`.
-The frontend reads its build settings at `packages/local-web/src/app/entry/Bootstrap.tsx:20–41`.
 
 Set these values for the test server and its child processes only.
 Use fresh private directories and a fresh socket name for each transcript check.
