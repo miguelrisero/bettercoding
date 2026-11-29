@@ -218,12 +218,13 @@ Keep them self-contained with inline scripts and styles, and embed images as `da
 Link other files in the same tab with their own `file_link` URLs.
 The HTML preview sandbox blocks links in the preview from opening new tabs.
 
-In an Input card in the instance's web app, a link to a `file_link` URL for the Input's workspace opens the preview in a new tab, outside the Input frame.
+In the instance's web app, select a `file_link` link for the Input's workspace in an Input card. BetterCoding tries to open the link in a new tab outside the Input frame. Previewable files open there, and other files download.
 The card shows an **Open linked page** link instead when one of these is true:
 - The browser blocks the new tab.
 - Focus is outside the Input frame.
 - The owner used the pointer, touch or keyboard on the BetterCoding page outside the frame in the last 5 seconds.
 
+The host relay forwards requests to another BetterCoding host. It tries a WebRTC connection first and uses a tunnel if that connection is unavailable.
 Previews opened through the host relay (`/api/host/<host id>/…`) have two known limits:
 - In HTML and SVG previews, the browser blocks relative assets whose URLs resolve under `/api/host/<host id>/…`.
 - Host-relayed previews require a WebRTC connection to the host. The fallback tunnel returns HTTP 403 (Forbidden) for file requests.
