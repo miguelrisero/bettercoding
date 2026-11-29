@@ -61,13 +61,21 @@ fn zombie_leader_does_not_hide_live_group_worker() {
     std::fs::write(root.join("stat"), b"123 (leader) Z 1 123 123").unwrap();
     let worker = root.join("task/124/stat");
     std::fs::write(&worker, b"124 (worker) S 1 123 123").unwrap();
-    assert!(live_group_task(root, 123).unwrap());
+    assert_eq!(group_member_state(root, 123).unwrap(), GroupState::Live);
     std::fs::write(worker, b"124 (worker) Z 1 123 123").unwrap();
-    assert!(!live_group_task(root, 123).unwrap());
+    assert_eq!(group_member_state(root, 123).unwrap(), GroupState::Zombies);
 }
 
 #[cfg(target_os = "linux")]
-fn live_group_task(path: &std::path::Path, group: i32) -> std::io::Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+enum GroupState {
+    Absent,
+    Zombies,
+    Live,
+}
+
+#[cfg(target_os = "linux")]
+fn group_member_state(path: &std::path::Path, group: i32) -> std::io::Result<GroupState> {
     let no_task = |error: &std::io::Error| {
         error.kind() == std::io::ErrorKind::NotFound
             || error.raw_os_error() == Some(nix::libc::ESRCH)
@@ -80,22 +88,26 @@ fn live_group_task(path: &std::path::Path, group: i32) -> std::io::Result<bool> 
                 .and_then(|name| name.to_str())
                 .and_then(|pid| pid.parse().ok())
                 .and_then(|pid| nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid))).ok());
-            return Ok(member.is_some_and(|pid| pid.as_raw() == group));
+            return Ok(if member.is_some_and(|pid| pid.as_raw() == group) {
+                GroupState::Live
+            } else {
+                GroupState::Absent
+            });
         }
         Err(error) => return Err(error),
     };
     let mut fields = proc_stat_fields(&stat)?;
     let state = fields.next();
     if fields.nth(1).and_then(|field| field.parse::<i32>().ok()) != Some(group) {
-        return Ok(false);
+        return Ok(GroupState::Absent);
     }
-    if !matches!(state, Some("Z" | "X")) {
-        return Ok(true);
+    if state != Some("Z") {
+        return Ok(GroupState::Live);
     }
     // A thread-group leader can be a zombie while its workers still write.
     let tasks = match std::fs::read_dir(path.join("task")) {
         Ok(tasks) => tasks,
-        Err(error) if no_task(&error) => return Ok(false),
+        Err(error) if no_task(&error) => return Ok(GroupState::Absent),
         Err(error) => return Err(error),
     };
     for task in tasks {
@@ -104,11 +116,11 @@ fn live_group_task(path: &std::path::Path, group: i32) -> std::io::Result<bool> 
             Err(error) if no_task(&error) => continue,
             Err(error) => return Err(error),
         };
-        if !matches!(proc_stat_fields(&stat)?.next(), Some("Z" | "X")) {
-            return Ok(true);
+        if proc_stat_fields(&stat)?.next() != Some("Z") {
+            return Ok(GroupState::Live);
         }
     }
-    Ok(false)
+    Ok(GroupState::Zombies)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -128,7 +140,7 @@ async fn clean_zombie_group_reaps_without_term_grace() {
     .await
     .unwrap();
     let started = std::time::Instant::now();
-    reap_guarded_group(&mut child, &mut None, true, scan_live_group)
+    reap_guarded_group(&mut child, &mut None, true, scan_group)
         .await
         .unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
@@ -138,7 +150,10 @@ async fn clean_zombie_group_reaps_without_term_grace() {
 #[tokio::test]
 async fn denied_or_hidden_group_escalates_before_lock_release() {
     use std::{
-        os::unix::fs::{DirBuilderExt, MetadataExt},
+        os::unix::{
+            fs::{DirBuilderExt, MetadataExt},
+            process::ExitStatusExt,
+        },
         path::Path,
         process::Stdio,
     };
@@ -222,18 +237,157 @@ async fn denied_or_hidden_group_escalates_before_lock_release() {
         assert!(futures::poll!(&mut cleanup).is_pending());
         assert_eq!(kill(group, None), Ok(()));
         assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));
-        tokio::time::timeout(Duration::from_secs(5), cleanup)
-            .await
-            .unwrap()
-            .unwrap();
-        // The group wait can reap this sibling before its own handle observes exit.
-        if let Err(error) = member.wait().await {
-            assert_eq!(error.raw_os_error(), Some(nix::libc::ECHILD));
-        }
+        let (result, member_status) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(cleanup, member.wait())
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(member_status.unwrap().signal(), Some(nix::libc::SIGKILL));
         assert_eq!(kill(group, None), Err(Errno::ESRCH));
         drop(lock);
         assert!(acquire().is_ok());
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn cleanup_reads_mount_options_for_each_group() {
+    use command_group::AsyncCommandGroup;
+
+    let options = std::cell::Cell::new("rw");
+    let read_mountinfo = || {
+        Ok(format!(
+            "40 31 0:28 / /proc rw - proc proc {}",
+            options.get()
+        ))
+    };
+    for restricted in [false, true] {
+        let mut leader = tokio::process::Command::new("/bin/true")
+            .kill_on_drop(true)
+            .group_spawn()
+            .unwrap();
+        wait_for_zombie_leader(&leader).await;
+        let started = std::time::Instant::now();
+        reap_guarded_group_with_mountinfo(&mut leader, &mut None, read_mountinfo)
+            .await
+            .unwrap();
+        if restricted {
+            assert!(started.elapsed() >= Duration::from_secs(2));
+        } else {
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+        options.set("rw,hidepid=2");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn zombie_with_another_parent_does_not_keep_the_lock() {
+    use std::{
+        os::unix::fs::{DirBuilderExt, MetadataExt},
+        path::Path,
+        process::Stdio,
+    };
+
+    use command_group::AsyncCommandGroup;
+    use nix::{sys::signal::kill, unistd::Pid};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    use crate::claude_transcript_restore::{ConversationLock, RestoreError};
+
+    let fixture =
+        tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).unwrap();
+    let root = fixture.path();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("projects"))
+        .unwrap();
+    let uid = std::fs::metadata(root).unwrap().uid();
+    let acquire = || {
+        ConversationLock::acquire(
+            root,
+            Some(root),
+            root,
+            "11111111-1111-4111-8111-111111111111",
+            uid,
+        )
+    };
+    let lock = acquire().unwrap();
+    let mut leader = tokio::process::Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .group_spawn()
+        .unwrap();
+    let group = leader.id().unwrap() as i32;
+    let mut parent = tokio::process::Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            r#"
+import os, sys
+pid = os.fork()
+if pid == 0:
+    os.setpgid(0, int(sys.argv[1]))
+    os._exit(0)
+result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+print(pid if result.si_status == 0 else 0, flush=True)
+try:
+    sys.stdin.buffer.read(1)
+finally:
+    os.waitpid(pid, 0)
+"#,
+        ])
+        .arg(group.to_string())
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    // Closing the gate lets the other parent reap its zombie.
+    let gate = parent.stdin.take().unwrap();
+    let mut output = BufReader::new(parent.stdout.take().unwrap()).lines();
+    let pid: u32 = tokio::time::timeout(Duration::from_secs(2), output.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(pid > 0);
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+    let mut fields = proc_stat_fields(&stat).unwrap();
+    assert_eq!(fields.next(), Some("Z"));
+    assert_eq!(
+        fields.next().unwrap().parse::<u32>().unwrap(),
+        parent.id().unwrap()
+    );
+    drop(leader.inner().stdin.take());
+    wait_for_zombie_leader(&leader).await;
+    assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));
+    let result = reap_guarded_group(&mut leader, &mut None, true, scan_group).await;
+    let group_still_exists = kill(Pid::from_raw(-group), None);
+    let lock_available = result.is_ok() && {
+        drop(lock);
+        acquire().is_ok()
+    };
+    drop(gate);
+    assert!(parent.wait().await.unwrap().success());
+    result.unwrap();
+    assert_eq!(group_still_exists, Ok(()));
+    assert!(lock_available);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+async fn wait_for_zombie_leader(child: &AsyncGroupChild) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while process_exit_status(child).unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -257,20 +411,25 @@ fn proc_mount_is_unrestricted(mountinfo: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn scan_live_group(group: i32) -> std::io::Result<bool> {
+fn scan_group(group: i32) -> std::io::Result<GroupState> {
+    let mut state = GroupState::Absent;
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
         if entry
             .file_name()
             .to_str()
             .and_then(|name| name.parse::<u32>().ok())
-            .is_some()
-            && live_group_task(&entry.path(), group)?
+            .is_none()
         {
-            return Ok(true);
+            continue;
+        }
+        match group_member_state(&entry.path(), group)? {
+            GroupState::Live => return Ok(GroupState::Live),
+            GroupState::Zombies => state = GroupState::Zombies,
+            GroupState::Absent => {}
         }
     }
-    Ok(false)
+    Ok(state)
 }
 
 #[cfg(target_os = "linux")]
@@ -278,12 +437,20 @@ pub async fn reap_guarded_process_group(
     child: &mut AsyncGroupChild,
     reaped_group: &mut Option<i32>,
 ) -> std::io::Result<()> {
-    static UNRESTRICTED_PROC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let unrestricted = *UNRESTRICTED_PROC.get_or_init(|| {
+    reap_guarded_group_with_mountinfo(child, reaped_group, || {
         std::fs::read_to_string("/proc/self/mountinfo")
-            .is_ok_and(|mountinfo| proc_mount_is_unrestricted(&mountinfo))
-    });
-    reap_guarded_group(child, reaped_group, unrestricted, scan_live_group).await
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn reap_guarded_group_with_mountinfo(
+    child: &mut AsyncGroupChild,
+    reaped_group: &mut Option<i32>,
+    mountinfo: impl FnOnce() -> std::io::Result<String>,
+) -> std::io::Result<()> {
+    let unrestricted = mountinfo().is_ok_and(|mountinfo| proc_mount_is_unrestricted(&mountinfo));
+    reap_guarded_group(child, reaped_group, unrestricted, scan_group).await
 }
 
 #[cfg(target_os = "linux")]
@@ -291,12 +458,15 @@ async fn reap_guarded_group(
     child: &mut AsyncGroupChild,
     reaped_group: &mut Option<i32>,
     unrestricted_proc: bool,
-    scan: impl FnOnce(i32) -> std::io::Result<bool>,
+    scan: impl Fn(i32) -> std::io::Result<GroupState>,
 ) -> std::io::Result<()> {
     use command_group::{Signal, UnixChildExt};
     use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
 
+    let mut reliable_scan = unrestricted_proc;
+    let deadline;
     let pid = if let Some(pid) = *reaped_group {
+        deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         pid
     } else {
         let pid = child
@@ -327,26 +497,52 @@ async fn reap_guarded_group(
             }
         };
         let exited = verify()?;
-        let clean_scan = unrestricted_proc && matches!(scan(pid), Ok(false));
+        let clean_scan = reliable_scan
+            && match scan(pid) {
+                Ok(GroupState::Zombies) => true,
+                Ok(GroupState::Live | GroupState::Absent) => false,
+                Err(_) => {
+                    reliable_scan = false;
+                    false
+                }
+            };
         if !exited || !clean_scan {
             signal(Signal::SIGTERM)?;
             tokio::time::sleep(Duration::from_secs(2)).await;
             signal(Signal::SIGKILL)?;
         }
-        child.wait().await?;
+        deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        tokio::time::timeout_at(deadline, child.inner().wait())
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "process group leader did not exit",
+                )
+            })??;
         *reaped_group = Some(pid);
         pid
     };
 
     // After reap, the group ID can be reused. Only probe it; never signal it again.
     let group = Pid::from_raw(-pid);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout_at(deadline, async {
         loop {
             match kill(group, None) {
                 Err(Errno::ESRCH) => return Ok(()),
-                Ok(()) | Err(Errno::EPERM) => tokio::time::sleep(Duration::from_millis(25)).await,
+                Ok(()) => {
+                    if reliable_scan {
+                        match scan(pid) {
+                            Ok(GroupState::Zombies) => return Ok(()),
+                            Ok(GroupState::Live | GroupState::Absent) => {}
+                            Err(_) => reliable_scan = false,
+                        }
+                    }
+                }
+                Err(Errno::EPERM) => reliable_scan = false,
                 Err(error) => return Err(error.into()),
             }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await

@@ -205,17 +205,32 @@ impl ProtocolPeer {
     }
 
     async fn send_json<T: serde::Serialize>(&self, message: &T) -> Result<(), ExecutorError> {
+        self.send_json_checked(message, None).await
+    }
+
+    async fn send_json_checked<T: serde::Serialize>(
+        &self,
+        message: &T,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), ExecutorError> {
         let json = serde_json::to_string(message)?;
         let mut stdin = self.stdin.lock().await;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ExecutorError::StartCancelled);
+        }
         stdin.write_all(json.as_bytes()).await?;
         stdin.write_all(b"\n").await?;
         stdin.flush().await?;
         Ok(())
     }
 
-    pub async fn send_user_message(&self, content: String) -> Result<(), ExecutorError> {
+    pub async fn send_user_message(
+        &self,
+        content: String,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), ExecutorError> {
         let message = Message::new_user(content);
-        self.send_json(&message).await
+        self.send_json_checked(&message, cancel).await
     }
 
     pub async fn initialize(&self, hooks: Option<serde_json::Value>) -> Result<(), ExecutorError> {

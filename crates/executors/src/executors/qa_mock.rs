@@ -66,6 +66,10 @@ impl StandardCodingAgentExecutor for QaMockExecutor {
         );
 
         let mut cmd = mock_command(current_dir, &script, env);
+        if let Err(error) = env.check_start_cancel() {
+            let _ = tokio::fs::remove_file(&log_file).await;
+            return Err(error);
+        }
         let child = cmd.group_spawn_no_window().map_err(ExecutorError::Io)?;
         Ok(SpawnedChild::from(child))
     }

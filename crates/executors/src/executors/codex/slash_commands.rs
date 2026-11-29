@@ -76,6 +76,7 @@ impl Codex {
                         let message = format!(
                             "`{DEFAULT_PROJECT_DOC_FILENAME}` already exists. Skipping `/init` to avoid overwriting it."
                         );
+                        env.check_start_cancel()?;
                         self.return_static_reply(current_dir, Ok(message)).await
                     } else {
                         self.spawn_agent_with_prompt(
@@ -93,6 +94,7 @@ impl Codex {
                             .await
                     }
                     None => {
+                        env.check_start_cancel()?;
                         self.return_static_reply(
                             current_dir,
                             Ok("_No active session to compact._".to_string()),
@@ -150,6 +152,7 @@ impl Codex {
         let session_id = session_id.map(|s| s.to_string());
         let (_, session_fast) = resolve_model(self.model.as_deref());
         let thread_start_params = self.build_thread_start_params(current_dir);
+        let start_cancel = env.start_cancel.clone();
 
         self.spawn_app_server(
             current_dir,
@@ -166,7 +169,9 @@ impl Codex {
                             .await?;
                         let thread_id = fork_response.thread.id;
                         tracing::debug!("forked thread for compact, new thread_id={thread_id}");
-                        client.thread_compact_start(thread_id).await?;
+                        client
+                            .thread_compact_start(thread_id, start_cancel.as_ref())
+                            .await?;
                     }
                     CodexSlashCommand::Status => {
                         let message =

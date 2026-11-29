@@ -1419,7 +1419,7 @@ pub trait ContainerService {
                 .remove(&execution_process.id);
             let status = if matches!(
                 start_error,
-                ContainerError::ExecutorError(ExecutorError::ClaudeResumeCancelled)
+                ContainerError::ExecutorError(ExecutorError::StartCancelled)
             ) {
                 ExecutionProcessStatus::Killed
             } else {

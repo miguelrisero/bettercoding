@@ -86,16 +86,17 @@ impl ExecutorAction {
         inventory_hint: Option<std::path::PathBuf>,
         start_cancel: Option<crate::executors::CancellationToken>,
     ) -> Result<SpawnedChild, ExecutorError> {
+        let mut env = env.clone();
+        env.start_cancel = start_cancel;
+        env.check_start_cancel()?;
         #[cfg(target_os = "linux")]
         if self.claude_resume_id().is_some() {
-            let mut env = env.clone();
             env.claude_resume_budget = Some(budget);
             env.claude_inventory_hint = inventory_hint;
-            env.claude_start_cancel = start_cancel;
             return self.spawn(current_dir, approvals, &env).await;
         }
-        let _ = (inventory_hint, start_cancel);
-        tokio::time::timeout(budget, self.spawn(current_dir, approvals, env))
+        let _ = inventory_hint;
+        tokio::time::timeout(budget, self.spawn(current_dir, approvals, &env))
             .await
             .map_err(|_| ExecutorError::LaunchTimeout)?
     }

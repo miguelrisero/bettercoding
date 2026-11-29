@@ -83,8 +83,8 @@ pub enum ExecutorError {
     ClaudeTranscriptRestore(String),
     #[error("Process took more than 30 seconds to start")]
     LaunchTimeout,
-    #[error("Claude resume was stopped during startup")]
-    ClaudeResumeCancelled,
+    #[error("Executor was stopped during startup")]
+    StartCancelled,
     #[cfg(target_os = "linux")]
     #[error("Claude stdio setup failed: {error}")]
     ClaudeStdio {

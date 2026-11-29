@@ -934,7 +934,14 @@ IFS= read -r release < .headless-gate
         headless_finish_dispatches_same_conversation(&deployment, root, &dirs).await;
         tracking_failure_reaps_headless_child(&deployment, root, &dirs).await;
     }
-    for mode in ["corrupt", "stop", "early-stop", "drop-launch"] {
+    for mode in [
+        "corrupt",
+        "stop",
+        "early-stop",
+        "drop-launch",
+        #[cfg(debug_assertions)]
+        "drop-initial",
+    ] {
         corrupt_headless_resume_preserves_queue(&app, &deployment, root, &dirs, mode).await;
     }
     shutdown.cancel();
@@ -1119,6 +1126,7 @@ async fn corrupt_headless_resume_preserves_queue(
     mode: &str,
 ) {
     let cancelled = mode != "corrupt";
+    let initial = mode == "drop-initial";
     use db::models::{
         coding_agent_turn::{CodingAgentTurn, CreateCodingAgentTurn},
         execution_process::{
@@ -1197,9 +1205,11 @@ async fn corrupt_headless_resume_preserves_queue(
     )
     .await
     .unwrap();
-    CodingAgentTurn::update_agent_session_id(pool, previous.id, &native)
-        .await
-        .unwrap();
+    if !initial {
+        CodingAgentTurn::update_agent_session_id(pool, previous.id, &native)
+            .await
+            .unwrap();
+    }
     ExecutionProcess::update_completion(
         pool,
         previous.id,
@@ -1208,7 +1218,7 @@ async fn corrupt_headless_resume_preserves_queue(
     )
     .await
     .unwrap();
-    let claimed = if mode == "drop-launch" {
+    let claimed = if mode == "drop-launch" || initial {
         use db::models::session_queued_message::QueuedMessageSource;
 
         SessionQueuedMessage::store(
@@ -1243,12 +1253,21 @@ async fn corrupt_headless_resume_preserves_queue(
     let before = (fs::read(&archive).unwrap(), fs::read(&record).unwrap());
     use services::services::container::ContainerService;
     let container = deployment.container();
-    let early_gate = if mode == "early-stop" {
+    let early_gate = if mode == "early-stop" || initial {
         Some(container.msg_stores().write().await)
     } else {
         None
     };
-    if cancelled {
+    #[cfg(debug_assertions)]
+    let _initial_cleanup = initial.then(|| {
+        let gate = cwd.join(".headless-gate");
+        fifo(&gate);
+        FixtureHeadlessChild {
+            gate,
+            cwd: cwd.clone(),
+        }
+    });
+    if cancelled && !initial {
         fifo(&cwd.join(".restore-gate"));
         fs::write(
             root.join("bin/headless-decoder-cwd"),
@@ -1299,6 +1318,7 @@ async fn corrupt_headless_resume_preserves_queue(
             assert_eq!(row.state, QueuedMessageState::Pasting);
             response.abort();
             assert!(response.await.unwrap_err().is_cancelled());
+            drop(early_gate);
             let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
                     let row = SessionQueuedMessage::find_by_id(pool, id)
@@ -1318,6 +1338,25 @@ async fn corrupt_headless_resume_preserves_queue(
                 row.failure_reason.as_deref(),
                 Some(ABNORMAL_EXECUTOR_QUEUE_HOLD)
             );
+            if initial {
+                assert!(matches!(
+                    current.executor_action().unwrap().typ(),
+                    ExecutorActionType::CodingAgentInitialRequest(_)
+                ));
+                #[cfg(debug_assertions)]
+                assert!(!FIXTURE_HEADLESS_SPAWNS.lock().unwrap().contains_key(&cwd));
+                assert!(!cwd.join(".headless-args").exists());
+                assert!(!cwd.join(".restore-ready").exists());
+                assert_eq!(
+                    ExecutionProcess::find_by_id(pool, current.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    ExecutionProcessStatus::Killed
+                );
+                return;
+            }
             container
                 .stop_execution(&current, ExecutionProcessStatus::Killed)
                 .await

@@ -10,6 +10,7 @@ pub async fn launch_codex_review(
     resume_session: Option<String>,
     review_target: ReviewTarget,
     client: Arc<AppServerClient>,
+    start_cancel: &crate::executors::CancellationToken,
 ) -> Result<(), ExecutorError> {
     let account = client.get_account().await?;
     if account.requires_openai_auth && account.account.is_none() {
@@ -36,7 +37,9 @@ pub async fn launch_codex_review(
     };
 
     client.register_session(&thread_id).await?;
-    client.start_review(thread_id, review_target).await?;
+    client
+        .start_review(thread_id, review_target, start_cancel)
+        .await?;
 
     Ok(())
 }

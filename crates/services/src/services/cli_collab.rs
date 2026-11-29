@@ -1018,12 +1018,18 @@ impl CliCollabService {
 
         let dispatched = if cancel.is_cancelled() {
             Err(super::container::ContainerError::from(
-                executors::executors::ExecutorError::ClaudeResumeCancelled,
+                executors::executors::ExecutorError::StartCancelled,
             )
             .into())
         } else {
             self.dispatcher
-                .dispatch_cancellable(session, prompt, executor_config, dispatch_context, cancel)
+                .dispatch_cancellable(
+                    session,
+                    prompt,
+                    executor_config,
+                    dispatch_context,
+                    cancel.clone(),
+                )
                 .await
         };
         if let Err(error) = WorkspaceSpawnReservation::release(
@@ -1055,14 +1061,15 @@ impl CliCollabService {
                 let destructive_reset_applied = error
                     .downcast_ref::<DestructiveRetryResetAppliedError>()
                     .is_some();
-                let cancelled = error.chain().any(|source| {
-                    matches!(
-                        source.downcast_ref::<super::container::ContainerError>(),
-                        Some(super::container::ContainerError::ExecutorError(
-                            executors::executors::ExecutorError::ClaudeResumeCancelled
-                        ))
-                    )
-                });
+                let cancelled = cancel.is_cancelled()
+                    || error.chain().any(|source| {
+                        matches!(
+                            source.downcast_ref::<super::container::ContainerError>(),
+                            Some(super::container::ContainerError::ExecutorError(
+                                executors::executors::ExecutorError::StartCancelled
+                            ))
+                        )
+                    });
                 let failure_reason = if cancelled {
                     ABNORMAL_EXECUTOR_QUEUE_HOLD
                 } else if destructive_reset_applied {
@@ -2782,7 +2789,7 @@ mod tests {
             ) -> AnyhowResult<ExecutionProcess> {
                 if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Err(super::super::container::ContainerError::ExecutorError(
-                        executors::executors::ExecutorError::ClaudeResumeCancelled,
+                        executors::executors::ExecutorError::StartCancelled,
                     )
                     .into());
                 }

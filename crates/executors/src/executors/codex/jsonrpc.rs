@@ -203,7 +203,7 @@ impl JsonRpcPeer {
     {
         let raw = serde_json::to_string(message)
             .map_err(|err| ExecutorError::Io(io::Error::other(err.to_string())))?;
-        self.send_raw(&raw).await
+        self.send_raw(&raw, None).await
     }
 
     pub async fn request<R, T>(
@@ -212,18 +212,31 @@ impl JsonRpcPeer {
         message: &T,
         label: &str,
         cancel: CancellationToken,
+        start_cancel: Option<&CancellationToken>,
     ) -> Result<R, ExecutorError>
     where
         R: DeserializeOwned + Debug,
         T: Serialize + Sync,
     {
-        let receiver = self.register(request_id).await;
-        self.send(message).await?;
+        let raw = serde_json::to_string(message)
+            .map_err(|err| ExecutorError::Io(io::Error::other(err.to_string())))?;
+        let receiver = self.register(request_id.clone()).await;
+        if let Err(error) = self.send_raw(&raw, start_cancel).await {
+            self.pending.lock().await.remove(&request_id);
+            return Err(error);
+        }
         await_response(receiver, label, cancel).await
     }
 
-    async fn send_raw(&self, payload: &str) -> Result<(), ExecutorError> {
+    async fn send_raw(
+        &self,
+        payload: &str,
+        start_cancel: Option<&CancellationToken>,
+    ) -> Result<(), ExecutorError> {
         let mut guard = self.stdin.lock().await;
+        if start_cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ExecutorError::StartCancelled);
+        }
         guard
             .write_all(payload.as_bytes())
             .await

@@ -83,8 +83,7 @@ pub struct ExecutionEnv {
     pub(crate) claude_resume_budget: Option<std::time::Duration>,
     #[cfg(target_os = "linux")]
     pub(crate) claude_inventory_hint: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
-    pub(crate) claude_start_cancel: Option<crate::executors::CancellationToken>,
+    pub(crate) start_cancel: Option<crate::executors::CancellationToken>,
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) stall_claude_launch: bool,
     pub repo_context: RepoContext,
@@ -105,14 +104,24 @@ impl ExecutionEnv {
             claude_resume_budget: None,
             #[cfg(target_os = "linux")]
             claude_inventory_hint: None,
-            #[cfg(target_os = "linux")]
-            claude_start_cancel: None,
+            start_cancel: None,
             #[cfg(all(test, target_os = "linux"))]
             stall_claude_launch: false,
             repo_context,
             commit_reminder,
             commit_reminder_prompt,
         }
+    }
+
+    pub(crate) fn check_start_cancel(&self) -> Result<(), crate::executors::ExecutorError> {
+        if self
+            .start_cancel
+            .as_ref()
+            .is_some_and(crate::executors::CancellationToken::is_cancelled)
+        {
+            return Err(crate::executors::ExecutorError::StartCancelled);
+        }
+        Ok(())
     }
 
     /// Insert an environment variable

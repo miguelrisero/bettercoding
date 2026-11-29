@@ -1747,7 +1747,7 @@ async fn prepare_claude_resume(
     }
     let native_id = native_id.to_owned();
     let hint = env.claude_inventory_hint.clone();
-    let cancel = env.claude_start_cancel.clone().unwrap_or_default();
+    let cancel = env.start_cancel.clone().unwrap_or_default();
     let result = tokio::task::spawn_blocking(move || {
         let cwd = std::path::absolute(cwd).map_err(|source| RestoreError::Io {
             operation: "resolve Claude working directory",
@@ -1770,7 +1770,7 @@ async fn prepare_claude_resume(
     .await
     .map_err(|error| ExecutorError::ClaudeTranscriptRestore(error.to_string()))?;
     result.map_err(|error| match error {
-        RestoreError::Cancelled => ExecutorError::ClaudeResumeCancelled,
+        RestoreError::Cancelled => ExecutorError::StartCancelled,
         error => ExecutorError::ClaudeTranscriptRestore(error.to_string()),
     })
 }
@@ -1848,14 +1848,6 @@ impl ClaudeCode {
                 std::future::pending::<()>().await;
             }
             let (program_path, args) = command_parts.into_resolved().await?;
-            #[cfg(target_os = "linux")]
-            if env
-                .claude_start_cancel
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-            {
-                return Err(ExecutorError::ClaudeResumeCancelled);
-            }
             let mut command = Command::new(program_path);
             command
                 .kill_on_drop(true)
@@ -1872,6 +1864,7 @@ impl ClaudeCode {
                 command.env_remove("ANTHROPIC_API_KEY");
                 tracing::info!("ANTHROPIC_API_KEY removed from environment");
             }
+            env.check_start_cancel()?;
             Ok::<_, ExecutorError>(command.group_spawn_no_window()?)
         };
         #[cfg(target_os = "linux")]
@@ -1929,6 +1922,7 @@ impl ClaudeCode {
         let repo_context = env.repo_context.clone();
         let commit_reminder_prompt = env.commit_reminder_prompt.clone();
         let cancel_for_task = cancel.clone();
+        let start_cancel = env.start_cancel.clone();
         tokio::spawn(async move {
             let log_writer = LogWriter::new(new_stdout);
             let client = ClaudeAgentClient::new(
@@ -1955,7 +1949,10 @@ impl ClaudeCode {
             }
 
             // Send user message
-            if let Err(e) = protocol_peer.send_user_message(prompt_clone).await {
+            if let Err(e) = protocol_peer
+                .send_user_message(prompt_clone, start_cancel.as_ref())
+                .await
+            {
                 tracing::error!("Failed to send prompt: {e}");
                 let _ = log_writer
                     .log_raw(&format!("Error: Failed to send prompt - {e}"))

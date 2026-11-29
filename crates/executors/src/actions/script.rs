@@ -66,6 +66,7 @@ impl Executable for ScriptRequest {
         // Apply environment variables
         env.apply_to_command(&mut command);
 
+        env.check_start_cancel()?;
         let child = command.group_spawn_no_window()?;
 
         Ok(child.into())
