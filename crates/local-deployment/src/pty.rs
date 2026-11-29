@@ -254,9 +254,22 @@ fn cli_bootstrap_with_exit(
         None => format!("printf '\\n  [!] %s is not installed or not on PATH.\\n\\n' {prog}"),
     };
 
-    // Agent environment first, so it applies to every launch form below (and
-    // to the fallback shell the pane drops into). The parent session's values
-    // go before BetterCoding's own exports.
+    let env = cli_bootstrap_environment(spec);
+    if queued_claude || claude_resume.is_some() && busy_resume.is_none() {
+        return format!(r#"{env}{launch}; exec "${{SHELL:-/bin/sh}}""#);
+    }
+
+    let exit = if on_exit.is_empty() {
+        String::new()
+    } else {
+        format!(" {on_exit}")
+    };
+    format!(
+        r#"{env}if command -v {prog} >/dev/null 2>&1; then {launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
+    )
+}
+
+fn cli_bootstrap_environment(spec: &CliLaunchSpec) -> String {
     let mut env = clear_parent_claude_session_env();
     env.extend(
         cli_launch_env(&spec.program)
@@ -271,19 +284,7 @@ fn cli_bootstrap_with_exit(
     } else {
         env.push_str("unset BC_SHORT_TMP; ");
     }
-
-    if queued_claude || claude_resume.is_some() && busy_resume.is_none() {
-        return format!(r#"{env}{launch}; exec "${{SHELL:-/bin/sh}}""#);
-    }
-
-    let exit = if on_exit.is_empty() {
-        String::new()
-    } else {
-        format!(" {on_exit}")
-    };
-    format!(
-        r#"{env}if command -v {prog} >/dev/null 2>&1; then {launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
-    )
+    env
 }
 
 const CLAUDE_RESUME_COMMAND: &str = "claude-resume";
@@ -435,7 +436,65 @@ impl ClaudeResumeAttempt {
         Ok(attempt)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn handover_bootstrap(
+        &self,
+        spec: &CliLaunchSpec,
+        exit: &Path,
+        socket: &Path,
+        attempt: Uuid,
+        binding: Uuid,
+        capability: &str,
+    ) -> String {
+        let permit = [
+            "--launch-permit-socket".to_owned(),
+            socket.to_string_lossy().into_owned(),
+            attempt.to_string(),
+            binding.to_string(),
+        ];
+        let env = cli_bootstrap_environment(spec);
+        let command = self.command_with_options(spec, &permit);
+        let cap = shell_single_quote(capability);
+        let exit = shell_single_quote(&exit.to_string_lossy());
+        format!(
+            "{env}export BC_HANDOVER_CAPABILITY={cap} BC_HANDOVER_OPERATION_ID=''; {command}; printf 'exited\\n' > {exit}; exec \"${{SHELL:-/bin/sh}}\""
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn handover_receipts(&self) -> &Path {
+        &self.0.directory
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn handover_agent_running(&self, pane: &str, helper: u32) -> bool {
+        self.agent_running(
+            cli_tmux_socket(),
+            &cli_tmux_session_name(self.0.workspace_id),
+            pane,
+            helper,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pin_handover_helper(
+        &self,
+        pid: u32,
+        start: &str,
+    ) -> std::io::Result<std::os::fd::OwnedFd> {
+        let fd = pin_handover_helper(pid, start, &self.0.directory.join("result"))?;
+        if !self.helper_matches(pid) {
+            return Err(std::io::Error::other("handover helper executable mismatch"));
+        }
+        Ok(fd)
+    }
+
     fn command(&self, spec: &CliLaunchSpec) -> String {
+        self.command_with_options(spec, &[])
+    }
+
+    fn command_with_options(&self, spec: &CliLaunchSpec, options: &[String]) -> String {
         let inner = &self.0;
         let result = inner.directory.join("result");
         let exe = inner.executable.to_str().unwrap();
@@ -457,8 +516,9 @@ impl ClaudeResumeAttempt {
             .map(shell_single_quote)
             .chain([r#""${TMUX_PANE:-}""#.into()])
             .chain(
-                spec.session_args
+                options
                     .iter()
+                    .chain(&spec.session_args)
                     .chain(&spec.base_args)
                     .map(|arg| shell_single_quote(arg)),
             )
@@ -812,6 +872,35 @@ fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
 }
 
 #[cfg(target_os = "linux")]
+fn wait_for_handover_permit(
+    path: &Path,
+    attempt: Uuid,
+    binding: Uuid,
+) -> anyhow::Result<std::os::unix::net::UnixStream> {
+    use std::{io::Read, os::unix::net::UnixStream};
+
+    use anyhow::Context;
+
+    let exchange = || -> std::io::Result<_> {
+        let mut stream = UnixStream::connect(path)?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+        let request = format!("{attempt} {binding}\n");
+        stream.write_all(request.as_bytes())?;
+        let mut reply = [0; 74];
+        stream.read_exact(&mut reply)?;
+        stream.set_nonblocking(true)?;
+        Ok((stream, reply == request.as_bytes()))
+    };
+    let (stream, matched) = exchange().context("handover launch permit closed or unavailable")?;
+    anyhow::ensure!(
+        matched,
+        "handover launch permit names a different attempt or binding"
+    );
+    Ok(stream)
+}
+
+#[cfg(target_os = "linux")]
 fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
     use std::os::unix::process::ExitStatusExt;
 
@@ -830,6 +919,24 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
     ] = args
     else {
         anyhow::bail!("missing helper arguments, including the tmux socket or --diagnostic");
+    };
+    let (permit, flags) = match flags {
+        [option, path, attempt, binding, flags @ ..] if option == "--launch-permit-socket" => {
+            let uuid = |value: &std::ffi::OsString| {
+                value
+                    .to_str()
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .ok_or_else(|| anyhow::anyhow!("invalid handover permit identity"))
+            };
+            (
+                Some((Path::new(path), uuid(attempt)?, uuid(binding)?)),
+                flags,
+            )
+        }
+        [option, ..] if option == "--launch-permit-socket" => {
+            anyhow::bail!("missing handover permit arguments");
+        }
+        _ => (None, flags),
     };
     let socket = socket
         .to_str()
@@ -859,6 +966,10 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
     let fence = fence
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("invalid workspace reservation fence"))?;
+    anyhow::ensure!(
+        permit.is_none() || (!diagnostic && fence != "--queued"),
+        "handover requires its own pane reservation"
+    );
     let queued_attempt = if fence == "--queued" {
         anyhow::ensure!(!diagnostic, "queued resume requires a pane");
         helper_in_pane(socket, pane, workspace)?;
@@ -1008,6 +1119,30 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                 Err(error) => return Err(error.into()),
             };
             let activity = (|| {
+                use std::{cell::RefCell, io::Read};
+
+                let grant = RefCell::new(None::<std::os::unix::net::UnixStream>);
+                let check_permit = |ready| -> anyhow::Result<bool> {
+                    let mut grant = grant.borrow_mut();
+                    let Some(stream) = grant.as_mut() else {
+                        return Ok(true);
+                    };
+                    let mut byte = 0;
+                    let result = match stream.read(std::slice::from_mut(&mut byte)) {
+                        Ok(0) if ready => true,
+                        Ok(1) if ready && byte == b'+' => true,
+                        Ok(1) => anyhow::bail!("handover launch permit revoked"),
+                        Ok(_) => {
+                            anyhow::bail!("handover launch permit closed before Claude started")
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if result {
+                        grant.take();
+                    }
+                    Ok(result)
+                };
                 let hint = read_resume_database(database, true, |pool| async move {
                     let rows = db::models::cli_native_file::CliNativeFile::list_latest_by_sid(
                         &pool, native_id,
@@ -1044,6 +1179,10 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                             .open(result)?;
                         writeln!(receipt, "{}", std::process::id())?;
                         drop(receipt);
+                        if let Some((path, attempt, binding)) = permit {
+                            grant.replace(Some(wait_for_handover_permit(path, attempt, binding)?));
+                            check_permit(false)?;
+                        }
                         let _gate = resume_start_gate(attempt_dir, 0)?;
                         if !diagnostic {
                             helper_in_pane(socket, pane, workspace)?;
@@ -1054,6 +1193,16 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                             let expiry =
                                 valid_resume_reservation(&mut tx, workspace, fence).await?;
+                            if let Some((_, attempt, binding)) = permit {
+                                let current = db::models::session_handover::SessionHandover::permit_is_current(
+                                    &mut tx, workspace, attempt, binding, native_id,
+                                ).await?;
+                                anyhow::ensure!(
+                                    current,
+                                    "handover launch permit no longer matches the binding"
+                                );
+                                check_permit(false)?;
+                            }
                             if let Some(attempt) = queued_attempt {
                                 let current = sqlx::query_scalar::<_, bool>(
                                     "SELECT EXISTS (SELECT 1 FROM cli_pane_bindings WHERE id = ? AND workspace_id = ? AND claude_session_id = ? AND released_at IS NULL)",
@@ -1089,7 +1238,11 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                             !lost.load(Ordering::Acquire),
                             "CLI writer reservation expired or changed owner"
                         );
-                        if ready && !diagnostic && helper_in_pane(socket, pane, workspace)? {
+                        if check_permit(ready)?
+                            && ready
+                            && !diagnostic
+                            && helper_in_pane(socket, pane, workspace)?
+                        {
                             done.store(true, Ordering::Release);
                             renew.thread().unpark();
                             release()?;
@@ -1363,6 +1516,44 @@ fn resume_start_gate(directory: &Path, flags: i32) -> std::io::Result<std::fs::F
         return Err(std::io::Error::last_os_error());
     }
     Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+pub fn pin_handover_helper(
+    pid: u32,
+    start: &str,
+    result: &Path,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    let fd = open_pidfd(pid)?;
+    if !pidfd_exited(&fd)
+        && process_start(pid).as_deref() == Some(start)
+        && process_argv(pid).is_some_and(|argv| {
+            argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
+                && argv.get(4).is_some_and(|arg| Path::new(arg) == result)
+                && argv
+                    .get(10)
+                    .is_some_and(|arg| arg == "--launch-permit-socket")
+        })
+    {
+        Ok(fd)
+    } else {
+        Err(std::io::Error::other("handover helper identity mismatch"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn handover_native_matches(
+    helper: u32,
+    start: &str,
+    native: u32,
+    id: &str,
+    pinned: bool,
+) -> bool {
+    process_start(helper).as_deref() == Some(start)
+        && process_session(helper).is_some_and(|session| process_session(native) == Some(session))
+        && (!pinned || helper_pinned_pids(helper).contains(&native))
+        && descendant_pids(helper).contains(&native)
+        && is_native_claude(native, id)
 }
 
 #[cfg(target_os = "linux")]
@@ -5083,6 +5274,50 @@ impl Default for PtyService {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handover_helper_waits_for_exact_permit() {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixListener,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = uuid::Uuid::new_v4();
+        let binding = uuid::Uuid::new_v4();
+        let path = dir.path().join("permit");
+        let request = format!("{attempt} {binding}\n");
+        assert!(super::wait_for_handover_permit(&path, attempt, binding).is_err());
+        for response in [
+            None,
+            Some(format!("{} {binding}\n", uuid::Uuid::new_v4())),
+            Some(format!("{attempt} {}\n", uuid::Uuid::new_v4())),
+            Some(request.clone()),
+        ] {
+            let listener = UnixListener::bind(&path).unwrap();
+            let expected = request.clone();
+            let granted = response.as_ref() == Some(&request);
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut actual = vec![0; expected.len()];
+                stream.read_exact(&mut actual).unwrap();
+                assert_eq!(actual, expected.as_bytes());
+                if let Some(response) = response {
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            });
+            assert_eq!(
+                super::wait_for_handover_permit(&path, attempt, binding).is_ok(),
+                granted
+            );
+            server.join().unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
     use super::*;
 
     #[test]

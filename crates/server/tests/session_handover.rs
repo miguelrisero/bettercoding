@@ -61,48 +61,135 @@ impl Drop for Socket {
     }
 }
 
-#[tokio::test]
-async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fences() {
-    let temp = tempfile::tempdir().unwrap();
+#[test]
+fn durable_handover_success_retries_crash_deadline_restart_and_binding_fences() {
+    handover_fixture(false);
+}
+
+#[test]
+fn guarded_handover_restore_permit_and_legacy_recovery() {
+    handover_fixture(true);
+}
+
+fn handover_fixture(guarded: bool) {
+    const FIXTURE: &str = "BC_HANDOVER_TEST_ROOT";
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(handover_cases(std::path::Path::new(&root), guarded));
+        return;
+    }
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap();
+    let temp = tempfile::tempdir_in(scratch).unwrap();
     let root = temp.path();
-    let socket = Socket(format!("bc-handover-{}", Uuid::new_v4().simple()));
-    for dir in ["home", "data", "worktrees", "bin", "tmp"] {
+    for dir in ["home", "data", "worktrees", "bin", "tmp", "config"] {
         fs::create_dir(root.join(dir)).unwrap();
     }
-    let fake = root.join("bin/claude");
-    fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PWD/args\"\nprintf '%s' \"$BC_HANDOVER_CAPABILITY\" > \"$PWD/token\"\nprintf '%s' \"$$\" > \"$PWD/agent-pid\"\nwhile :; do /bin/sleep 1; done\n").unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    let original_fake = fs::read(&fake).unwrap();
-    unsafe {
-        std::env::set_var("HOME", root.join("home"));
-        std::env::set_var("TMPDIR", root.join("tmp"));
-        std::env::set_var("SHELL", "/bin/sh");
-        std::env::set_var("ENABLE_CLI_HANDOVER", "1");
-        std::env::remove_var("DISABLE_CLI_COLLAB_ROUTING");
-        std::env::remove_var("DISABLE_CLI_TRANSCRIPT_INGEST");
-        std::env::set_var(
+    let socket = Socket(format!("bc-handover-{}", Uuid::new_v4().simple()));
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    if guarded {
+        child.env("DISABLE_CLI_TRANSCRIPT_INGEST", "1");
+    } else {
+        child.env_remove("DISABLE_CLI_TRANSCRIPT_INGEST");
+    }
+    let status = child
+        .args([
+            "--exact",
+            if guarded {
+                "guarded_handover_restore_permit_and_legacy_recovery"
+            } else {
+                "durable_handover_success_retries_crash_deadline_restart_and_binding_fences"
+            },
+            "--nocapture",
+        ])
+        .env(FIXTURE, root)
+        .env("BC_CLI_TMUX_SOCKET", &socket.0)
+        .env("HOME", root.join("home"))
+        .env("CLAUDE_CONFIG_DIR", root.join("config"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("SHELL", "/bin/sh")
+        .env("ENABLE_CLI_HANDOVER", "1")
+        .env("DISABLE_CLI_SESSION_REAP", "1")
+        .env_remove("DISABLE_CLI_COLLAB_ROUTING")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env("BC_SHARED_API_BASE", "http://127.0.0.1:0")
+        .env("BC_SHARED_RELAY_API_BASE", "http://127.0.0.1:0")
+        .env("BC_DATA_DIR", root.join("data"))
+        .env("BC_WORKTREE_BASE", root.join("worktrees"))
+        .env(
             "PATH",
             format!(
                 "{}:{}",
                 root.join("bin").display(),
                 std::env::var("PATH").unwrap()
             ),
-        );
-        std::env::set_var("BC_DATA_DIR", root.join("data"));
-        std::env::set_var("BC_WORKTREE_BASE", root.join("worktrees"));
-        std::env::set_var("BC_CLI_TMUX_SOCKET", &socket.0);
-        std::env::remove_var("BC_SHARED_API_BASE");
-        std::env::remove_var("BC_SHARED_RELAY_API_BASE");
+        )
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[derive(Default)]
+struct WorkspaceDirs(std::cell::RefCell<Vec<Uuid>>);
+
+impl WorkspaceDirs {
+    fn track(&self, id: Uuid) {
+        assert!(!utils::workspace_tmp::path(id).exists());
+        self.0.borrow_mut().push(id);
     }
+}
+
+impl Drop for WorkspaceDirs {
+    fn drop(&mut self) {
+        for id in self.0.get_mut() {
+            let _ = utils::workspace_tmp::remove(*id);
+        }
+    }
+}
+
+async fn handover_cases(root: &std::path::Path, guarded: bool) {
+    let short_dirs = WorkspaceDirs::default();
+    let socket = Socket(std::env::var("BC_CLI_TMUX_SOCKET").unwrap());
+    let fake = root.join("bin/claude");
+    fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PWD/args\"\nprintf '%s' \"$BC_HANDOVER_CAPABILITY\" > \"$PWD/token\"\nprintf '%s' \"$$\" > \"$PWD/agent-pid\"\nwhile :; do /bin/sleep 1; done\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let original_fake = fs::read(&fake).unwrap();
     let shutdown = CancellationToken::new();
     let deployment = LocalDeployment::new(shutdown.child_token()).await.unwrap();
+    deployment
+        .pty()
+        .set_resume_executable(env!("CARGO_BIN_EXE_server").into())
+        .unwrap();
     let pool = &deployment.db().pool;
     let app = server::routes::router(deployment.clone())
         .oneshot(())
         .await
         .unwrap();
-    adoption_contract(&deployment, &app, root, &socket.0).await;
-    for scenario in [
+    if !guarded {
+        adoption_contract(&deployment, &app, root, &socket.0).await;
+    }
+    let legacy_and_permit = [
+        "legacy_rebuilt",
+        "legacy_refused",
+        "slow_restore",
+        "expired_restore",
+        "stale_permit",
+        "permit_replay",
+        "permit_restart",
+    ];
+    if guarded {
+        let decoder = root.join("bin/zstd");
+        fs::write(&decoder, "#!/bin/sh\nif [ \"$2\" = -d ] && [ -p decoder.gate ]; then\n  printf '%s\\n' \"$$\" > decoder.pid\n  printf 'ready\\n' > decoder.ready\n  read -r go < decoder.gate\nfi\nexec /usr/bin/zstd \"$@\"\n").unwrap();
+        fs::set_permissions(&decoder, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let existing = [
         "success",
         "crash",
         "deadline",
@@ -115,7 +202,15 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
         "late_fallback_receipt",
         "delayed_fallback_failure",
         "fallback_failure",
-    ] {
+    ];
+    for scenario in if guarded {
+        legacy_and_permit.as_slice()
+    } else {
+        existing.as_slice()
+    }
+    .iter()
+    .copied()
+    {
         fs::write(&fake, &original_fake).unwrap();
         let workspace = Workspace::create(
             pool,
@@ -127,6 +222,7 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
         )
         .await
         .unwrap();
+        short_dirs.track(workspace.id);
         let cwd = root.join("worktrees").join(scenario);
         fs::create_dir(&cwd).unwrap();
         Workspace::update_container_ref(pool, workspace.id, cwd.to_str().unwrap())
@@ -370,6 +466,10 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
         }
         if scenario == "restart" {
             let restarted_deployment = LocalDeployment::new(shutdown.child_token()).await.unwrap();
+            restarted_deployment
+                .pty()
+                .set_resume_executable(env!("CARGO_BIN_EXE_server").into())
+                .unwrap();
             server::routes::session_handover::reconcile(
                 &restarted_deployment,
                 Utc::now() + Duration::hours(1),
@@ -439,6 +539,74 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
         if scenario == "fallback_intent_restart" {
             sqlx::query("UPDATE session_handovers SET rollback_started = 1, fallback_started_at = ? WHERE operation_id = ?").bind(Utc::now()).bind(operation_id).execute(pool).await.unwrap();
         }
+        if matches!(scenario, "legacy_rebuilt" | "legacy_refused") {
+            let saved = db::models::session_handover::SessionHandover::find(pool, operation_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut launch: Value = serde_json::from_str(&saved.launch_json).unwrap();
+            let args = fs::read_to_string(cwd.join("args")).unwrap();
+            let args: Vec<_> = args.lines().collect();
+            let selector = args.iter().position(|arg| *arg == "--session-id").unwrap();
+            let last_flag = args
+                .iter()
+                .position(|arg| arg.starts_with("/goal"))
+                .unwrap();
+            let flags = args[selector + 2..last_flag]
+                .iter()
+                .map(|arg| (*arg).into())
+                .collect();
+            let mut spec = executors::executors::cli::CliLaunchSpec::new("claude", flags)
+                .with_resume(executors::executors::cli::CliResume::Flag(
+                    "--resume".into(),
+                ));
+            spec.short_tmp = Some(utils::workspace_tmp::path(workspace.id));
+            spec.session_args = args[..selector].iter().map(|arg| (*arg).into()).collect();
+            let mut legacy = local_deployment::pty::cli_handover_bootstrap(
+                workspace.id,
+                &spec,
+                Some(&native),
+                None,
+                std::path::Path::new(launch["fallback_exit"].as_str().unwrap()),
+                &[
+                    ("BC_HANDOVER_CAPABILITY", &format!("{token}-fallback")),
+                    ("BC_HANDOVER_OPERATION_ID", ""),
+                ],
+            )
+            .unwrap();
+            if scenario == "legacy_refused" {
+                legacy.push_str("; echo unexpected > legacy-executed");
+            }
+            launch.as_object_mut().unwrap().remove("fallback");
+            launch["fallback_bootstrap"] = json!(legacy);
+            sqlx::query("UPDATE session_handovers SET launch_json = ? WHERE operation_id = ?")
+                .bind(launch.to_string())
+                .bind(operation_id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        if matches!(
+            scenario,
+            "slow_restore"
+                | "expired_restore"
+                | "stale_permit"
+                | "permit_replay"
+                | "permit_restart"
+        ) {
+            exercise_permit(
+                &deployment,
+                &app,
+                &cwd,
+                operation_id,
+                workspace.id,
+                &native,
+                &token,
+                scenario,
+            )
+            .await;
+            continue;
+        }
         let now = if matches!(scenario, "crash" | "restart") {
             Utc::now()
         } else {
@@ -447,6 +615,17 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
         server::routes::session_handover::reconcile(&deployment, now)
             .await
             .unwrap();
+        if scenario == "legacy_refused" {
+            let refused = db::models::session_handover::SessionHandover::find(pool, operation_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(refused.phase, "failed");
+            assert!(refused.failure.unwrap().contains("Legacy fallback refused"));
+            assert!(refused.fallback_started_at.is_none());
+            assert!(!cwd.join("legacy-executed").exists());
+            continue;
+        }
         if !matches!(scenario, "success" | "newer" | "fallback_failure") {
             let pending = db::models::session_handover::SessionHandover::find(pool, operation_id)
                 .await
@@ -481,7 +660,10 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
                 );
                 let launch: Value = serde_json::from_str(&pending.launch_json).unwrap();
                 tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    while !std::path::Path::new(launch["fallback_exit"].as_str().unwrap()).exists()
+                    while !std::path::Path::new(
+                        launch["fallback_attempt"]["exit"].as_str().unwrap(),
+                    )
+                    .exists()
                     {
                         tokio::task::yield_now().await;
                     }
@@ -614,6 +796,228 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
         fs::write(&fake, &original_fake).unwrap();
     }
     shutdown.cancel();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exercise_permit(
+    deployment: &LocalDeployment,
+    app: &App,
+    cwd: &std::path::Path,
+    operation_id: Uuid,
+    workspace_id: Uuid,
+    native: &str,
+    token: &str,
+    scenario: &str,
+) {
+    use std::{os::unix::fs::MetadataExt, time::Duration as Wait};
+
+    use db::models::session_handover::SessionHandover;
+    use server::routes::session_handover::{HandoverWindows, reconcile_with_windows};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let config = std::path::PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap());
+    let project = config.join("projects/handover");
+    fs::create_dir_all(&project).unwrap();
+    for dir in [project.as_path(), project.parent().unwrap()] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let transcript = project.join(format!("{native}.jsonl"));
+    let archive = transcript.with_extension("jsonl.zst");
+    let source = cwd.join("fixture-source");
+    fs::write(&source, b"fixture transcript\n").unwrap();
+    let owner = fs::metadata(&source).unwrap();
+    assert!(
+        Command::new("/usr/bin/zstd")
+            .args(["-q", "-o"])
+            .arg(&archive)
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let record = transcript.with_extension("jsonl.zst.meta");
+    fs::write(&record, format!(
+        "version=1\nnative_id={native}\nsha256=a4efb28c1727da06107bee9c9eaedbe5dd7815d34263b8659b1692246b50a9ae\nbytes=19\nuid={}\ngid={}\nmode=0600\nmtime_ns=1000000000\n", owner.uid(), owner.gid(),
+    )).unwrap();
+    for file in [&archive, &record] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let gate = cwd.join("decoder.gate");
+    let readiness = cwd.join("decoder.ready");
+    assert!(
+        Command::new("mkfifo")
+            .args([&gate, &readiness])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut gate = tokio::net::unix::pipe::OpenOptions::new()
+        .read_write(true)
+        .open_sender(&gate)
+        .unwrap();
+    let mut readiness = tokio::net::unix::pipe::OpenOptions::new()
+        .read_write(true)
+        .open_receiver(readiness)
+        .unwrap();
+    let pool = &deployment.db().pool;
+    let read = || async {
+        SessionHandover::find(pool, operation_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let before = fs::read_to_string(cwd.join("agent-pid")).unwrap();
+    let windows = HandoverWindows {
+        restore: Some(Wait::from_secs(2)),
+        native: Some(Wait::from_secs(2)),
+    };
+    let deployment = deployment.clone();
+    let task = tokio::spawn(async move {
+        reconcile_with_windows(&deployment, Utc::now() + Duration::hours(1), windows)
+            .await
+            .unwrap();
+    });
+    let mut ready = [0; 6];
+    tokio::time::timeout(Wait::from_secs(4), readiness.read_exact(&mut ready))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ready, b"ready\n");
+    let decoder: u32 = fs::read_to_string(cwd.join("decoder.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let pending = read().await;
+    assert!(pending.fallback_started_at.is_none());
+    let launch: Value = serde_json::from_str(&pending.launch_json).unwrap();
+    let attempt = &launch["fallback_attempt"];
+    let socket_dir = utils::workspace_tmp::path(workspace_id);
+    let permit = fs::read_dir(socket_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path().join("permit"))
+        .find(|path| path.exists())
+        .unwrap();
+    if scenario == "expired_restore" {
+        tokio::time::timeout(Wait::from_secs(4), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(read().await.failure.unwrap().contains("restore deadline"));
+        assert!(!permit.exists());
+        gate.write_all(b"go\n").await.unwrap();
+        bounded_until(|| std::path::Path::new(attempt["exit"].as_str().unwrap()).exists()).await;
+        assert_eq!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
+        assert!(!std::path::Path::new(&format!("/proc/{decoder}")).exists());
+        return;
+    }
+    if scenario == "stale_permit" {
+        let old = CliPaneBinding::find_active_for_workspace(pool, workspace_id)
+            .await
+            .unwrap()
+            .unwrap();
+        CliPaneBinding::record_launch(
+            pool,
+            workspace_id,
+            old.session_id,
+            Some(&pending.successor_native_session_id),
+            CliPaneBoundVia::CliFresh,
+        )
+        .await
+        .unwrap();
+    }
+    if scenario == "permit_replay" {
+        let mut replay = tokio::net::UnixStream::connect(&permit).await.unwrap();
+        replay
+            .write_all(
+                format!(
+                    "{} {}\n",
+                    attempt["id"].as_str().unwrap(),
+                    pending.binding_id
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+    if scenario == "permit_restart" {
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        gate.write_all(b"go\n").await.unwrap();
+        bounded_until(|| std::path::Path::new(attempt["exit"].as_str().unwrap()).exists()).await;
+        assert_eq!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
+        let recovered = LocalDeployment::new(CancellationToken::new())
+            .await
+            .unwrap();
+        recovered
+            .pty()
+            .set_resume_executable(env!("CARGO_BIN_EXE_server").into())
+            .unwrap();
+        reconcile_with_windows(&recovered, Utc::now(), windows)
+            .await
+            .unwrap();
+        let resulting: Value = serde_json::from_str(&read().await.launch_json).unwrap();
+        assert_ne!(resulting["fallback_attempt"]["id"], attempt["id"]);
+    } else {
+        if scenario == "slow_restore" {
+            // Let a clock event elapse while the decoder remains pinned at the FIFO.
+            assert!(
+                tokio::time::timeout(Wait::from_millis(600), std::future::pending::<()>())
+                    .await
+                    .is_err()
+            );
+            assert!(read().await.fallback_started_at.is_none());
+        }
+        gate.write_all(b"go\n").await.unwrap();
+        tokio::time::timeout(Wait::from_secs(4), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let after = read().await;
+    assert_eq!(fs::read(&transcript).unwrap(), b"fixture transcript\n");
+    if scenario == "stale_permit" {
+        assert_eq!(after.phase, "failed");
+        assert!(after.fallback_started_at.is_none());
+        assert_eq!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
+        return;
+    }
+    assert!(after.fallback_started_at.is_some(), "{:?}", after.failure);
+    assert!(!permit.exists());
+    assert_ne!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
+    let (status, _) = request(
+        app,
+        "POST",
+        &format!("/api/workspaces/{workspace_id}/cli-activity"),
+        json!({"hook_event_name":"SessionStart", "session_id":native}),
+        Some(&format!("{token}-fallback")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let ready = read().await;
+    assert!(
+        ready.fallback_ready_at.unwrap()
+            < after.fallback_started_at.unwrap() + Duration::seconds(2)
+    );
+    // Reconciliation uses the persisted deadline from the permit, even after restart.
+    let restarted = LocalDeployment::new(CancellationToken::new())
+        .await
+        .unwrap();
+    reconcile_with_windows(&restarted, Utc::now(), windows)
+        .await
+        .unwrap();
+    assert_eq!(read().await.phase, "rolled_back");
+}
+
+async fn bounded_until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while !condition() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn adoption_contract(

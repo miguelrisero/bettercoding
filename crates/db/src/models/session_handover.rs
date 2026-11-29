@@ -56,6 +56,29 @@ impl SessionHandover {
         .await
     }
 
+    pub async fn permit_is_current(
+        connection: &mut sqlx::SqliteConnection,
+        workspace_id: Uuid,
+        attempt: Uuid,
+        binding: Uuid,
+        native_id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM session_handovers h JOIN cli_pane_bindings b ON b.id = h.binding_id WHERE h.workspace_id = ? AND h.binding_id = ? AND h.fallback_session_id = ? AND json_extract(h.launch_json, '$.fallback_attempt.id') = ? AND h.rollback_started = 1 AND h.fallback_started_at IS NOT NULL AND h.phase IN ('starting', 'awaiting_confirmation') AND b.released_at IS NULL)")
+            .bind(workspace_id).bind(binding).bind(native_id).bind(attempt.to_string())
+            .fetch_one(connection).await
+    }
+
+    pub async fn grant_fallback_permit(
+        &self,
+        pool: &SqlitePool,
+        attempt: Uuid,
+        launch_json: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query("UPDATE session_handovers SET launch_json = ?, fallback_started_at = ? WHERE operation_id = ? AND json_extract(launch_json, '$.fallback_attempt.id') = ? AND fallback_started_at IS NULL AND rollback_started = 1 AND phase IN ('starting', 'awaiting_confirmation') AND EXISTS (SELECT 1 FROM cli_pane_bindings b WHERE b.id = session_handovers.binding_id AND b.released_at IS NULL)")
+            .bind(launch_json).bind(Utc::now()).bind(self.operation_id).bind(attempt.to_string()).execute(pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// SessionStart is the CLI initialization receipt; the active generation fences delayed hooks.
     pub async fn record_fallback_ready(
         pool: &SqlitePool,
@@ -65,7 +88,7 @@ impl SessionHandover {
         pid: u32,
         start_time: &str,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE session_handovers SET fallback_ready_at = ?, fallback_pid = ?, fallback_start_time = ? WHERE workspace_id = ? AND fallback_session_id = ? AND capability || '-fallback' = ? AND rollback_started = 1 AND fallback_started_at IS NOT NULL AND phase IN ('starting', 'awaiting_confirmation') AND EXISTS (SELECT 1 FROM cli_pane_bindings b WHERE b.id = session_handovers.binding_id AND b.released_at IS NULL)")
+        sqlx::query("UPDATE session_handovers SET fallback_ready_at = ?, fallback_pid = ?, fallback_start_time = ? WHERE workspace_id = ? AND fallback_session_id = ? AND capability || '-fallback' = ? AND rollback_started = 1 AND fallback_started_at IS NOT NULL AND phase IN ('starting', 'awaiting_confirmation') AND EXISTS (SELECT 1 FROM cli_pane_bindings b WHERE b.id = session_handovers.binding_id AND b.released_at IS NULL) AND fallback_ready_at IS NULL")
             .bind(Utc::now()).bind(i64::from(pid)).bind(start_time).bind(workspace_id).bind(native_id).bind(capability).execute(pool).await?;
         Ok(())
     }
