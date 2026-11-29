@@ -285,11 +285,20 @@ export function WorkspaceInputViewer({ workspaceId }: { workspaceId: string }) {
     const recordParentInteraction = (event: Event) => {
       if (event.isTrusted) lastParentInteraction.current = performance.now();
     };
-    window.addEventListener('pointerdown', recordParentInteraction, true);
-    window.addEventListener('keydown', recordParentInteraction, true);
+    const interactionEvents = [
+      'pointerdown',
+      'pointerup',
+      'mousedown',
+      'mouseup',
+      'touchend',
+      'keydown',
+      'keyup',
+    ];
+    for (const type of interactionEvents)
+      window.addEventListener(type, recordParentInteraction, true);
     return () => {
-      window.removeEventListener('pointerdown', recordParentInteraction, true);
-      window.removeEventListener('keydown', recordParentInteraction, true);
+      for (const type of interactionEvents)
+        window.removeEventListener(type, recordParentInteraction, true);
     };
   }, []);
   // Bumped whenever the owner closes or moves, so a late answer cannot advance.
