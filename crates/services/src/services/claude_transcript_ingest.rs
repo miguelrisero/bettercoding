@@ -1302,10 +1302,13 @@ impl ClaudeTranscriptIngest {
                 .await
                 .expect("the import semaphore is never closed");
             // The first replacement commit removes the rows needed for verification.
-            import_context.replay_prefix = Some(
+            let old_record_count =
+                CliNativeRecord::count_for_file(&self.db.pool, native_file.id).await?;
+            let mut prefix =
                 verify_replay_prefix(&self.db.pool, native_file.id, &mut reader, path, &metadata)
-                    .await,
-            );
+                    .await;
+            prefix.old_record_count = old_record_count;
+            import_context.replay_prefix = Some(prefix);
             reader.rewind()?;
             Some(permit)
         } else {
@@ -1413,13 +1416,13 @@ impl ClaudeTranscriptIngest {
                     .await
                     .expect("the import semaphore is never closed"),
             };
-            if import_context
-                .replay_prefix
-                .is_some_and(|prefix| next_line_seq < prefix.prompt_end)
+            if let Some(prefix) = import_context.replay_prefix.as_mut()
+                && next_line_seq < prefix.prompt_end
                 && !matches_replay_stamp(reader.get_ref(), path, &metadata)
             {
                 // A fresh read after a file change cannot reuse the comparison evidence.
-                import_context.replay_prefix = Some(VerifiedReplayPrefix::default());
+                prefix.exact_end = 0;
+                prefix.prompt_end = 0;
             }
             let imported = if activate_replacement {
                 let replacement =

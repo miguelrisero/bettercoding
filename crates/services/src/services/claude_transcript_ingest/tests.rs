@@ -2316,6 +2316,63 @@ async fn an_edited_executor_user_record_with_the_same_uuid_sets_the_ingest_marke
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn executor_turns_appended_before_restore_ingest_keep_their_attribution() {
+    use std::io::Write;
+
+    use db::models::execution_process::ExecutionProcessStatus;
+
+    let fixture = RestoreIngestFixture::import_and_restore("pane prompt", false).await;
+    assert_eq!(fixture.foreign_writer_seen_at().await, None);
+    let db = &fixture.service.db;
+    let linked_uuid = "new-executor-linked-user";
+    let prompt_uuid = "new-executor-prompt-user";
+    let linked_prompt = "linked executor prompt";
+    let matched_prompt = "matched executor prompt";
+    let linked_process = create_coding_turn(db, fixture.session_id, linked_prompt).await;
+    let matched_process = create_coding_turn(db, fixture.session_id, matched_prompt).await;
+    ExecutionNativeLink::insert(&db.pool, linked_process, linked_uuid)
+        .await
+        .unwrap();
+
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.transcript)
+        .unwrap();
+    let recorded_at = (Utc::now() + ChronoDuration::seconds(1)).to_rfc3339();
+    for (uuid, prompt) in [(linked_uuid, linked_prompt), (prompt_uuid, matched_prompt)] {
+        file.write_all(native_user_record(&fixture.sid, uuid, prompt, &recorded_at).as_bytes())
+            .unwrap();
+    }
+    drop(file);
+    for process in [linked_process, matched_process] {
+        ExecutionProcess::update_completion(
+            &db.pool,
+            process,
+            ExecutionProcessStatus::Completed,
+            Some(0),
+        )
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(fixture.reconcile().await, 4);
+    assert_eq!(fixture.foreign_writer_seen_at().await, None);
+    let rows = CliNativeRecord::list_for_session(&db.pool, fixture.session_id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[2].uuid.as_deref(), Some(linked_uuid));
+    assert_eq!(rows[2].linked_execution_process_id, Some(linked_process));
+    assert_eq!(rows[2].bound_turn_execution_process_id, None);
+    assert_eq!(rows[3].uuid.as_deref(), Some(prompt_uuid));
+    assert_eq!(
+        rows[3].bound_turn_execution_process_id,
+        Some(matched_process)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn a_new_foreign_turn_after_restore_sets_the_ingest_marker() {
     use std::io::Write;
 

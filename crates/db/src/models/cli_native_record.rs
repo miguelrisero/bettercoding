@@ -97,6 +97,8 @@ pub struct NativeImportContext {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VerifiedReplayPrefix {
+    /// Number of records in the generation being replaced.
+    pub old_record_count: i64,
     /// Exclusive end of the exact record matches.
     pub exact_end: i64,
     /// Exclusive end of the matches that exclude record identity fields.
@@ -388,13 +390,14 @@ impl CliNativeRecord {
         let mut result = ImportBatchResult::default();
 
         for record in records {
-            let exact_replay = context
+            let prior_position = context
                 .replay_prefix
-                .is_some_and(|prefix| record.line_seq < prefix.exact_end);
-            let can_match_prompt = context
-                .replay_prefix
-                .is_none_or(|prefix| record.line_seq < prefix.prompt_end);
-            let linked_to_execution = if (context.replay_prefix.is_none() || exact_replay)
+                .filter(|prefix| record.line_seq < prefix.old_record_count);
+            let exact_replay =
+                prior_position.is_some_and(|prefix| record.line_seq < prefix.exact_end);
+            let can_match_prompt =
+                prior_position.is_none_or(|prefix| record.line_seq < prefix.prompt_end);
+            let linked_to_execution = if (prior_position.is_none() || exact_replay)
                 && let Some(native_uuid) = record.uuid.as_deref()
             {
                 sqlx::query_scalar!(
