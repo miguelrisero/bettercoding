@@ -87,8 +87,6 @@ pub struct ExecutionEnv {
     pub(crate) claude_start_cancel: Option<crate::executors::CancellationToken>,
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) stall_claude_launch: bool,
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) claude_fixture: Option<(crate::executors::claude::ClaudeCode, PathBuf)>,
     pub repo_context: RepoContext,
     pub commit_reminder: bool,
     pub commit_reminder_prompt: String,
@@ -111,8 +109,6 @@ impl ExecutionEnv {
             claude_start_cancel: None,
             #[cfg(all(test, target_os = "linux"))]
             stall_claude_launch: false,
-            #[cfg(all(test, target_os = "linux"))]
-            claude_fixture: None,
             repo_context,
             commit_reminder,
             commit_reminder_prompt,

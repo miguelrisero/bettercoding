@@ -82,6 +82,12 @@ pub enum ContainerError {
     Io(#[from] std::io::Error),
     #[error("Failed to kill process: {0}")]
     KillFailed(std::io::Error),
+    #[error("{start}; guarded process cleanup failed: {cleanup}")]
+    GuardedStartCleanupFailed {
+        #[source]
+        start: Box<ContainerError>,
+        cleanup: std::io::Error,
+    },
     #[error(transparent)]
     Other(#[from] AnyhowError), // Catches any unclassified errors
 }
@@ -776,6 +782,10 @@ pub trait ContainerService {
 
     async fn is_container_clean(&self, workspace: &Workspace) -> Result<bool, ContainerError>;
 
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    #[doc(hidden)]
+    fn observe_fixture_spawn(&self, observer: fn(u32));
+
     async fn start_execution_inner(
         &self,
         workspace: &Workspace,
@@ -1293,6 +1303,24 @@ pub trait ContainerService {
         executor_action: &ExecutorAction,
         run_reason: &ExecutionProcessRunReason,
     ) -> Result<ExecutionProcess, ContainerError> {
+        self.start_execution_with_id(
+            workspace,
+            session,
+            executor_action,
+            run_reason,
+            Uuid::new_v4(),
+        )
+        .await
+    }
+
+    async fn start_execution_with_id(
+        &self,
+        workspace: &Workspace,
+        session: &Session,
+        executor_action: &ExecutorAction,
+        run_reason: &ExecutionProcessRunReason,
+        execution_id: Uuid,
+    ) -> Result<ExecutionProcess, ContainerError> {
         // Create new execution process record
         // Capture current HEAD per repository as the "before" commit for this execution
         let repositories =
@@ -1329,7 +1357,7 @@ pub trait ContainerService {
         let execution_process = ExecutionProcess::create(
             &self.db().pool,
             &create_execution_process,
-            Uuid::new_v4(),
+            execution_id,
             &repo_states,
         )
         .await?;
@@ -1397,7 +1425,11 @@ pub trait ContainerService {
             } else {
                 ExecutionProcessStatus::Failed
             };
-            if let Err(update_error) = ExecutionProcess::update_completion(
+            // Keep the writer visible to Stop and the queue until guarded cleanup succeeds.
+            if !matches!(
+                start_error,
+                ContainerError::GuardedStartCleanupFailed { .. }
+            ) && let Err(update_error) = ExecutionProcess::update_completion(
                 &self.db().pool,
                 execution_process.id,
                 status,

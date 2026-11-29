@@ -85,6 +85,13 @@ pub enum ExecutorError {
     LaunchTimeout,
     #[error("Claude resume was stopped during startup")]
     ClaudeResumeCancelled,
+    #[cfg(target_os = "linux")]
+    #[error("Claude stdio setup failed: {error}")]
+    ClaudeStdio {
+        #[source]
+        error: std::io::Error,
+        child: Box<SpawnedChild>,
+    },
 }
 
 #[enum_dispatch]

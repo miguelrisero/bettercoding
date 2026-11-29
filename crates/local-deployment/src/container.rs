@@ -121,6 +121,31 @@ impl TrackedChild {
     }
 }
 
+type ChildStore = RwLock<HashMap<Uuid, Arc<RwLock<TrackedChild>>>>;
+
+async fn cleanup_failed_start(
+    child_store: &ChildStore,
+    id: Uuid,
+    mut tracked: TrackedChild,
+    start: ContainerError,
+) -> ContainerError {
+    if tracked.is_guarded() {
+        if let Err(cleanup) = tracked.reap_guarded().await {
+            child_store
+                .write()
+                .await
+                .insert(id, Arc::new(RwLock::new(tracked)));
+            return ContainerError::GuardedStartCleanupFailed {
+                start: Box::new(start),
+                cleanup,
+            };
+        }
+    } else if let Err(error) = command::kill_process_group(&mut tracked.spawned.child).await {
+        return error;
+    }
+    start
+}
+
 async fn expired_workspace_safe_to_delete<F>(
     workspace_id: Uuid,
     tmux_missing: bool,
@@ -146,9 +171,11 @@ where
 pub struct LocalContainerService {
     db: DBService,
     workspace_manager: WorkspaceManager,
-    child_store: Arc<RwLock<HashMap<Uuid, Arc<RwLock<TrackedChild>>>>>,
+    child_store: Arc<ChildStore>,
     cancellation_tokens: Arc<RwLock<HashMap<Uuid, CancellationToken>>>,
     pending_claude: Arc<RwLock<HashMap<Uuid, PendingClaudeStart>>>,
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    fixture_spawn_observer: Arc<OnceLock<fn(u32)>>,
     msg_stores: Arc<RwLock<HashMap<Uuid, Arc<MsgStore>>>>,
     /// Tracks background tasks that stream logs to the database.
     /// When stopping execution, we await these to ensure logs are fully persisted.
@@ -191,6 +218,8 @@ impl LocalContainerService {
             child_store,
             cancellation_tokens,
             pending_claude: Default::default(),
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            fixture_spawn_observer: Default::default(),
             msg_stores,
             db_stream_handles,
             exit_monitor_handles,
@@ -1866,12 +1895,69 @@ impl ContainerService for LocalContainerService {
         Ok(true)
     }
 
+    async fn start_execution(
+        &self,
+        workspace: &Workspace,
+        session: &Session,
+        executor_action: &ExecutorAction,
+        run_reason: &ExecutionProcessRunReason,
+    ) -> Result<ExecutionProcess, ContainerError> {
+        let id = Uuid::new_v4();
+        #[cfg(target_os = "linux")]
+        if executor_action.claude_resume_id().is_some() {
+            let pending = PendingClaudeStart::default();
+            self.pending_claude
+                .write()
+                .await
+                .insert(id, pending.clone());
+            let cancel_on_drop = pending.cancel.clone().drop_guard();
+            let container = self.clone();
+            let (workspace, session, action, reason) = (
+                workspace.clone(),
+                session.clone(),
+                executor_action.clone(),
+                run_reason.clone(),
+            );
+            let task = tokio::spawn(async move {
+                // This task owns the full launch, including the blocking restore join.
+                let _done = pending.done.drop_guard();
+                let result = container
+                    .start_execution_with_id(&workspace, &session, &action, &reason, id)
+                    .await;
+                container.pending_claude.write().await.remove(&id);
+                result
+            });
+            let result = task
+                .await
+                .map_err(|error| ContainerError::Other(error.into()))?;
+            cancel_on_drop.disarm();
+            return result;
+        }
+        self.start_execution_with_id(workspace, session, executor_action, run_reason, id)
+            .await
+    }
+
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    fn observe_fixture_spawn(&self, observer: fn(u32)) {
+        self.fixture_spawn_observer
+            .set(observer)
+            .expect("one fixture observer");
+    }
+
     async fn start_execution_inner(
         &self,
         workspace: &Workspace,
         execution_process: &ExecutionProcess,
         executor_action: &ExecutorAction,
     ) -> Result<(), ContainerError> {
+        let id = execution_process.id;
+        let pending = self.pending_claude.read().await.get(&id).cloned();
+        if pending
+            .as_ref()
+            .is_some_and(|start| start.cancel.is_cancelled())
+        {
+            return Err(executors::executors::ExecutorError::ClaudeResumeCancelled.into());
+        }
         // Get the worktree path
         let container_ref = workspace
             .container_ref
@@ -1939,23 +2025,6 @@ impl ContainerService for LocalContainerService {
         };
         #[cfg(not(target_os = "linux"))]
         let inventory_hint = None;
-        let id = execution_process.id;
-        #[cfg(target_os = "linux")]
-        let pending = if executor_action.claude_resume_id().is_some() {
-            let pending = PendingClaudeStart::default();
-            self.pending_claude
-                .write()
-                .await
-                .insert(id, pending.clone());
-            Some(pending)
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        let pending: Option<PendingClaudeStart> = None;
-        let _done = pending
-            .as_ref()
-            .map(|start| start.done.clone().drop_guard());
         let result = executor_action
             .spawn_with_budget(
                 &current_dir,
@@ -1966,63 +2035,59 @@ impl ContainerService for LocalContainerService {
                 pending.as_ref().map(|start| start.cancel.clone()),
             )
             .await;
-        let spawned = match result {
-            Ok(spawned) => spawned,
+        let (spawned, stdio_error) = match result {
+            Ok(spawned) => (spawned, None),
+            #[cfg(target_os = "linux")]
+            Err(executors::executors::ExecutorError::ClaudeStdio { error, child }) => {
+                (*child, Some(error))
+            }
             Err(error) => {
-                if let Some(pending) = pending {
-                    let mut starts = self.pending_claude.write().await;
-                    starts.remove(&id);
-                    if pending.cancel.is_cancelled() {
-                        return Err(
-                            executors::executors::ExecutorError::ClaudeResumeCancelled.into()
-                        );
-                    }
+                if pending
+                    .as_ref()
+                    .is_some_and(|start| start.cancel.is_cancelled())
+                {
+                    return Err(executors::executors::ExecutorError::ClaudeResumeCancelled.into());
                 }
                 return Err(error.into());
             }
         };
+        #[cfg(all(debug_assertions, target_os = "linux"))]
+        if let (Some(observer), Some(pid)) = (self.fixture_spawn_observer.get(), spawned.child.id())
+        {
+            observer(pid);
+        }
         let mut tracked = TrackedChild {
             spawned,
             reaped: false,
         };
+        if let Some(error) = stdio_error {
+            return Err(cleanup_failed_start(
+                &self.child_store,
+                id,
+                tracked,
+                ContainerError::Io(error),
+            )
+            .await);
+        }
+        let tracking = self
+            .track_child_msgs_in_store(execution_process.id, &mut tracked.spawned.child)
+            .await;
         let mut starts = if pending.is_some() {
             Some(self.pending_claude.write().await)
         } else {
             None
         };
-        if pending
+        let error = if pending
             .as_ref()
             .is_some_and(|start| start.cancel.is_cancelled())
         {
-            if tracked.is_guarded() {
-                tracked
-                    .reap_guarded()
-                    .await
-                    .map_err(ContainerError::KillFailed)?;
-            } else {
-                command::kill_process_group(&mut tracked.spawned.child).await?;
-            }
-            if let Some(starts) = &mut starts {
-                starts.remove(&id);
-            }
-            return Err(executors::executors::ExecutorError::ClaudeResumeCancelled.into());
-        }
-        if let Err(error) = self
-            .track_child_msgs_in_store(execution_process.id, &mut tracked.spawned.child)
-            .await
-        {
-            if let Some(starts) = &mut starts {
-                starts.remove(&id);
-            }
-            if tracked.is_guarded() {
-                if let Err(reap_error) = tracked.reap_guarded().await {
-                    self.add_child_to_store(execution_process.id, tracked).await;
-                    return Err(ContainerError::KillFailed(reap_error));
-                }
-            } else {
-                let _ = command::kill_process_group(&mut tracked.spawned.child).await;
-            }
-            return Err(error);
+            Some(executors::executors::ExecutorError::ClaudeResumeCancelled.into())
+        } else {
+            tracking.err()
+        };
+        if let Some(error) = error {
+            drop(starts);
+            return Err(cleanup_failed_start(&self.child_store, id, tracked, error).await);
         }
 
         let cancel = tracked.spawned.cancel.take();
@@ -2078,12 +2143,23 @@ impl ContainerService for LocalContainerService {
                 return Ok(());
             }
         }
-        let child = self
-            .get_child_from_store(&execution_process.id)
-            .await
-            .ok_or_else(|| {
-                ContainerError::Other(anyhow!("Child process not found for execution"))
-            })?;
+        let Some(child) = self.get_child_from_store(&execution_process.id).await else {
+            #[cfg(target_os = "linux")]
+            if status == ExecutionProcessStatus::Killed
+                && execution_process
+                    .executor_action()?
+                    .claude_resume_id()
+                    .is_some()
+                && ExecutionProcess::find_by_id(&self.db.pool, execution_process.id)
+                    .await?
+                    .is_some_and(|process| process.status == ExecutionProcessStatus::Killed)
+            {
+                return Ok(());
+            }
+            return Err(ContainerError::Other(anyhow!(
+                "Child process not found for execution"
+            )));
+        };
         let exit_code = if status == ExecutionProcessStatus::Completed {
             Some(0)
         } else {
@@ -2863,6 +2939,55 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stdio_start_failure_reports_failed_reap_and_retains_lock() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        use command_group::AsyncCommandGroup;
+        use executors::executors::SpawnedChild;
+        use utils::claude_transcript_restore::{ConversationLock, RestoreError};
+
+        let fixture =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).unwrap();
+        let root = fixture.path();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("projects"))
+            .unwrap();
+        let uid = std::fs::metadata(root).unwrap().uid();
+        let sid = "11111111-1111-4111-8111-111111111111";
+        let acquire = || ConversationLock::acquire(root, Some(root), root, sid, uid);
+        let lock = acquire().unwrap();
+        let mut child = tokio::process::Command::new("/bin/true")
+            .current_dir(root)
+            .group_spawn()
+            .unwrap();
+        // Consume the wait status so guarded cleanup cannot verify the leader.
+        child.inner().wait().await.unwrap();
+        let mut spawned = SpawnedChild::from(child);
+        spawned.claude_lock = Some(lock);
+        let child_store = RwLock::new(HashMap::new());
+        let id = Uuid::new_v4();
+
+        let error = cleanup_failed_start(
+            &child_store,
+            id,
+            TrackedChild {
+                spawned,
+                reaped: false,
+            },
+            ContainerError::Io(io::Error::other("missing Claude protocol pipe")),
+        )
+        .await;
+        assert!(error.to_string().contains("missing Claude protocol pipe"));
+        assert!(error.to_string().contains("process group leader missing"));
+        assert!(child_store.read().await.contains_key(&id));
+        assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));
+        child_store.write().await.remove(&id);
+        assert!(acquire().is_ok());
+    }
+
     #[tokio::test]
     async fn local_destructive_retry_classifies_post_reset_spawn_failure() {
         let pool = SqlitePoolOptions::new()
@@ -3019,6 +3144,8 @@ mod tests {
             child_store: Arc::new(RwLock::new(HashMap::new())),
             cancellation_tokens: Arc::new(RwLock::new(HashMap::new())),
             pending_claude: Default::default(),
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            fixture_spawn_observer: Default::default(),
             msg_stores: Arc::new(RwLock::new(HashMap::new())),
             db_stream_handles: Arc::new(RwLock::new(HashMap::new())),
             exit_monitor_handles: Arc::new(RwLock::new(HashMap::new())),

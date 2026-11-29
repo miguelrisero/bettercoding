@@ -23,14 +23,20 @@ use crate::executors::{ExecutorError, SpawnedChild};
 pub fn create_stdout_pipe_writer<'b>(
     child: &mut AsyncGroupChild,
 ) -> Result<impl AsyncWrite + 'b, ExecutorError> {
-    // Create replacement pipe and set as new child stdout
-    let (pipe_reader, pipe_writer) = os_pipe::pipe().map_err(|e| {
+    let (reader, writer) = allocate_stdout_pipe()?;
+    child.inner().stdout = Some(reader);
+    Ok(writer)
+}
+
+pub(crate) fn allocate_stdout_pipe()
+-> Result<(tokio::process::ChildStdout, tokio::fs::File), ExecutorError> {
+    let (reader, writer) = os_pipe::pipe().map_err(|e| {
         ExecutorError::Io(std::io::Error::other(format!("Failed to create pipe: {e}")))
     })?;
-    child.inner().stdout = Some(wrap_fd_as_child_stdout(pipe_reader)?);
-
-    // Return async writer to the caller
-    wrap_fd_as_tokio_writer(pipe_writer)
+    Ok((
+        wrap_fd_as_child_stdout(reader)?,
+        wrap_fd_as_tokio_writer(writer)?,
+    ))
 }
 
 /// Create a helper child process to be used only for stdout duplication.
@@ -111,7 +117,7 @@ fn wrap_fd_as_child_stdout(
 /// Convert os_pipe::PipeWriter to a tokio file for async writing
 fn wrap_fd_as_tokio_writer(
     pipe_writer: os_pipe::PipeWriter,
-) -> Result<impl AsyncWrite, ExecutorError> {
+) -> Result<tokio::fs::File, ExecutorError> {
     #[cfg(unix)]
     {
         // On Unix: PipeWriter -> raw fd -> OwnedFd -> std::fs::File -> tokio::fs::File

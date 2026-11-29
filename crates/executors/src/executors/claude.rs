@@ -62,7 +62,7 @@ use crate::{
     },
     model_selector::PermissionPolicy,
     profile::ExecutorConfig,
-    stdout_dup::create_stdout_pipe_writer,
+    stdout_dup::allocate_stdout_pipe,
 };
 
 const SUPPRESSED_STDERR_PATTERNS: &[&str] = &[
@@ -474,6 +474,51 @@ mod cli_launch_tests {
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn resume_stdio_failure_returns_the_spawned_child_and_lock() {
+        use std::{
+            os::unix::fs::{DirBuilderExt, MetadataExt},
+            path::Path,
+            process::Stdio,
+        };
+
+        use workspace_utils::{
+            claude_transcript_restore::{ConversationLock, RestoreError},
+            command_ext::GroupSpawnNoWindowExt,
+        };
+
+        let fixture =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).unwrap();
+        let root = fixture.path();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("projects"))
+            .unwrap();
+        let uid = std::fs::metadata(root).unwrap().uid();
+        let sid = "11111111-1111-4111-8111-111111111111";
+        let acquire = || ConversationLock::acquire(root, Some(root), root, sid, uid);
+        let mut lock = Some(acquire().unwrap());
+        let (reader, writer) = crate::stdout_dup::allocate_stdout_pipe().unwrap();
+        let child = tokio::process::Command::new("/bin/true")
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .group_spawn_no_window()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let result = super::install_resume_stdio(child, (reader, writer), &mut lock);
+        let Err(super::ExecutorError::ClaudeStdio { error, mut child }) = result else {
+            panic!("missing stdin must return the launched child");
+        };
+        assert_eq!(error.to_string(), "missing Claude protocol pipe");
+        assert_eq!(child.child.id(), Some(pid));
+        assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));
+        child.child.wait().await.unwrap();
+        drop(child);
+        assert!(acquire().is_ok());
     }
 
     #[test]
@@ -1029,9 +1074,25 @@ mod cli_launch_tests {
 
         use crate::env::{ExecutionEnv, RepoContext};
 
-        let tmp =
-            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).unwrap();
-        let cwd = tmp.path().canonicalize().unwrap();
+        const FIXTURE: &str = "BC_EXECUTOR_BUDGET_FIXTURE";
+        let Some(cwd) = std::env::var_os(FIXTURE).map(std::path::PathBuf::from) else {
+            let tmp = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+                .unwrap();
+            let cwd = tmp.path().canonicalize().unwrap();
+            let home = cwd.join("home");
+            let data = cwd.join("data");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::create_dir(&data).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "executors::claude::cli_launch_tests::gated_restore_finishes_after_spawn_budget_elapses", "--nocapture"])
+                .env(FIXTURE, &cwd).env("HOME", home).env("BC_DATA_DIR", data)
+                .env("CLAUDE_CONFIG_DIR", cwd.join("config"))
+                .env("PATH", std::env::join_paths(std::iter::once(cwd.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap())
+                .env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        };
         let config = cwd.join("config");
         let project = config.join("projects/pane");
         std::fs::create_dir_all(&project).unwrap();
@@ -1056,7 +1117,7 @@ mod cli_launch_tests {
                 .unwrap()
                 .success()
         );
-        let decoder = cwd.join("decoder");
+        let decoder = cwd.join("zstd");
         std::fs::write(&decoder, format!("#!/bin/sh\nif [ \"$2\" = -t ]; then\n  : > '{}'\n  read release < '{}'\nelse\n  exec /bin/cat\nfi\n", cwd.join("decoder-ready").display(), gate.display())).unwrap();
         std::fs::set_permissions(&decoder, std::fs::Permissions::from_mode(0o700)).unwrap();
         let script = cwd.join("claude");
@@ -1069,9 +1130,19 @@ mod cli_launch_tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let claude = claude_from(serde_json::json!({"base_command_override": script,
-            "env": {"CLAUDE_CONFIG_DIR": config, "HOME": cwd.join("home")},
-        }));
+        let profiles = workspace_utils::assets::profiles_path();
+        assert_eq!(profiles.parent(), Some(cwd.join("data").as_path()));
+        std::fs::write(
+            profiles,
+            serde_json::to_vec(&serde_json::json!({
+                "executors": {"CLAUDE_CODE": {"FIXTURE_BUDGET": {"CLAUDE_CODE": {
+                    "base_command_override": script,
+                    "env": {"CLAUDE_CONFIG_DIR": config, "HOME": cwd.join("home")},
+                }}}},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
         use crate::{
             actions::{
@@ -1083,13 +1154,15 @@ mod cli_launch_tests {
             profile::ExecutorConfig,
         };
         let budget = std::time::Duration::from_millis(150);
-        env.claude_fixture = Some((claude, decoder));
         let action = ExecutorAction::new(
             ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
                 prompt: "fixture".into(),
                 session_id: native.into(),
                 reset_to_message_id: None,
-                executor_config: ExecutorConfig::new(BaseCodingAgent::ClaudeCode),
+                executor_config: ExecutorConfig {
+                    variant: Some("FIXTURE_BUDGET".into()),
+                    ..ExecutorConfig::new(BaseCodingAgent::ClaudeCode)
+                },
                 working_dir: None,
             }),
             None,
@@ -1374,17 +1447,10 @@ impl StandardCodingAgentExecutor for ClaudeCode {
         let command_parts = command_builder.build_follow_up(&args)?;
         #[cfg(target_os = "linux")]
         {
-            let decoder = async {
-                #[cfg(test)]
-                if let Some((_, decoder)) = &env.claude_fixture {
-                    return decoder.clone();
-                }
-                workspace_utils::shell::resolve_executable_path("zstd")
-                    .await
-                    .filter(|path| path.is_absolute())
-                    .unwrap_or_default()
-            }
-            .await;
+            let decoder = workspace_utils::shell::resolve_executable_path("zstd")
+                .await
+                .filter(|path| path.is_absolute())
+                .unwrap_or_default();
             self.spawn_resume(current_dir, prompt, session_id, command_parts, env, decoder)
                 .await
         }
@@ -1709,6 +1775,36 @@ async fn prepare_claude_resume(
     })
 }
 
+#[cfg(target_os = "linux")]
+fn install_resume_stdio(
+    mut child: command_group::AsyncGroupChild,
+    (reader, writer): (tokio::process::ChildStdout, tokio::fs::File),
+    claude_lock: &mut Option<workspace_utils::claude_transcript_restore::ConversationLock>,
+) -> Result<
+    (
+        command_group::AsyncGroupChild,
+        tokio::process::ChildStdout,
+        tokio::process::ChildStdin,
+        tokio::fs::File,
+    ),
+    ExecutorError,
+> {
+    let stdio = child.inner();
+    let stdout = stdio.stdout.replace(reader);
+    let stdin = stdio.stdin.take();
+    match stdout.zip(stdin) {
+        Some((stdout, stdin)) => Ok((child, stdout, stdin, writer)),
+        None => {
+            let mut spawned = SpawnedChild::from(child);
+            spawned.claude_lock = claude_lock.take();
+            Err(ExecutorError::ClaudeStdio {
+                child: Box::new(spawned),
+                error: std::io::Error::other("missing Claude protocol pipe"),
+            })
+        }
+    }
+}
+
 impl ClaudeCode {
     #[cfg(target_os = "linux")]
     async fn spawn_resume(
@@ -1742,7 +1838,7 @@ impl ClaudeCode {
         prompt: &str,
         command_parts: CommandParts,
         env: &ExecutionEnv,
-        #[cfg(target_os = "linux")] claude_lock: Option<
+        #[cfg(target_os = "linux")] mut claude_lock: Option<
             workspace_utils::claude_transcript_restore::ConversationLock,
         >,
     ) -> Result<SpawnedChild, ExecutorError> {
@@ -1779,12 +1875,15 @@ impl ClaudeCode {
             Ok::<_, ExecutorError>(command.group_spawn_no_window()?)
         };
         #[cfg(target_os = "linux")]
-        let mut child = if let Some(budget) = env.claude_resume_budget {
-            tokio::time::timeout(budget, launch)
-                .await
-                .map_err(|_| ExecutorError::LaunchTimeout)??
+        let (mut child, pipe) = if let Some(budget) = env.claude_resume_budget {
+            tokio::time::timeout(budget, async {
+                let pipe = allocate_stdout_pipe()?;
+                Ok::<_, ExecutorError>((launch.await?, Some(pipe)))
+            })
+            .await
+            .map_err(|_| ExecutorError::LaunchTimeout)??
         } else {
-            launch.await?
+            (launch.await?, None)
         };
         #[cfg(not(target_os = "linux"))]
         let mut child = launch.await?;
@@ -1795,7 +1894,7 @@ impl ClaudeCode {
             (
                 tokio::process::ChildStdout,
                 tokio::process::ChildStdin,
-                impl tokio::io::AsyncWrite + Send + Unpin + 'static,
+                tokio::fs::File,
             ),
             ExecutorError,
         > {
@@ -1805,19 +1904,19 @@ impl ClaudeCode {
             let child_stdin = child.inner().stdin.take().ok_or_else(|| {
                 ExecutorError::Io(std::io::Error::other("Claude Code missing stdin"))
             })?;
-            let new_stdout = create_stdout_pipe_writer(child)?;
+            let (reader, new_stdout) = allocate_stdout_pipe()?;
+            child.inner().stdout = Some(reader);
             Ok((child_stdout, child_stdin, new_stdout))
         }
-        let (child_stdout, child_stdin, new_stdout) = match configure_stdio(&mut child) {
-            Ok(stdio) => stdio,
-            Err(error) => {
-                #[cfg(target_os = "linux")]
-                if claude_lock.is_some() {
-                    workspace_utils::process::reap_guarded_process_group(&mut child).await?;
-                }
-                return Err(error);
-            }
+        #[cfg(target_os = "linux")]
+        let (child, child_stdout, child_stdin, new_stdout) = if let Some((reader, writer)) = pipe {
+            install_resume_stdio(child, (reader, writer), &mut claude_lock)?
+        } else {
+            let (stdout, stdin, writer) = configure_stdio(&mut child)?;
+            (child, stdout, stdin, writer)
         };
+        #[cfg(not(target_os = "linux"))]
+        let (child_stdout, child_stdin, new_stdout) = configure_stdio(&mut child)?;
         let permission_mode = self.permission_mode();
         let hooks = self.get_hooks(env.commit_reminder);
 

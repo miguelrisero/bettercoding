@@ -311,11 +311,18 @@ fi
         &headless,
         r#"#!/bin/sh
 set -eu
-IFS= read -r stat < /proc/$$/stat
-printf '%s\n' "$stat" > .headless-owner
 printf '%s\n' "$$" "$HOME" "$CLAUDE_CONFIG_DIR" "$@" > .headless-args
 if [ -f .with-descendant ]; then
     /bin/sh -c 'trap "" TERM; IFS= read -r stat < /proc/$$/stat; printf "%s\n" "$stat" > .headless-descendant; exec /bin/sleep 60' &
+elif [ -f .headless-descendant ]; then
+    IFS=' ' read -r prior rest < .headless-descendant
+    if [ -r "/proc/$prior/stat" ]; then
+        IFS= read -r stat < "/proc/$prior/stat" || stat=
+        case "${stat##*) }" in
+            Z\ *|X\ *|'') ;;
+            *) : > .headless-overlap; exit 1 ;;
+        esac
+    fi
 fi
 printf '%s\n' "$$" > .headless-ready
 IFS= read -r release < .headless-gate
@@ -336,6 +343,24 @@ IFS= read -r release < .headless-gate
     .unwrap();
     let shutdown = CancellationToken::new();
     let deployment = LocalDeployment::new(shutdown.child_token()).await.unwrap();
+    #[cfg(debug_assertions)]
+    {
+        use services::services::container::ContainerService;
+        deployment.container().observe_fixture_spawn(|pid| {
+            let proc = PathBuf::from(format!("/proc/{pid}"));
+            if let (Ok(cwd), Ok(stat)) = (
+                fs::read_link(proc.join("cwd")),
+                fs::read_to_string(proc.join("stat")),
+            ) {
+                FIXTURE_HEADLESS_SPAWNS
+                    .lock()
+                    .unwrap()
+                    .entry(cwd)
+                    .or_default()
+                    .push(stat);
+            }
+        });
+    }
     deployment
         .pty()
         .set_resume_executable(env!("CARGO_BIN_EXE_server").into())
@@ -907,8 +932,9 @@ IFS= read -r release < .headless-gate
     #[cfg(debug_assertions)]
     headless_finish_dispatches_same_conversation(&deployment, root, &dirs).await;
     tracking_failure_reaps_headless_child(&deployment, root, &dirs).await;
-    corrupt_headless_resume_preserves_queue(&app, &deployment, root, &dirs, false).await;
-    corrupt_headless_resume_preserves_queue(&app, &deployment, root, &dirs, true).await;
+    for mode in ["corrupt", "stop", "early-stop", "drop-launch"] {
+        corrupt_headless_resume_preserves_queue(&app, &deployment, root, &dirs, mode).await;
+    }
     shutdown.cancel();
     let paths = dirs
         .0
@@ -1034,6 +1060,8 @@ async fn headless_finish_dispatches_same_conversation(
         .drain_on_executor_finish_in_fixture(session.id)
         .await;
     release_gate(&guard.gate).await;
+    wait_process_exit(group).await;
+    assert!(fixture_process_live(descendant));
     let config_dir = root.join("claude config");
     let acquire = || {
         utils::claude_transcript_restore::ConversationLock::acquire(
@@ -1061,7 +1089,8 @@ async fn headless_finish_dispatches_same_conversation(
     .await
     .expect("finish hook did not start the follow-up on its first attempt");
     assert!(!Path::new(&format!("/proc/{}", first_pid.trim())).exists());
-    wait_process_exit(descendant).await;
+    assert!(!fixture_process_live(descendant));
+    assert!(!cwd.join(".headless-overlap").exists());
     let args = fs::read_to_string(cwd.join(".headless-args")).unwrap();
     assert!(args.contains(&format!("--resume\n{native}\n")));
     release_gate(&guard.gate).await;
@@ -1085,8 +1114,9 @@ async fn corrupt_headless_resume_preserves_queue(
     deployment: &LocalDeployment,
     root: &Path,
     dirs: &WorkspaceDirs,
-    cancelled: bool,
+    mode: &str,
 ) {
+    let cancelled = mode != "corrupt";
     use db::models::{
         coding_agent_turn::{CodingAgentTurn, CreateCodingAgentTurn},
         execution_process::{
@@ -1106,12 +1136,8 @@ async fn corrupt_headless_resume_preserves_queue(
     };
 
     let pool = &deployment.db().pool;
-    let name = if cancelled {
-        "cancel-headless"
-    } else {
-        "corrupt-headless"
-    };
-    let (workspace, cwd, native) = resume_workspace(pool, root, name, dirs).await;
+    let name = format!("{mode}-headless");
+    let (workspace, cwd, native) = resume_workspace(pool, root, &name, dirs).await;
     let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
         .await
         .unwrap()
@@ -1190,6 +1216,13 @@ async fn corrupt_headless_resume_preserves_queue(
     let archive = transcript.with_extension("jsonl.zst");
     let record = transcript.with_extension("jsonl.zst.meta");
     let before = (fs::read(&archive).unwrap(), fs::read(&record).unwrap());
+    use services::services::container::ContainerService;
+    let container = deployment.container();
+    let early_gate = if mode == "early-stop" {
+        Some(container.msg_stores().write().await)
+    } else {
+        None
+    };
     if cancelled {
         fifo(&cwd.join(".restore-gate"));
         fs::write(
@@ -1200,26 +1233,86 @@ async fn corrupt_headless_resume_preserves_queue(
     }
     let response = tokio::spawn(app.clone().oneshot(request));
     if cancelled {
-        use services::services::container::ContainerService;
-        wait_for_file(&cwd.join(".restore-ready")).await;
-        let decoder: u32 = fs::read_to_string(cwd.join(".decoder-pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let current = ExecutionProcess::find_by_session_id(pool, binding.session_id, false)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|process| process.id != previous.id)
-            .unwrap();
+        let decoder = if early_gate.is_none() {
+            wait_for_file(&cwd.join(".restore-ready")).await;
+            Some(
+                fs::read_to_string(cwd.join(".decoder-pid"))
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let current = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(process) =
+                    ExecutionProcess::find_by_session_id(pool, binding.session_id, false)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|process| process.id != previous.id)
+                {
+                    break process;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(current.status, ExecutionProcessStatus::Running);
-        deployment
-            .container()
-            .stop_execution(&current, ExecutionProcessStatus::Killed)
-            .await
+        if mode == "drop-launch" {
+            response.abort();
+            assert!(response.await.unwrap_err().is_cancelled());
+            container
+                .stop_execution(&current, ExecutionProcessStatus::Killed)
+                .await
+                .unwrap();
+            let decoder = decoder.unwrap();
+            assert!(!Path::new(&format!("/proc/{decoder}/stat")).exists());
+            assert!(!cwd.join(".headless-args").exists());
+            assert_eq!(
+                (fs::read(&archive).unwrap(), fs::read(&record).unwrap()),
+                before
+            );
+            assert!(!transcript.exists());
+            let _lock = utils::claude_transcript_restore::ConversationLock::acquire(
+                &root.join("home"),
+                Some(&root.join("claude config")),
+                &cwd,
+                &native,
+                std::os::unix::fs::MetadataExt::uid(&fs::metadata(&cwd).unwrap()),
+            )
             .unwrap();
-        assert!(!Path::new(&format!("/proc/{decoder}/stat")).exists());
+            assert_eq!(
+                ExecutionProcess::find_by_id(pool, current.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                ExecutionProcessStatus::Killed
+            );
+            return;
+        }
+        let stop = container.stop_execution(&current, ExecutionProcessStatus::Killed);
+        if let Some(gate) = early_gate {
+            let mut stop = std::pin::pin!(stop);
+            assert!(
+                futures_util::poll!(&mut stop).is_pending(),
+                "Stop must find the pending start before restore"
+            );
+            drop(gate);
+            tokio::time::timeout(std::time::Duration::from_secs(5), stop)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!cwd.join(".restore-ready").exists());
+        } else {
+            stop.await.unwrap();
+            let decoder = decoder.unwrap();
+            assert!(!Path::new(&format!("/proc/{decoder}/stat")).exists());
+        }
         assert_eq!(
             ExecutionProcess::find_by_id(pool, current.id)
                 .await
@@ -1377,6 +1470,10 @@ async fn tracking_failure_reaps_headless_child(
     .unwrap();
 }
 
+#[cfg(debug_assertions)]
+static FIXTURE_HEADLESS_SPAWNS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Vec<String>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 struct FixtureHeadlessChild {
     gate: PathBuf,
     cwd: PathBuf,
@@ -1392,8 +1489,20 @@ fn fixture_identity(stat: &str) -> Option<(u32, u32, &str)> {
 
 impl Drop for FixtureHeadlessChild {
     fn drop(&mut self) {
-        let records = [".headless-owner", ".headless-descendant"]
-            .map(|name| fs::read_to_string(self.cwd.join(name)).unwrap_or_default());
+        #[cfg(debug_assertions)]
+        let mut records = FIXTURE_HEADLESS_SPAWNS
+            .lock()
+            .unwrap()
+            .remove(&self.cwd)
+            .unwrap_or_default();
+        #[cfg(not(debug_assertions))]
+        let mut records = Vec::new();
+        records.push(fs::read_to_string(self.cwd.join(".headless-descendant")).unwrap_or_default());
+        let groups: Vec<_> = records
+            .iter()
+            .filter_map(|record| fixture_identity(record))
+            .filter_map(|(pid, group, _)| (pid == group).then_some(group))
+            .collect();
         let owned = |pid, group, start| {
             fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
                 fixture_identity(&stat) == Some((pid, group, start))
@@ -1402,18 +1511,12 @@ impl Drop for FixtureHeadlessChild {
                     })
             })
         };
-        let Some((leader, group, _)) = fixture_identity(&records[0]) else {
-            return;
-        };
-        if leader != group {
-            return;
-        }
         for signal in ["-TERM", "-KILL"] {
             let mut sent = false;
             for record in &records {
                 if let Some((pid, member, start)) = fixture_identity(record)
-                    && member == group
-                    && owned(pid, group, start)
+                    && groups.contains(&member)
+                    && owned(pid, member, start)
                 {
                     sent = true;
                     let _ = Command::new("/bin/kill")
@@ -1428,14 +1531,14 @@ impl Drop for FixtureHeadlessChild {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         for record in &records {
             if let Some((pid, member, start)) = fixture_identity(record)
-                && member == group
+                && groups.contains(&member)
             {
-                while owned(pid, group, start) && std::time::Instant::now() < deadline {
+                while owned(pid, member, start) && std::time::Instant::now() < deadline {
                     std::thread::park_timeout(std::time::Duration::from_millis(10));
                 }
                 if !std::thread::panicking() {
                     assert!(
-                        !owned(pid, group, start),
+                        !owned(pid, member, start),
                         "fixture process {pid} survived teardown"
                     );
                 }
@@ -3254,6 +3357,15 @@ async fn launcher_exit_keeps_native_lock(
     wait_process_exit(helper).await;
     assert!(lock().is_ok());
     local_deployment::pty::kill_cli_tmux_session(workspace, "test:launcher_exit").await;
+}
+
+fn fixture_process_live(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .is_some_and(|stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, tail)| !matches!(tail.split_whitespace().next(), Some("Z" | "X")))
+        })
 }
 
 async fn wait_process_exit(pid: u32) {

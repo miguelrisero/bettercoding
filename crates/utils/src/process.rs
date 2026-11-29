@@ -66,15 +66,52 @@ fn zombie_leader_does_not_hide_live_group_worker() {
     assert!(!live_group_task(root, 123).unwrap());
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn unreadable_proc_entry_only_blocks_cleanup_for_a_group_member() {
+    let pid = nix::unistd::getpid();
+    let path = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let group = nix::unistd::getpgid(Some(pid)).unwrap().as_raw();
+    let denied = || Err(std::io::Error::from_raw_os_error(nix::libc::EACCES));
+    assert!(!live_group_task_with_stat(&path, -1, denied).unwrap());
+    assert_eq!(
+        live_group_task_with_stat(&path, group, denied)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(nix::libc::EACCES)
+    );
+}
+
 #[cfg(target_os = "linux")]
 fn live_group_task(path: &std::path::Path, group: i32) -> std::io::Result<bool> {
+    live_group_task_with_stat(path, group, || std::fs::read(path.join("stat")))
+}
+
+#[cfg(target_os = "linux")]
+fn live_group_task_with_stat(
+    path: &std::path::Path,
+    group: i32,
+    read_stat: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<bool> {
     let no_task = |error: &std::io::Error| {
         error.kind() == std::io::ErrorKind::NotFound
             || error.raw_os_error() == Some(nix::libc::ESRCH)
     };
-    let stat = match std::fs::read(path.join("stat")) {
+    let stat = match read_stat() {
         Ok(stat) => stat,
         Err(error) if no_task(&error) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let process_group = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|pid| pid.parse().ok())
+                .and_then(|pid| nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid))).ok());
+            return if process_group.is_some_and(|pid| pid.as_raw() == group) {
+                Err(error)
+            } else {
+                Ok(false)
+            };
+        }
         Err(error) => return Err(error),
     };
     let mut fields = proc_stat_fields(&stat)?;

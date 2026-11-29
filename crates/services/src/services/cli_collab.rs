@@ -1000,7 +1000,17 @@ impl CliCollabService {
                 let destructive_reset_applied = error
                     .downcast_ref::<DestructiveRetryResetAppliedError>()
                     .is_some();
-                let failure_reason = if destructive_reset_applied {
+                let cancelled = error.chain().any(|source| {
+                    matches!(
+                        source.downcast_ref::<super::container::ContainerError>(),
+                        Some(super::container::ContainerError::ExecutorError(
+                            executors::executors::ExecutorError::ClaudeResumeCancelled
+                        ))
+                    )
+                });
+                let failure_reason = if cancelled {
+                    ABNORMAL_EXECUTOR_QUEUE_HOLD
+                } else if destructive_reset_applied {
                     DESTRUCTIVE_RETRY_START_FAILURE_REASON
                 } else {
                     "executor start failed; queued for retry"
@@ -1047,7 +1057,7 @@ impl CliCollabService {
                     Ok(DispatchOutcome::Queued {
                         status: self.status(session.id).await?,
                     })
-                } else if destructive_reset_applied {
+                } else if destructive_reset_applied || cancelled {
                     let row = self
                         .store_slot(
                             session.id,
@@ -1181,7 +1191,7 @@ impl CliCollabService {
     async fn park_resume(&self, session_id: Uuid, reason: &str) -> Result<(), CliCollabError> {
         if let Some(row) = SessionQueuedMessage::find_active(&self.db.pool, session_id).await?
             && row.state == QueuedMessageState::Queued
-            && row.failure_reason.as_deref() != Some(reason)
+            && !matches!(row.failure_reason.as_deref(), Some(hold) if hold == reason || hold == ABNORMAL_EXECUTOR_QUEUE_HOLD)
         {
             SessionQueuedMessage::set_failure_reason(&self.db.pool, row.id, reason).await?;
         }
@@ -2723,6 +2733,136 @@ mod tests {
             held.failure_reason.as_deref(),
             Some(ABNORMAL_EXECUTOR_QUEUE_HOLD)
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_resume_holds_new_and_claimed_prompts_until_explicit_retry() {
+        struct CancelOnce {
+            calls: AtomicUsize,
+            db: DBService,
+        }
+
+        #[async_trait]
+        impl CliExecutorDispatcher for CancelOnce {
+            async fn dispatch(
+                &self,
+                session: &Session,
+                prompt: &str,
+                _: &ExecutorConfig,
+                _: Option<&RetryDispatchContext>,
+            ) -> AnyhowResult<ExecutionProcess> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(super::super::container::ContainerError::ExecutorError(
+                        executors::executors::ExecutorError::ClaudeResumeCancelled,
+                    )
+                    .into());
+                }
+                Ok(create_running_executor(&self.db, session.id, prompt).await)
+            }
+        }
+
+        for claimed in [false, true] {
+            let (db, workspace, session) = fixture().await;
+            let dispatcher = Arc::new(CancelOnce {
+                calls: AtomicUsize::new(0),
+                db: db.clone(),
+            });
+            let (service, _) = service_with_components(
+                db.clone(),
+                report(false, Some(false), SidEvidence::Unknown),
+                Arc::new(FakeTransport),
+                dispatcher.clone(),
+            );
+            let config = ExecutorConfig::new(BaseCodingAgent::ClaudeCode);
+            if claimed {
+                store_message(&db, session.id, "keep the prompt", QueuedMessageSource::Ui).await;
+                assert!(!service.drain_session(session.id).await.unwrap());
+            } else {
+                assert!(matches!(
+                    service
+                        .dispatch_gate(
+                            &session,
+                            "keep the prompt".into(),
+                            config.clone(),
+                            QueuedMessageSource::Ui,
+                            false
+                        )
+                        .await
+                        .unwrap(),
+                    DispatchOutcome::Queued { .. }
+                ));
+            }
+            let held = SessionQueuedMessage::find_active(&db.pool, session.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                held.failure_reason.as_deref(),
+                Some(ABNORMAL_EXECUTOR_QUEUE_HOLD)
+            );
+            assert_eq!(held.prompt, "keep the prompt");
+            let binding = bind_confirmed_cli(
+                &db,
+                &workspace,
+                &session,
+                "22222222-2222-4222-8222-222222222222",
+            )
+            .await;
+            let completed = create_running_executor(&db, session.id, "other work").await;
+            ExecutionProcess::update_completion(
+                &db.pool,
+                completed.id,
+                ExecutionProcessStatus::Completed,
+                Some(0),
+            )
+            .await
+            .unwrap();
+            let (restarted, _) = service_with_components(
+                db.clone(),
+                report(true, Some(false), SidEvidence::Unknown),
+                Arc::new(BlockedResumeTransport(
+                    binding.id,
+                    QueuedResumeState::Interrupted,
+                )),
+                dispatcher.clone(),
+            );
+            restarted.drain_all().await;
+            assert_eq!(
+                SessionQueuedMessage::find_active(&db.pool, session.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .failure_reason
+                    .as_deref(),
+                Some(ABNORMAL_EXECUTOR_QUEUE_HOLD)
+            );
+            CliPaneBinding::release(&db.pool, binding.id).await.unwrap();
+            let (restarted, _) = service_with_components(
+                db.clone(),
+                report(false, Some(false), SidEvidence::Unknown),
+                Arc::new(FakeTransport),
+                dispatcher.clone(),
+            );
+            assert!(!restarted.drain_session(session.id).await.unwrap());
+            assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+            if claimed {
+                assert!(matches!(
+                    restarted
+                        .dispatch_gate(&session, held.prompt, config, QueuedMessageSource::Ui, true)
+                        .await
+                        .unwrap(),
+                    DispatchOutcome::Started { .. }
+                ));
+            } else {
+                restarted.cancel_queued(session.id).await.unwrap();
+            }
+            assert!(
+                SessionQueuedMessage::find_active(&db.pool, session.id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]
