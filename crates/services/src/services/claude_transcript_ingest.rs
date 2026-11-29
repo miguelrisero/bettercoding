@@ -55,6 +55,7 @@ pub use projection::{
     NativeFeedSnapshot, NativeFileImportHealth, NativeIngestHealth,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{
     sync::{Notify, RwLock, Semaphore, broadcast},
@@ -1251,6 +1252,7 @@ impl ClaudeTranscriptIngest {
                 app_pane_absent: !(report.probe_failed
                     || report.pane_session_exists && report.agent_running == Some(true)),
                 foreign_since: is_codex.then_some(mutation.link.created_at),
+                replay_prefix_end: None,
             }
         } else {
             NativeImportContext::default()
@@ -1277,6 +1279,21 @@ impl ClaudeTranscriptIngest {
             force_rescan,
         );
         let mut activate_replacement = reason.is_some();
+        // The first replacement batch removes the old generation. Keep only its hashes.
+        let mut replay_digests = if !is_codex
+            && import_context.app_pane_absent
+            && (native_file.dev, native_file.inode) != (dev, inode)
+        {
+            match CliNativeRecord::replay_prefix_digests(&self.db.pool, native_file.id).await {
+                Ok(digests) => digests,
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "cannot verify native transcript replay prefix");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let (mut cursor_offset, mut next_line_seq, mut last_line_offset, mut last_line_hash) =
             if activate_replacement {
                 (0, 0, 0, None)
@@ -1393,6 +1410,33 @@ impl ClaudeTranscriptIngest {
                 .acquire()
                 .await
                 .expect("the import semaphore is never closed");
+            let mut batch_context = import_context;
+            if !replay_digests.is_empty() {
+                if !reader
+                    .get_ref()
+                    .metadata()
+                    .is_ok_and(|current| same_file_stamp(&metadata, &current))
+                    || !fs::metadata(path).is_ok_and(|current| same_file_stamp(&metadata, &current))
+                {
+                    replay_digests.clear();
+                } else {
+                    for line in &tail.lines {
+                        let Some(expected) = usize::try_from(line.line_seq)
+                            .ok()
+                            .and_then(|index| replay_digests.get(index))
+                        else {
+                            replay_digests.clear();
+                            break;
+                        };
+                        let actual: [u8; 32] = Sha256::digest(line.raw.as_bytes()).into();
+                        if actual != *expected {
+                            replay_digests.clear();
+                            break;
+                        }
+                        batch_context.replay_prefix_end = Some(line.line_seq + 1);
+                    }
+                }
+            }
             let imported = if activate_replacement {
                 let replacement =
                     CliNativeRecord::replace_generation_and_import_batch_with_context(
@@ -1400,7 +1444,7 @@ impl ClaudeTranscriptIngest {
                         &registration,
                         &records,
                         &cursor,
-                        import_context,
+                        batch_context,
                     )
                     .await?;
                 native_file = replacement.file;
@@ -1420,7 +1464,7 @@ impl ClaudeTranscriptIngest {
                     native_file.id,
                     &records,
                     &cursor,
-                    import_context,
+                    batch_context,
                 )
                 .await?
             };
@@ -2217,6 +2261,23 @@ fn codex_native_record(
 
 fn file_size(metadata: &Metadata) -> i64 {
     metadata.len().min(i64::MAX as u64) as i64
+}
+
+fn same_file_stamp(before: &Metadata, after: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        file_identity(before) == file_identity(after)
+            && before.len() == after.len()
+            && (before.mtime(), before.mtime_nsec()) == (after.mtime(), after.mtime_nsec())
+            && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (before, after);
+        false
+    }
 }
 
 fn modified_ms(metadata: &Metadata) -> Option<i64> {

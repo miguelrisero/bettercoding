@@ -414,7 +414,7 @@ mod tests {
             std::fs::remove_file(&archive).unwrap();
         })
         .unwrap();
-        assert_eq!(found.as_deref(), Some(transcript.as_path()));
+        assert_eq!(found, Some(transcript.canonicalize().unwrap()));
         write_sidecar(&found.unwrap(), &native_id, "restored title").unwrap();
         assert_eq!(
             std::fs::read(custom_title_sidecar_path(&transcript).unwrap()).unwrap(),

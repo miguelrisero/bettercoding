@@ -84,6 +84,16 @@ Keep the recovery files on verification or publication failure.
 Warn on cleanup failure after durable publication.
 Keep the verified transcript and any remaining recovery file.
 
+## Transcript import after restore
+
+BetterCoding rebuilds the imported records when a restored transcript has a new inode.
+The chat feed reloads from the replacement generation, which contains one copy of each record.
+
+Records that match the stored content at the same position leave the foreign writer marker unchanged.
+The first mismatch ends this matching prefix.
+BetterCoding applies the usual writer checks to that record and all records that follow it.
+A new turn can set the marker when no BetterCoding writer owns it.
+
 ## Compression worker
 
 Run the worker as the transcript owner's UID.

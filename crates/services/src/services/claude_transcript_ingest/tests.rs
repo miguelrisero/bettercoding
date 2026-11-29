@@ -2055,7 +2055,7 @@ struct RestoreIngestFixture {
 
 #[cfg(target_os = "linux")]
 impl RestoreIngestFixture {
-    async fn import_and_restore() -> Self {
+    async fn import_and_restore(replacement_prompt: &str) -> Self {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         use db::models::execution_process::ExecutionProcessStatus;
@@ -2133,6 +2133,14 @@ impl RestoreIngestFixture {
             &fixture.sid,
         )
         .unwrap();
+        let user = native_user_record(
+            &fixture.sid,
+            "original-user",
+            replacement_prompt,
+            "2026-07-20T20:00:00Z",
+        );
+        let bytes = format!("{user}{assistant}\n");
+        fs::write(&fixture.transcript, &bytes).unwrap();
         let output = std::process::Command::new(decoder)
             .args(["-q", "-o"])
             .arg(&archive)
@@ -2195,7 +2203,7 @@ impl RestoreIngestFixture {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn identical_restore_preserves_ingest_records_and_foreign_writer_marker() {
-    let fixture = RestoreIngestFixture::import_and_restore().await;
+    let fixture = RestoreIngestFixture::import_and_restore("pane prompt").await;
     let pool = &fixture.service.db.pool;
     let session = fixture.session_id;
     let mut updates = fixture.service.subscribe();
@@ -2259,10 +2267,27 @@ async fn identical_restore_preserves_ingest_records_and_foreign_writer_marker() 
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn an_edited_user_record_in_a_restore_sets_the_ingest_marker() {
+    let fixture = RestoreIngestFixture::import_and_restore("pane edit!!").await;
+    assert_eq!(fixture.foreign_writer_seen_at().await, None);
+    assert_eq!(fixture.reconcile().await, 2);
+    assert!(fixture.foreign_writer_seen_at().await.is_some());
+
+    let rows = CliNativeRecord::list_for_session(&fixture.service.db.pool, fixture.session_id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].uuid.as_deref(), Some("original-user"));
+    let record: serde_json::Value = serde_json::from_str(&rows[0].raw).unwrap();
+    assert_eq!(record["message"]["content"], "pane edit!!");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn a_new_foreign_turn_after_restore_sets_the_ingest_marker() {
     use std::io::Write;
 
-    let fixture = RestoreIngestFixture::import_and_restore().await;
+    let fixture = RestoreIngestFixture::import_and_restore("pane prompt").await;
     assert_eq!(fixture.reconcile().await, 2);
     let before = fixture.foreign_writer_seen_at().await;
     let uuid = "new-foreign-user";
