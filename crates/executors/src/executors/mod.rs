@@ -79,6 +79,10 @@ pub enum ExecutorError {
     SetupHelperNotSupported,
     #[error("Auth required: {0}")]
     AuthRequired(String),
+    #[error("Claude transcript restore failed: {0}")]
+    ClaudeTranscriptRestore(String),
+    #[error("Process took more than 30 seconds to start")]
+    LaunchTimeout,
 }
 
 #[enum_dispatch]
@@ -282,6 +286,8 @@ pub type CancellationToken = tokio_util::sync::CancellationToken;
 #[derive(Debug)]
 pub struct SpawnedChild {
     pub child: AsyncGroupChild,
+    #[cfg(target_os = "linux")]
+    pub claude_lock: Option<workspace_utils::claude_transcript_restore::ConversationLock>,
     /// Executor → Container: signals when executor wants to exit
     pub exit_signal: Option<ExecutorExitSignal>,
     /// Container → Executor: signals when container wants to cancel the execution
@@ -292,6 +298,8 @@ impl From<AsyncGroupChild> for SpawnedChild {
     fn from(child: AsyncGroupChild) -> Self {
         Self {
             child,
+            #[cfg(target_os = "linux")]
+            claude_lock: None,
             exit_signal: None,
             cancel: None,
         }

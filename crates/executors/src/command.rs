@@ -37,6 +37,55 @@ impl CommandParts {
         Self { program, args }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn claude_resume_location(
+        &self,
+        mut cwd: PathBuf,
+        mut home: Option<std::ffi::OsString>,
+        mut config: Option<std::ffi::OsString>,
+    ) -> Result<
+        (
+            PathBuf,
+            Option<std::ffi::OsString>,
+            Option<std::ffi::OsString>,
+        ),
+        ExecutorError,
+    > {
+        let parts: Vec<_> = std::iter::once(&self.program)
+            .chain(&self.args)
+            .cloned()
+            .collect();
+        let mut error = None;
+        let mut chdir = None;
+        let parsed = profile_executable(&parts, |prefix| match prefix {
+            EnvPrefix::Chdir(Some(dir)) => chdir = Some(dir),
+            EnvPrefix::Unset(Some("HOME")) => home = None,
+            EnvPrefix::Unset(Some("CLAUDE_CONFIG_DIR")) => config = None,
+            EnvPrefix::Unset(Some(_)) => {}
+            EnvPrefix::Assign(value) => match value.split_once('=') {
+                Some(("HOME", value)) => home = Some(value.into()),
+                Some(("CLAUDE_CONFIG_DIR", value)) => config = Some(value.into()),
+                _ => {}
+            },
+            EnvPrefix::Unsupported(flag) => {
+                error = Some(format!("unsupported env option for Claude resume: {flag}"));
+            }
+            EnvPrefix::Chdir(None) | EnvPrefix::Unset(None) => {
+                error = Some("missing env option value for Claude resume".into());
+            }
+            EnvPrefix::End => {
+                if let Some(dir) = chdir.take() {
+                    cwd.push(dir);
+                }
+            }
+        });
+        if let Some(error) = error {
+            return Err(ExecutorError::ClaudeTranscriptRestore(error));
+        }
+        parsed.map_err(|error| ExecutorError::ClaudeTranscriptRestore(error.to_string()))?;
+        Ok((cwd, home, config))
+    }
+
     pub async fn into_resolved(self) -> Result<(PathBuf, Vec<String>), ExecutorError> {
         let CommandParts { program, args } = self;
         let executable = resolve_executable_path(&program)
@@ -198,7 +247,7 @@ pub(crate) fn validate_claude_overrides(
     let extra = parse_additional_params(overrides)?;
     if let Some(base) = &overrides.base_command_override {
         let parts = split_command_line(base)?;
-        let (program, args) = profile_executable(&parts)?;
+        let (program, args) = profile_executable(&parts, |_| {})?;
         if is_shell(program) || contains_claude_selector(program) {
             return Err(CommandBuildError::OpaqueClaudeCommand);
         }
@@ -214,7 +263,19 @@ fn executable_name(program: &str) -> &str {
     name.strip_suffix(".exe").unwrap_or(name)
 }
 
-fn profile_executable(mut parts: &[String]) -> Result<(&str, &[String]), CommandBuildError> {
+#[derive(Clone, Copy)]
+enum EnvPrefix<'a> {
+    Chdir(Option<&'a str>),
+    Unset(Option<&'a str>),
+    Assign(&'a str),
+    Unsupported(&'a str),
+    End,
+}
+
+fn profile_executable<'a>(
+    mut parts: &'a [String],
+    mut visit: impl FnMut(EnvPrefix<'a>),
+) -> Result<(&'a str, &'a [String]), CommandBuildError> {
     while let Some((program, args)) = parts.split_first() {
         match executable_name(program) {
             "busybox" => {
@@ -234,23 +295,53 @@ fn profile_executable(mut parts: &[String]) -> Result<(&str, &[String]), Command
                 let (name, inline) = option
                     .split_once('=')
                     .map_or((option, false), |(name, _)| (name, true));
+                let value = option
+                    .split_once('=')
+                    .map(|(_, value)| value)
+                    .or_else(|| rest.first().map(String::as_str));
                 args = match name {
                     "split-string" => return Err(CommandBuildError::OpaqueClaudeCommand),
-                    "chdir" | "unset" if !inline => rest.get(1..).unwrap_or_default(),
-                    _ => rest,
+                    "chdir" | "unset" => {
+                        visit(if name == "chdir" {
+                            EnvPrefix::Chdir(value)
+                        } else {
+                            EnvPrefix::Unset(value)
+                        });
+                        if inline {
+                            rest
+                        } else {
+                            rest.get(1..).unwrap_or_default()
+                        }
+                    }
+                    _ => {
+                        visit(EnvPrefix::Unsupported(flag));
+                        rest
+                    }
                 };
             } else if let Some(options) = flag.strip_prefix('-') {
                 args = rest;
+                if options.is_empty() {
+                    visit(EnvPrefix::Unsupported(flag));
+                }
                 for (index, option) in options.char_indices() {
                     match option {
                         'S' => return Err(CommandBuildError::OpaqueClaudeCommand),
                         'C' | 'u' => {
-                            if index + 1 == options.len() {
+                            let trailing = &options[index + 1..];
+                            let value = if trailing.is_empty() {
                                 args = rest.get(1..).unwrap_or_default();
-                            }
+                                rest.first().map(String::as_str)
+                            } else {
+                                Some(trailing)
+                            };
+                            visit(if option == 'C' {
+                                EnvPrefix::Chdir(value)
+                            } else {
+                                EnvPrefix::Unset(value)
+                            });
                             break;
                         }
-                        _ => {}
+                        _ => visit(EnvPrefix::Unsupported(flag)),
                     }
                 }
             } else {
@@ -258,6 +349,10 @@ fn profile_executable(mut parts: &[String]) -> Result<(&str, &[String]), Command
             }
         }
         let assignments = args.iter().take_while(|arg| arg.contains('=')).count();
+        for assignment in &args[..assignments] {
+            visit(EnvPrefix::Assign(assignment));
+        }
+        visit(EnvPrefix::End);
         parts = &args[assignments..];
     }
     Err(CommandBuildError::EmptyCommand)

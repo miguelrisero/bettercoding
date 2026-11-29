@@ -509,6 +509,10 @@ impl IntoResponse for ApiError {
                 message: Some("Failed to process file. Please try again.".into()),
             },
             ApiError::QueuedMessage(_) => ErrorInfo::internal("QueuedMessageError"),
+            ApiError::CliCollab(CliCollabError::ClaudeTranscriptRestore(_))
+            | ApiError::Executor(ExecutorError::ClaudeTranscriptRestore(_)) => {
+                ErrorInfo::conflict("ClaudeTranscriptRestore", self.to_string())
+            }
             ApiError::CliCollab(_) => ErrorInfo::internal("CliCollabError"),
 
             ApiError::EditorOpen(EditorOpenError::LaunchFailed { .. }) => {

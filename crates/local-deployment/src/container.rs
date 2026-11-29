@@ -27,8 +27,7 @@ use db::{
 use deployment::DeploymentError;
 use executors::{
     actions::{
-        Executable, ExecutorAction, ExecutorActionType,
-        coding_agent_follow_up::CodingAgentFollowUpRequest,
+        ExecutorAction, ExecutorActionType, coding_agent_follow_up::CodingAgentFollowUpRequest,
         coding_agent_initial::CodingAgentInitialRequest,
     },
     approvals::{ExecutorApprovalService, NoopExecutorApprovalService},
@@ -91,6 +90,31 @@ fn queued_action_type(
 
 const WORKSPACE_TOUCH_DEBOUNCE: Duration = Duration::from_mins(2);
 
+struct TrackedChild {
+    spawned: executors::executors::SpawnedChild,
+    reaped: bool,
+}
+
+impl TrackedChild {
+    fn is_guarded(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.spawned.claude_lock.is_some() {
+            return true;
+        }
+        self.reaped
+    }
+
+    async fn reap_guarded(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.spawned.claude_lock.is_some() {
+            utils::process::reap_guarded_process_group(&mut self.spawned.child).await?;
+            self.reaped = true;
+            drop(self.spawned.claude_lock.take());
+        }
+        Ok(())
+    }
+}
+
 async fn expired_workspace_safe_to_delete<F>(
     workspace_id: Uuid,
     tmux_missing: bool,
@@ -116,7 +140,7 @@ where
 pub struct LocalContainerService {
     db: DBService,
     workspace_manager: WorkspaceManager,
-    child_store: Arc<RwLock<HashMap<Uuid, Arc<RwLock<AsyncGroupChild>>>>>,
+    child_store: Arc<RwLock<HashMap<Uuid, Arc<RwLock<TrackedChild>>>>>,
     cancellation_tokens: Arc<RwLock<HashMap<Uuid, CancellationToken>>>,
     msg_stores: Arc<RwLock<HashMap<Uuid, Arc<MsgStore>>>>,
     /// Tracks background tasks that stream logs to the database.
@@ -308,14 +332,14 @@ impl LocalContainerService {
         Ok((repositories, workspace_inputs))
     }
 
-    async fn get_child_from_store(&self, id: &Uuid) -> Option<Arc<RwLock<AsyncGroupChild>>> {
+    async fn get_child_from_store(&self, id: &Uuid) -> Option<Arc<RwLock<TrackedChild>>> {
         let map = self.child_store.read().await;
         map.get(id).cloned()
     }
 
-    async fn add_child_to_store(&self, id: Uuid, exec: AsyncGroupChild) {
+    async fn add_child_to_store(&self, id: Uuid, child: TrackedChild) {
         let mut map = self.child_store.write().await;
-        map.insert(id, Arc::new(RwLock::new(exec)));
+        map.insert(id, Arc::new(RwLock::new(child)));
     }
 
     async fn remove_child_from_store(&self, id: &Uuid) {
@@ -828,7 +852,7 @@ impl LocalContainerService {
                     // Executor signaled completion: kill group and use the provided result
                     if let Some(child_lock) = child_store.read().await.get(&exec_id).cloned() {
                         let mut child = child_lock.write().await ;
-                        if let Err(err) = command::kill_process_group(&mut child).await {
+                        if let Err(err) = command::kill_process_group(&mut child.spawned.child).await {
                             tracing::error!("Failed to kill process group after exit signal: {} {}", exec_id, err);
                         }
                     }
@@ -859,12 +883,25 @@ impl LocalContainerService {
                 Err(_) => (None, ExecutionProcessStatus::Failed),
             };
 
+            // Serialize guarded completion with stop_execution through the completion write.
+            let tracked = container.get_child_from_store(&exec_id).await;
+            let mut tracked = match &tracked {
+                Some(tracked) => Some(tracked.write().await),
+                None => None,
+            };
+            if let Some(tracked) = &mut tracked
+                && let Err(error) = tracked.reap_guarded().await
+            {
+                tracing::error!(%exec_id, %error, "Guarded Claude process group could not be reaped");
+                return;
+            }
             if !ExecutionProcess::was_stopped(&db.pool, exec_id).await
                 && let Err(e) =
                     ExecutionProcess::update_completion(&db.pool, exec_id, status, exit_code).await
             {
                 tracing::error!("Failed to update execution process completion: {}", e);
             }
+            drop(tracked);
 
             if let Ok(ctx) = ExecutionProcess::load_context(&db.pool, exec_id).await {
                 // Update executor session summary if available
@@ -1061,7 +1098,9 @@ impl LocalContainerService {
             // exited naturally or was killed in the exit-signal branch above.
             if let Some(child_lock) = child_store.read().await.get(&exec_id).cloned() {
                 let mut child = child_lock.write().await;
-                let _ = child.start_kill();
+                if !child.is_guarded() {
+                    let _ = child.spawned.child.start_kill();
+                }
             }
             child_store.write().await.remove(&exec_id);
         })
@@ -1081,7 +1120,17 @@ impl LocalContainerService {
                 };
                 if let Some(child_lock) = child_lock {
                     let mut child_handler = child_lock.write().await;
-                    match child_handler.try_wait() {
+                    #[cfg(target_os = "linux")]
+                    let status = if child_handler.reaped {
+                        Ok(Some(failure_exit_status()))
+                    } else if child_handler.is_guarded() {
+                        utils::process::process_exit_status(&child_handler.spawned.child)
+                    } else {
+                        child_handler.spawned.child.try_wait()
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let status = child_handler.spawned.child.try_wait();
+                    match status {
                         Ok(Some(status)) => {
                             let _ = tx.send(Ok(status));
                             break;
@@ -1861,37 +1910,67 @@ impl ContainerService for LocalContainerService {
         #[cfg(unix)]
         Self::set_short_tmp_env(&mut env, Path::new("/tmp"), workspace.id);
 
-        // Create the child and stream, add to execution tracker with timeout
-        let mut spawned = tokio::time::timeout(
-            Duration::from_secs(30),
-            executor_action.spawn(&current_dir, approvals_service, &env),
-        )
-        .await
-        .map_err(|_| {
-            ContainerError::Other(anyhow!(
-                "Timeout: process took more than 30 seconds to start"
-            ))
-        })??;
+        #[cfg(target_os = "linux")]
+        let inventory_hint = if let Some(native_id) = executor_action.claude_resume_id() {
+            use db::models::cli_native_file::CliNativeFile;
+            use executors::executors::ExecutorError;
 
-        if let Err(e) = self
-            .track_child_msgs_in_store(execution_process.id, &mut spawned.child)
+            let rows = CliNativeFile::list_latest_by_sid(&self.db.pool, native_id).await?;
+            match rows.as_slice() {
+                [] => None,
+                [row] => Some(Path::new(&row.dir_path).join(&row.file_name)),
+                _ => {
+                    return Err(ExecutorError::ClaudeTranscriptRestore(
+                        "multiple inventory paths for the conversation".into(),
+                    )
+                    .into());
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let inventory_hint = None;
+        let spawned = executor_action
+            .spawn_with_budget(
+                &current_dir,
+                approvals_service,
+                &env,
+                Duration::from_secs(30),
+                inventory_hint,
+            )
+            .await?;
+        let mut tracked = TrackedChild {
+            spawned,
+            reaped: false,
+        };
+        if let Err(error) = self
+            .track_child_msgs_in_store(execution_process.id, &mut tracked.spawned.child)
             .await
         {
-            let _ = command::kill_process_group(&mut spawned.child).await;
-            return Err(e);
+            if tracked.is_guarded() {
+                if let Err(reap_error) = tracked.reap_guarded().await {
+                    self.add_child_to_store(execution_process.id, tracked).await;
+                    return Err(ContainerError::KillFailed(reap_error));
+                }
+            } else {
+                let _ = command::kill_process_group(&mut tracked.spawned.child).await;
+            }
+            return Err(error);
         }
 
-        self.add_child_to_store(execution_process.id, spawned.child)
-            .await;
+        let cancel = tracked.spawned.cancel.take();
+        let exit_signal = tracked.spawned.exit_signal.take();
+        self.add_child_to_store(execution_process.id, tracked).await;
 
         // Store cancellation token for graceful shutdown
-        if let Some(cancel) = spawned.cancel {
+        if let Some(cancel) = cancel {
             self.add_cancellation_token(execution_process.id, cancel)
                 .await;
         }
 
         // Spawn unified exit monitor: watches OS exit and optional executor signal
-        let hn = self.spawn_exit_monitor(&execution_process.id, spawned.exit_signal);
+        let hn = self.spawn_exit_monitor(&execution_process.id, exit_signal);
         self.add_exit_monitor_handle(execution_process.id, hn).await;
 
         Ok(())
@@ -1914,8 +1993,27 @@ impl ContainerService for LocalContainerService {
             None
         };
 
-        ExecutionProcess::update_completion(&self.db.pool, execution_process.id, status, exit_code)
+        let guarded = {
+            let mut child = child.write().await;
+            let guarded = child.is_guarded();
+            if guarded {
+                if let Some(cancel) = self.take_cancellation_token(&execution_process.id).await {
+                    cancel.cancel();
+                }
+                child
+                    .reap_guarded()
+                    .await
+                    .map_err(ContainerError::KillFailed)?;
+            }
+            ExecutionProcess::update_completion(
+                &self.db.pool,
+                execution_process.id,
+                status,
+                exit_code,
+            )
             .await?;
+            guarded
+        };
 
         // Try graceful cancellation first, then force kill
         if let Some(cancel) = self.take_cancellation_token(&execution_process.id).await {
@@ -1938,9 +2036,9 @@ impl ContainerService for LocalContainerService {
             }
         }
 
-        {
+        if !guarded {
             let mut child_guard = child.write().await;
-            if let Err(e) = command::kill_process_group(&mut child_guard).await {
+            if let Err(e) = command::kill_process_group(&mut child_guard.spawned.child).await {
                 tracing::error!(
                     "Failed to stop execution process {}: {}",
                     execution_process.id,

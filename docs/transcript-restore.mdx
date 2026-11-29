@@ -26,6 +26,7 @@ A busy lock error lists the holder PIDs from `/proc/locks` by device and inode, 
 Under the lock, use the inventory path as a hint, then try the working directory's Claude project name.
 Scan the immediate project directories for the exact UUID, even when the hint matches.
 Refuse duplicate UUIDs and inventory hints that identify a different store.
+An arbitrary executable wrapper can change the Claude store after the executor checks it.
 
 ## Recovery record
 

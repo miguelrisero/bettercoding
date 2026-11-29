@@ -299,6 +299,9 @@ pub async fn follow_up(
     };
     let outcome = match dispatch {
         Ok(outcome) => outcome,
+        Err(error @ services::services::cli_collab::CliCollabError::ClaudeTranscriptRestore(_)) => {
+            return Err(error.into());
+        }
         Err(error) => {
             tracing::warn!(?error, session_id = %session.id, "follow-up dispatch gate failed closed");
             return Err(ApiError::Conflict(

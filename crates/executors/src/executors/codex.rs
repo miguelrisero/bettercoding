@@ -826,6 +826,8 @@ impl Codex {
 
         Ok(SpawnedChild {
             child,
+            #[cfg(target_os = "linux")]
+            claude_lock: None,
             exit_signal: Some(exit_signal_rx),
             cancel: Some(cancel),
         })

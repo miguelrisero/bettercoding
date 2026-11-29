@@ -79,6 +79,10 @@ impl RepoContext {
 pub struct ExecutionEnv {
     pub vars: HashMap<String, String>,
     short_tmp: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    pub(crate) claude_resume_budget: Option<std::time::Duration>,
+    #[cfg(target_os = "linux")]
+    pub(crate) claude_inventory_hint: Option<PathBuf>,
     pub repo_context: RepoContext,
     pub commit_reminder: bool,
     pub commit_reminder_prompt: String,
@@ -93,6 +97,10 @@ impl ExecutionEnv {
         Self {
             vars: HashMap::new(),
             short_tmp: None,
+            #[cfg(target_os = "linux")]
+            claude_resume_budget: None,
+            #[cfg(target_os = "linux")]
+            claude_inventory_hint: None,
             repo_context,
             commit_reminder,
             commit_reminder_prompt,

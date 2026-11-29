@@ -76,11 +76,7 @@ pub fn spawn_local_output_process()
 
     let writer = wrap_fd_as_tokio_writer(pipe_writer)?;
 
-    let spawned = SpawnedChild {
-        child,
-        exit_signal: None,
-        cancel: None,
-    };
+    let spawned = SpawnedChild::from(child);
 
     Ok((spawned, writer))
 }

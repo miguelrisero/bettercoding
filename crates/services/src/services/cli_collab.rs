@@ -236,6 +236,8 @@ pub enum CliCollabError {
     Serialize(#[from] serde_json::Error),
     #[error("session {0} has no workspace")]
     WorkspaceMissing(Uuid),
+    #[error("Claude transcript restore failed: {0}")]
+    ClaudeTranscriptRestore(String),
     #[error("queued message {0} lost its executor dispatch claim")]
     ExecutorClaimLost(Uuid),
     #[error("queued message {0} lost its CLI paste claim")]
@@ -260,6 +262,8 @@ pub struct CliCollabService {
     paste_claim_owner: String,
     notify: Notify,
     routing_disabled: bool,
+    #[cfg(debug_assertions)]
+    fixture_finish_drains: Mutex<HashSet<Uuid>>,
     shutdown: CancellationToken,
 }
 
@@ -285,6 +289,8 @@ impl CliCollabService {
             paste_claim_owner: Uuid::new_v4().to_string(),
             notify: Notify::new(),
             routing_disabled,
+            #[cfg(debug_assertions)]
+            fixture_finish_drains: Mutex::new(HashSet::new()),
             shutdown,
         });
         // With routing disabled the drain loop has nothing to dispatch and the
@@ -999,6 +1005,42 @@ impl CliCollabService {
                 } else {
                     "executor start failed; queued for retry"
                 };
+                let restore_failure = error.chain().find_map(|source| {
+                    use executors::executors::ExecutorError;
+
+                    use super::container::ContainerError;
+
+                    match source.downcast_ref::<ContainerError>() {
+                        Some(ContainerError::ExecutorError(
+                            ExecutorError::ClaudeTranscriptRestore(reason),
+                        )) => Some(reason),
+                        _ => None,
+                    }
+                });
+                if let Some(reason) = restore_failure {
+                    if let Some(row) = claimed {
+                        SessionQueuedMessage::requeue(&self.db.pool, row.id, Some(failure_reason))
+                            .await?;
+                    } else {
+                        let row = self
+                            .store_slot(
+                                session.id,
+                                prompt,
+                                executor_config,
+                                dispatch_context,
+                                source,
+                                false,
+                            )
+                            .await?;
+                        SessionQueuedMessage::set_failure_reason(
+                            &self.db.pool,
+                            row.id,
+                            failure_reason,
+                        )
+                        .await?;
+                    }
+                    return Err(CliCollabError::ClaudeTranscriptRestore(reason.clone()));
+                }
                 if let Some(row) = claimed {
                     SessionQueuedMessage::requeue(&self.db.pool, row.id, Some(failure_reason))
                         .await?;
@@ -1093,9 +1135,23 @@ impl CliCollabService {
             return Ok(false);
         }
         drop(guard);
+        #[cfg(debug_assertions)]
+        if self.fixture_finish_drains.lock().await.remove(&session_id) {
+            return self.drain_session_once(session_id).await;
+        }
         let started = self.drain_session(session_id).await?;
         self.notify.notify_one();
         Ok(started)
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn drain_on_executor_finish_in_fixture(&self, session_id: Uuid) {
+        assert!(
+            self.routing_disabled,
+            "fixture requires disabled automatic routing"
+        );
+        self.fixture_finish_drains.lock().await.insert(session_id);
     }
 
     async fn hold_after_abnormal_writer(
@@ -2228,6 +2284,8 @@ mod tests {
                 paste_claim_owner: Uuid::new_v4().to_string(),
                 notify: Notify::new(),
                 routing_disabled: false,
+                #[cfg(debug_assertions)]
+                fixture_finish_drains: Mutex::new(HashSet::new()),
                 shutdown: CancellationToken::new(),
             },
             probe,

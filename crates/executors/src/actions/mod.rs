@@ -59,6 +59,45 @@ impl ExecutorAction {
         self.next_action.as_deref()
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn claude_resume_id(&self) -> Option<&str> {
+        match self.typ() {
+            #[cfg(not(feature = "qa-mode"))]
+            ExecutorActionType::CodingAgentFollowUpRequest(request)
+                if request.base_executor() == BaseCodingAgent::ClaudeCode =>
+            {
+                Some(&request.session_id)
+            }
+            ExecutorActionType::ReviewRequest(request)
+                if request.base_executor() == BaseCodingAgent::ClaudeCode =>
+            {
+                request.session_id.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    pub async fn spawn_with_budget(
+        &self,
+        current_dir: &Path,
+        approvals: Arc<dyn ExecutorApprovalService>,
+        env: &ExecutionEnv,
+        budget: std::time::Duration,
+        inventory_hint: Option<std::path::PathBuf>,
+    ) -> Result<SpawnedChild, ExecutorError> {
+        #[cfg(target_os = "linux")]
+        if self.claude_resume_id().is_some() {
+            let mut env = env.clone();
+            env.claude_resume_budget = Some(budget);
+            env.claude_inventory_hint = inventory_hint;
+            return self.spawn(current_dir, approvals, &env).await;
+        }
+        let _ = inventory_hint;
+        tokio::time::timeout(budget, self.spawn(current_dir, approvals, env))
+            .await
+            .map_err(|_| ExecutorError::LaunchTimeout)?
+    }
+
     pub fn base_executor(&self) -> Option<BaseCodingAgent> {
         match self.typ() {
             ExecutorActionType::CodingAgentInitialRequest(request) => Some(request.base_executor()),

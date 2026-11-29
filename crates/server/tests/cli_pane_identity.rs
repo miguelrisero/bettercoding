@@ -301,6 +301,29 @@ fi
 "#).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    let headless = fake_bin.join("claude-headless");
+    write_executable(
+        &headless,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$$" "$HOME" "$CLAUDE_CONFIG_DIR" "$@" > .headless-args
+printf '%s\n' "$$" > .headless-ready
+IFS= read -r release < .headless-gate
+"#,
+    );
+    let profiles = utils::assets::profiles_path();
+    assert_eq!(profiles.parent(), Some(data.as_path()));
+    fs::write(
+        profiles,
+        serde_json::to_vec(&serde_json::json!({
+            "executors": {"CLAUDE_CODE": {"FIXTURE_HEADLESS": {"CLAUDE_CODE": {
+                "base_command_override": headless,
+                "env": {"HOME": root.join("home"), "CLAUDE_CONFIG_DIR": config},
+            }}}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let shutdown = CancellationToken::new();
     let deployment = LocalDeployment::new(shutdown.child_token()).await.unwrap();
     deployment
@@ -871,6 +894,9 @@ fi
     .await;
     codex_registration_failure_closes_pane(&app, pool, root, &dirs).await;
     queued_resume_preserves_control(&app, &deployment, root, &dirs, &socket.0).await;
+    #[cfg(debug_assertions)]
+    headless_finish_dispatches_same_conversation(&deployment, root, &dirs).await;
+    corrupt_headless_resume_preserves_queue(&app, &deployment, root, &dirs).await;
     shutdown.cancel();
     let paths = dirs
         .0
@@ -882,6 +908,273 @@ fi
     drop(socket);
     drop(dirs);
     assert!(paths.iter().all(|path| !path.exists()));
+}
+
+#[cfg(debug_assertions)]
+async fn headless_finish_dispatches_same_conversation(
+    deployment: &LocalDeployment,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+) {
+    use std::time::Duration;
+
+    use db::models::{
+        coding_agent_turn::CodingAgentTurn,
+        execution_process::{ExecutionProcess, ExecutionProcessRunReason},
+        repo::Repo,
+        session_queued_message::{QueuedMessageSource, SessionQueuedMessage},
+        workspace_repo::{CreateWorkspaceRepo, WorkspaceRepo},
+    };
+    use executors::{
+        actions::{
+            ExecutorAction, ExecutorActionType, coding_agent_follow_up::CodingAgentFollowUpRequest,
+        },
+        executors::BaseCodingAgent,
+        profile::ExecutorConfig,
+    };
+    use services::services::container::ContainerService;
+
+    let pool = &deployment.db().pool;
+    let (workspace, cwd, native) = resume_workspace(pool, root, "headless-finish", dirs).await;
+    let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+        .await
+        .unwrap()
+        .unwrap();
+    CliPaneBinding::release(pool, binding.id).await.unwrap();
+    git::GitService::new()
+        .initialize_repo_with_main_branch(&cwd)
+        .unwrap();
+    let repo = Repo::find_or_create(pool, &cwd, "Fixture repository")
+        .await
+        .unwrap();
+    WorkspaceRepo::create_many(
+        pool,
+        workspace,
+        &[CreateWorkspaceRepo {
+            repo_id: repo.id,
+            target_branch: "main".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let workspace = Workspace::find_by_id(pool, workspace)
+        .await
+        .unwrap()
+        .unwrap();
+    let session = Session::find_by_id(pool, binding.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    archive_fixture(&root.join("claude config"), &native, false);
+    let config = ExecutorConfig {
+        variant: Some("FIXTURE_HEADLESS".into()),
+        ..ExecutorConfig::new(BaseCodingAgent::ClaudeCode)
+    };
+    let action = ExecutorAction::new(
+        ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
+            prompt: "first prompt".into(),
+            session_id: native.clone(),
+            reset_to_message_id: None,
+            executor_config: config.clone(),
+            working_dir: None,
+        }),
+        None,
+    );
+    let gate = cwd.join(".headless-gate");
+    fifo(&gate);
+    let guard = FixtureHeadlessChild { gate };
+    let container = deployment.container();
+    let first = container
+        .start_execution(
+            &workspace,
+            &session,
+            &action,
+            &ExecutionProcessRunReason::CodingAgent,
+        )
+        .await
+        .unwrap();
+    CodingAgentTurn::update_agent_session_id(pool, first.id, &native)
+        .await
+        .unwrap();
+    wait_for_file(&cwd.join(".headless-ready")).await;
+    let first_pid = fs::read_to_string(cwd.join(".headless-ready")).unwrap();
+    SessionQueuedMessage::store(
+        pool,
+        session.id,
+        "second prompt",
+        Some(&serde_json::to_string(&config).unwrap()),
+        QueuedMessageSource::Ui,
+        false,
+    )
+    .await
+    .unwrap();
+    deployment
+        .cli_collab()
+        .drain_on_executor_finish_in_fixture(session.id)
+        .await;
+    release_gate(&guard.gate).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if fs::read_to_string(cwd.join(".headless-ready"))
+                .is_ok_and(|pid| !pid.is_empty() && pid != first_pid)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("finish hook did not start the follow-up on its first attempt");
+    assert!(!Path::new(&format!("/proc/{}", first_pid.trim())).exists());
+    let args = fs::read_to_string(cwd.join(".headless-args")).unwrap();
+    assert!(args.contains(&format!("--resume\n{native}\n")));
+    release_gate(&guard.gate).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !ExecutionProcess::has_running_coding_agent_for_session(pool, session.id)
+                .await
+                .unwrap()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn corrupt_headless_resume_preserves_queue(
+    app: &axum::Router,
+    deployment: &LocalDeployment,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+) {
+    use db::models::{
+        coding_agent_turn::{CodingAgentTurn, CreateCodingAgentTurn},
+        execution_process::{
+            CreateExecutionProcess, ExecutionProcess, ExecutionProcessRunReason,
+            ExecutionProcessStatus,
+        },
+        repo::Repo,
+        session_queued_message::SessionQueuedMessage,
+        workspace_repo::{CreateWorkspaceRepo, WorkspaceRepo},
+    };
+    use executors::{
+        actions::{
+            ExecutorAction, ExecutorActionType, coding_agent_follow_up::CodingAgentFollowUpRequest,
+        },
+        executors::BaseCodingAgent,
+        profile::ExecutorConfig,
+    };
+
+    let pool = &deployment.db().pool;
+    let (workspace, cwd, native) = resume_workspace(pool, root, "corrupt-headless", dirs).await;
+    let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+        .await
+        .unwrap()
+        .unwrap();
+    CliPaneBinding::release(pool, binding.id).await.unwrap();
+    git::GitService::new()
+        .initialize_repo_with_main_branch(&cwd)
+        .unwrap();
+    let repo = Repo::find_or_create(pool, &cwd, "Fixture repository")
+        .await
+        .unwrap();
+    WorkspaceRepo::create_many(
+        pool,
+        workspace,
+        &[CreateWorkspaceRepo {
+            repo_id: repo.id,
+            target_branch: "main".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    archive_fixture(&root.join("claude config"), &native, true);
+    let executor_config = ExecutorConfig {
+        variant: Some("FIXTURE_HEADLESS".into()),
+        ..ExecutorConfig::new(BaseCodingAgent::ClaudeCode)
+    };
+    let previous = ExecutionProcess::create(
+        pool,
+        &CreateExecutionProcess {
+            session_id: binding.session_id,
+            run_reason: ExecutionProcessRunReason::CodingAgent,
+            executor_action: ExecutorAction::new(
+                ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
+                    prompt: "prior turn".into(),
+                    session_id: native.clone(),
+                    reset_to_message_id: None,
+                    executor_config: executor_config.clone(),
+                    working_dir: None,
+                }),
+                None,
+            ),
+        },
+        Uuid::new_v4(),
+        &[],
+    )
+    .await
+    .unwrap();
+    CodingAgentTurn::create(
+        pool,
+        &CreateCodingAgentTurn {
+            execution_process_id: previous.id,
+            prompt: Some("prior turn".into()),
+        },
+        Uuid::new_v4(),
+    )
+    .await
+    .unwrap();
+    CodingAgentTurn::update_agent_session_id(pool, previous.id, &native)
+        .await
+        .unwrap();
+    ExecutionProcess::update_completion(
+        pool,
+        previous.id,
+        ExecutionProcessStatus::Completed,
+        Some(0),
+    )
+    .await
+    .unwrap();
+    let response = app.clone().oneshot(Request::post(format!("/api/sessions/{}/follow-up", binding.session_id))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({"prompt": "keep this prompt", "executor_config": executor_config}).to_string())).unwrap()).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 16_384).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("decoder archive test failed"), "{body}");
+    assert!(!cwd.join(".headless-args").exists());
+    let queued = SessionQueuedMessage::find_active(pool, binding.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.prompt, "keep this prompt");
+    let _lock = utils::claude_transcript_restore::ConversationLock::acquire(
+        &root.join("home"),
+        Some(&root.join("claude config")),
+        &cwd,
+        &native,
+        std::os::unix::fs::MetadataExt::uid(&fs::metadata(&cwd).unwrap()),
+    )
+    .unwrap();
+}
+
+struct FixtureHeadlessChild {
+    gate: PathBuf,
+}
+
+impl Drop for FixtureHeadlessChild {
+    fn drop(&mut self) {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0o4000)
+            .open(&self.gate)
+            .and_then(|mut gate| gate.write_all(b"go\n"));
+    }
 }
 
 async fn queued_resume_preserves_control(
@@ -901,9 +1194,7 @@ async fn queued_resume_preserves_control(
         session_queued_message::{QueuedMessageSource, SessionQueuedMessage},
     };
     use executors::{
-        actions::{
-            ExecutorAction, ExecutorActionType, coding_agent_initial::CodingAgentInitialRequest,
-        },
+        actions::{ExecutorAction, ExecutorActionType},
         executors::{
             BaseCodingAgent,
             cli::{CliContinue, CliLaunchSpec, CliPromptArg, CliResume},
@@ -972,7 +1263,6 @@ async fn queued_resume_preserves_control(
         let uid = fs::metadata(&config).unwrap().uid();
         let lock =
             || ConversationLock::acquire(&root.join("home"), Some(&config), &cwd, &native, uid);
-        let executor_lock = lock().unwrap();
         db::models::claude_session_link::ClaudeSessionLink::assign_manual(
             pool,
             &native,
@@ -982,25 +1272,90 @@ async fn queued_resume_preserves_control(
         .await
         .unwrap()
         .unwrap();
+        use executors::actions::coding_agent_follow_up::CodingAgentFollowUpRequest;
+        use services::services::container::ContainerService;
+        let container = deployment.container();
+        let workspace_row = Workspace::find_by_id(pool, workspace)
+            .await
+            .unwrap()
+            .unwrap();
+        let guard_native = if corrupt || interrupted {
+            Uuid::new_v4().to_string()
+        } else {
+            native.clone()
+        };
+        let action = ExecutorAction::new(
+            ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
+                prompt: "executor before handoff".into(),
+                executor_config: ExecutorConfig {
+                    variant: Some("FIXTURE_HEADLESS".into()),
+                    ..ExecutorConfig::new(BaseCodingAgent::ClaudeCode)
+                },
+                session_id: guard_native.clone(),
+                reset_to_message_id: Some("fixture-reset".into()),
+                working_dir: Some("headless".into()),
+            }),
+            None,
+        );
         let executor = ExecutionProcess::create(
             pool,
             &CreateExecutionProcess {
                 session_id: binding.session_id,
                 run_reason: ExecutionProcessRunReason::CodingAgent,
-                executor_action: ExecutorAction::new(
-                    ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
-                        prompt: "executor before handoff".into(),
-                        executor_config: ExecutorConfig::new(BaseCodingAgent::ClaudeCode),
-                        working_dir: None,
-                    }),
-                    None,
-                ),
+                executor_action: action.clone(),
             },
             Uuid::new_v4(),
             &[],
         )
         .await
         .unwrap();
+        container.msg_stores().write().await.insert(
+            executor.id,
+            std::sync::Arc::new(utils::msg_store::MsgStore::new()),
+        );
+        let headless_cwd = cwd.join("headless");
+        fs::create_dir(&headless_cwd).unwrap();
+        let gate = headless_cwd.join(".headless-gate");
+        fifo(&gate);
+        container
+            .start_execution_inner(&workspace_row, &executor, &action)
+            .await
+            .unwrap();
+        wait_for_file(&headless_cwd.join(".headless-ready")).await;
+        let args = fs::read_to_string(headless_cwd.join(".headless-args")).unwrap();
+        let mut args = args.lines();
+        let headless_pid: u32 = args.next().unwrap().parse().unwrap();
+        let headless_child = FixtureHeadlessChild { gate };
+        assert_eq!(args.next(), root.join("home").to_str());
+        assert_eq!(args.next(), config.to_str());
+        let args: Vec<_> = args.collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--resume", guard_native.as_str()])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--resume-session-at", "fixture-reset"])
+        );
+        assert!(
+            fs::read_dir(format!("/proc/{headless_pid}/fd"))
+                .unwrap()
+                .all(|entry| {
+                    !fs::read_link(entry.unwrap().path()).is_ok_and(|path| {
+                        path.starts_with(config.join("projects/.bettercoding-locks"))
+                    })
+                })
+        );
+        let guard_lock = || {
+            ConversationLock::acquire(
+                &root.join("home"),
+                Some(&config),
+                &headless_cwd,
+                &guard_native,
+                uid,
+            )
+        };
+        assert!(matches!(guard_lock(), Err(RestoreError::Busy { .. })));
         if busy_attach {
             use local_deployment::pty::CliPromptDelivery;
 
@@ -1050,14 +1405,11 @@ async fn queued_resume_preserves_control(
             for agent in agents {
                 wait_process_exit(agent.pid).await;
             }
-            ExecutionProcess::update_completion(
-                pool,
-                executor.id,
-                ExecutionProcessStatus::Completed,
-                Some(0),
-            )
-            .await
-            .unwrap();
+            container
+                .stop_execution(&executor, ExecutionProcessStatus::Completed)
+                .await
+                .unwrap();
+            assert!(guard_lock().is_ok());
             continue;
         }
         let attach =
@@ -1102,16 +1454,25 @@ async fn queued_resume_preserves_control(
         .unwrap();
         assert!(!ready.exists());
         assert_eq!(fs::read(&starts_path).unwrap(), before);
-        // Slice 6 supplies the executor's real group-reap and lock-drop steps here.
-        drop(executor_lock);
-        ExecutionProcess::update_completion(
-            pool,
-            executor.id,
-            ExecutionProcessStatus::Completed,
-            Some(0),
-        )
+        release_gate(&headless_child.gate).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if ExecutionProcess::find_by_id(pool, executor.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+                    == ExecutionProcessStatus::Completed
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
         .await
         .unwrap();
+        assert!(!Path::new(&format!("/proc/{headless_pid}")).exists());
+        assert!(guard_lock().is_ok());
         let finish = || {
             deployment.cli_collab().on_executor_finished(
                 binding.session_id,
