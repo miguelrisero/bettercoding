@@ -637,7 +637,7 @@ async fn launch_fallback(
     }
     fallback_policy(op, &mut launch)?;
     let mut spec = launch.fallback.as_ref().unwrap().spec();
-    terminal::refresh_handover_hooks(op.workspace_id, &mut spec, legacy).await?;
+    terminal::refresh_handover_launch_config(op.workspace_id, &mut spec, legacy).await?;
     if legacy {
         launch
             .fallback

@@ -698,8 +698,8 @@ fn codex_mcp_args_for(exe: &str, url: &str) -> Vec<String> {
     ]
 }
 
-/// Keep the saved policy but route the fallback hooks to the current server.
-pub(crate) async fn refresh_handover_hooks(
+/// Keep the saved policy but route the fallback hooks and BetterCoding MCP to the current server.
+pub(crate) async fn refresh_handover_launch_config(
     workspace_id: Uuid,
     spec: &mut CliLaunchSpec,
     legacy: bool,
@@ -720,76 +720,86 @@ pub(crate) async fn refresh_handover_hooks(
         .as_object_mut()
         .ok_or_else(|| ApiError::BadGateway("Fallback settings must be an object".into()))?
         .remove("hooks");
-    if legacy {
+    let unrestricted = runs_unrestricted(spec);
+    let mcp_path = spec
+        .base_args
+        .windows(2)
+        .position(|args| args[0] == "--mcp-config")
+        .map(|index| index + 1);
+    let refused = || {
+        ApiError::BadGateway(
+            if legacy {
+                "Legacy fallback refused: saved MCP policy differs from the verified policy"
+            } else {
+                "Fallback refused: saved MCP configuration is invalid"
+            }
+            .into(),
+        )
+    };
+    let legacy_names = if legacy {
         let policy = claude_mcp_policy(workspace_id).await?;
-        let unrestricted = runs_unrestricted(spec);
-        let mcp = spec
-            .base_args
-            .windows(2)
-            .find(|args| args[0] == "--mcp-config");
+        let names = policy.legacy_names();
         let strict = spec
             .base_args
             .iter()
             .any(|arg| arg == "--strict-mcp-config");
-        let refused = || {
-            ApiError::BadGateway(
-                "Legacy fallback refused: saved MCP policy differs from the verified policy".into(),
-            )
-        };
         let positive_policy = match &policy {
             ClaudeMcpPolicy::All => false,
             ClaudeMcpPolicy::Allowlist(_) => settings.get("allowedMcpServers").is_some(),
-            ClaudeMcpPolicy::Legacy(_) => strict && mcp.is_some(),
+            ClaudeMcpPolicy::Legacy(_) => strict && mcp_path.is_some(),
         };
         if !positive_policy
-            || settings != policy.settings(unrestricted, unrestricted && mcp.is_some())
-            || strict != policy.legacy_names().is_some()
+            || settings != policy.settings(unrestricted, unrestricted && mcp_path.is_some())
+            || strict != names.is_some()
         {
             return Err(refused());
         }
-        if let Some(args) = mcp {
-            let config: serde_json::Value =
-                serde_json::from_slice(&tokio::fs::read(&args[1]).await?).map_err(|_| refused())?;
-            let saved = config["mcpServers"].as_object().ok_or_else(refused)?;
-            let mut expected = serde_json::Map::new();
-            if let Some(names) = policy.legacy_names() {
+        names
+    } else {
+        None
+    };
+    if let Some(mcp_path) = mcp_path {
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&spec.base_args[mcp_path]).await?)
+                .map_err(|_| refused())?;
+        let saved = config["mcpServers"].as_object_mut().ok_or_else(refused)?;
+        let supplement = unrestricted && saved.remove(MCP_SERVER_NAME).is_some();
+        if legacy {
+            let expected = if let Some(names) = legacy_names {
                 let home = dirs::home_dir().ok_or_else(refused)?;
                 let user: serde_json::Value =
                     serde_json::from_slice(&tokio::fs::read(home.join(".claude.json")).await?)
                         .map_err(|_| refused())?;
-                expected = cli_mcp_servers(Some(&user), Some(&names)).ok_or_else(refused)?;
-            }
-            let mut saved = saved.clone();
-            let supplement = unrestricted && saved.remove(MCP_SERVER_NAME).is_some();
-            if saved != expected {
+                cli_mcp_servers(Some(&user), Some(&names)).ok_or_else(refused)?
+            } else {
+                serde_json::Map::new()
+            };
+            if *saved != expected {
                 return Err(refused());
             }
-            if supplement {
-                let (exe, url) = mcp_server_launch().await.ok_or_else(refused)?;
-                saved.insert(
-                    MCP_SERVER_NAME.into(),
-                    serde_json::json!({
-                        "type": "stdio", "command": exe, "args": ["mcp"],
-                        "env": { "BC_BACKEND_URL": url },
-                    }),
-                );
-            }
+        }
+        if supplement {
+            let (exe, url) = mcp_server_launch().await.ok_or_else(|| {
+                ApiError::BadGateway(
+                    "Fallback refused: BetterCoding MCP endpoint is unavailable".into(),
+                )
+            })?;
+            saved.insert(
+                MCP_SERVER_NAME.into(),
+                serde_json::json!({
+                    "type": "stdio", "command": exe, "args": ["mcp"],
+                    "env": { "BC_BACKEND_URL": url },
+                }),
+            );
+        }
+        if legacy {
+            config = serde_json::json!({"mcpServers": saved});
+        }
+        if legacy || supplement {
             let path = utils::assets::asset_dir()
                 .join("cli-mcp")
                 .join(format!("{workspace_id}.{}.json", Uuid::new_v4()));
-            write_private(
-                &path,
-                serde_json::json!({"mcpServers": saved})
-                    .to_string()
-                    .as_bytes(),
-            )
-            .await?;
-            let mcp_path = spec
-                .base_args
-                .iter()
-                .position(|arg| arg == "--mcp-config")
-                .unwrap()
-                + 1;
+            write_private(&path, config.to_string().as_bytes()).await?;
             spec.base_args[mcp_path] = path.to_string_lossy().into_owned();
         }
     }

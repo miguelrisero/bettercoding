@@ -273,18 +273,20 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
         .oneshot(())
         .await
         .unwrap();
-    if guarded {
+    let _initial_listener = if guarded {
         let dir = root.join("tmp/bettercoding");
         fs::create_dir(&dir).unwrap();
-        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         fs::write(
             dir.join("bettercoding.port"),
-            port.local_addr().unwrap().port().to_string(),
+            listener.local_addr().unwrap().port().to_string(),
         )
         .unwrap();
+        Some(listener)
     } else {
         adoption_contract(&deployment, &app, root, &socket.0).await;
-    }
+        None
+    };
     let legacy_and_permit = [
         "legacy_rebuilt",
         "legacy_refused",
@@ -1274,13 +1276,29 @@ async fn exercise_permit(
             assert_eq!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
             fs::remove_file(before_gate).unwrap();
         }
+        let retry_listener = if scenario == "legacy_restart_mcp" {
+            let previous_port = utils::port_file::read_port_file("bettercoding")
+                .await
+                .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert_ne!(port, previous_port);
+            fs::write(
+                std::env::temp_dir().join("bettercoding/bettercoding.port"),
+                port.to_string(),
+            )
+            .unwrap();
+            Some(listener)
+        } else {
+            None
+        };
         let old = fs::read_to_string(cwd.join("agent-pid")).unwrap();
         reconcile_with_windows(deployment, Utc::now(), windows)
             .await
             .unwrap();
         let current = fs::read_to_string(cwd.join("agent-pid")).unwrap();
         assert_eq!(current == old, !before_start);
-        if scenario == "legacy_restart_mcp" {
+        if let Some(listener) = retry_listener {
             let args = fs::read_to_string(cwd.join("args")).unwrap();
             let args: Vec<_> = args.lines().collect();
             let path = args
@@ -1289,12 +1307,10 @@ async fn exercise_permit(
                 .unwrap()[1];
             let config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             let entry = &config["mcpServers"]["bettercoding"];
-            let port = utils::port_file::read_port_file("bettercoding")
-                .await
-                .unwrap();
+            let retry_port = listener.local_addr().unwrap().port();
             assert_eq!(
                 entry["env"]["BC_BACKEND_URL"],
-                json!(format!("http://127.0.0.1:{port}"))
+                json!(format!("http://127.0.0.1:{retry_port}"))
             );
             assert_eq!(entry["command"], json!(std::env::current_exe().unwrap()));
         }
