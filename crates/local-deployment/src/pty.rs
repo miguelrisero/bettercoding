@@ -1134,14 +1134,14 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                 use std::{cell::RefCell, io::Read};
 
                 let grant = RefCell::new(None::<std::os::unix::net::UnixStream>);
-                let check_permit = |ready| -> anyhow::Result<bool> {
+                let check_permit = |ready, spawned| -> anyhow::Result<bool> {
                     let mut grant = grant.borrow_mut();
                     let Some(stream) = grant.as_mut() else {
                         return Ok(true);
                     };
                     let mut byte = 0;
                     let result = match stream.read(std::slice::from_mut(&mut byte)) {
-                        Ok(0) if ready => true,
+                        Ok(0) if spawned => ready,
                         Ok(1) if ready && byte == b'+' => true,
                         Ok(1) => anyhow::bail!("handover launch permit revoked"),
                         Ok(_) => {
@@ -1196,7 +1196,7 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                             let (stream, granted_at) =
                                 wait_for_handover_permit(path, attempt, binding)?;
                             grant.replace(Some(stream));
-                            check_permit(false)?;
+                            check_permit(false, false)?;
                             Some(granted_at)
                         } else {
                             None
@@ -1221,7 +1221,7 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                                     current,
                                     "handover launch permit no longer matches the binding"
                                 );
-                                check_permit(false)?;
+                                check_permit(false, false)?;
                             }
                             if let Some(attempt) = queued_attempt {
                                 let current = sqlx::query_scalar::<_, bool>(
@@ -1260,7 +1260,7 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                             !lost.load(Ordering::Acquire),
                             "CLI writer reservation expired or changed owner"
                         );
-                        if check_permit(ready)?
+                        if check_permit(ready, true)?
                             && ready
                             && !diagnostic
                             && helper_in_pane(socket, pane, workspace)?
@@ -2340,10 +2340,8 @@ pub async fn respawn_checked_claude_pane(
     let socket = cli_tmux_socket();
     let session = cli_tmux_session_name(workspace_id);
     maybe_seed_cli_trust("claude", working_dir);
-    if !claude_processes_in_exact_pane(workspace_id, pane)
-        .await
-        .is_some_and(|pids| pids.is_empty())
-    {
+    let root = exact_cli_pane_pid(socket, &session, pane).await;
+    if !matches!(root, Some(root) if probe_restart_pane(root).await? == Some(false)) {
         return Err(PtyError::CreateFailed(
             "The checked restart pane changed or has a live Claude process".into(),
         ));
@@ -2411,6 +2409,13 @@ async fn respawn_exact_pane(
     )))
 }
 
+#[cfg(target_os = "linux")]
+async fn probe_restart_pane(root: u32) -> Result<Option<bool>, PtyError> {
+    tokio::task::spawn_blocking(move || crate::cli_activity::probe_live_pane_agent(root, "claude"))
+        .await
+        .map_err(|error| PtyError::CreateFailed(error.to_string()))
+}
+
 /// Inspect the exact pane that Restart will replace, then wait for its old helper.
 #[cfg(target_os = "linux")]
 pub async fn wait_for_claude_restart_holder(
@@ -2423,11 +2428,14 @@ pub async fn wait_for_claude_restart_holder(
     let root = exact_cli_pane_pid(socket, &session, &pane)
         .await
         .ok_or_else(|| PtyError::CreateFailed("Could not verify the restart pane".into()))?;
-    let listing = process_listing()
-        .await
-        .ok_or_else(|| PtyError::CreateFailed("Could not read restart pane processes".into()))?;
-    if pane_subtree_has_program(&listing, root, "claude") {
-        return Ok(None);
+    match probe_restart_pane(root).await? {
+        Some(true) => return Ok(None),
+        Some(false) => (),
+        None => {
+            return Err(PtyError::CreateFailed(
+                "Could not read restart pane processes".into(),
+            ));
+        }
     }
     let workspace = workspace_id.to_string();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);

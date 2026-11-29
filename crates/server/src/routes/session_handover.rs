@@ -638,6 +638,14 @@ async fn launch_fallback(
     fallback_policy(op, &mut launch)?;
     let mut spec = launch.fallback.as_ref().unwrap().spec();
     terminal::refresh_handover_hooks(op.workspace_id, &mut spec, legacy).await?;
+    if legacy {
+        launch
+            .fallback
+            .as_mut()
+            .unwrap()
+            .base_args
+            .clone_from(&spec.base_args);
+    }
     let request: HandoverWorkspaceSessionRequest =
         serde_json::from_str(&op.request_json).map_err(json_error)?;
     let native_window = windows
@@ -781,16 +789,21 @@ async fn launch_fallback(
     .await
     .is_ok_and(|result| matches!(result, Ok(true)));
     if !started {
+        let reason = "Claude fallback launch check expired or the process exited";
+        launch.fallback_attempt.as_mut().unwrap().cleanup = Some(FallbackCleanup::LaunchTimeout);
+        let journal = serde_json::to_string(&launch).map_err(json_error)?;
+        let saved = sqlx::query("UPDATE session_handovers SET launch_json = ? WHERE operation_id = ? AND json_extract(launch_json, '$.fallback_attempt.id') = ? AND phase IN ('starting', 'awaiting_confirmation')")
+            .bind(journal).bind(op.operation_id).bind(attempt_id.to_string()).execute(pool).await;
+        match saved {
+            Ok(result) if result.rows_affected() == 1 => (),
+            other => {
+                tracing::warn!(operation_id = %op.operation_id, error = ?other.err(), "could not persist fallback cleanup; leaving the operation pending");
+                return Ok(true);
+            }
+        }
         let _ = stream.try_write(b"!");
         drop(stream);
         local_deployment::pty::stop_handover_helper(helper_fd.get_ref());
-        let reason = "Claude fallback launch check expired or the process exited";
-        launch.fallback_attempt.as_mut().unwrap().cleanup = Some(FallbackCleanup::LaunchTimeout);
-        sqlx::query("UPDATE session_handovers SET launch_json = ? WHERE operation_id = ?")
-            .bind(serde_json::to_string(&launch).map_err(json_error)?)
-            .bind(op.operation_id)
-            .execute(pool)
-            .await?;
         if local_deployment::pty::handover_helper_exited(helper_fd.get_ref()) {
             return Err(ApiError::BadGateway(reason.into()));
         }
@@ -839,6 +852,11 @@ async fn finish_fallback(
     {
         let pool = &deployment.db().pool;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let can_complete: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM session_handovers WHERE operation_id = ? AND launch_json = ? AND phase IN ('starting', 'awaiting_confirmation') AND json_extract(launch_json, '$.fallback_attempt.cleanup') IS NULL)")
+            .bind(op.operation_id).bind(&op.launch_json).fetch_one(&mut *tx).await?;
+        if !can_complete {
+            return Ok(());
+        }
         let owner: Option<Uuid> = sqlx::query_scalar(
             "SELECT session_id FROM claude_session_links WHERE claude_session_id = ?",
         )

@@ -439,6 +439,77 @@ fi
     }
     local_deployment::pty::kill_cli_tmux_session(workspace.id, "test:replace_sleep_fixture").await;
 
+    // A live interpreted launcher owns the pane before native Claude exists.
+    let node = fake_bin.join("node");
+    symlink("/bin/sh", &node).unwrap();
+    let script = fake_bin.join("claude-launcher");
+    let ready = fake_bin.join("node-ready");
+    let hold = fake_bin.join("node-hold");
+    fifo(&ready);
+    fifo(&hold);
+    let mut reader = tokio::net::unix::pipe::OpenOptions::new()
+        .read_write(true)
+        .open_receiver(&ready)
+        .unwrap();
+    let _hold = tokio::net::unix::pipe::OpenOptions::new()
+        .read_write(true)
+        .open_sender(&hold)
+        .unwrap();
+    fs::write(
+        &script,
+        "printf 'ready\\n' > \"$1\"\nread -r release < \"$2\"\n",
+    )
+    .unwrap();
+    let launcher_session = local_deployment::pty::cli_tmux_session_name(workspace.id);
+    let output = Command::new("/usr/bin/tmux")
+        .args([
+            "-L",
+            &socket.0,
+            "new-session",
+            "-d",
+            "-s",
+            &launcher_session,
+        ])
+        .arg(format!(
+            "exec '{}' '{}' '{}' '{}'",
+            node.display(),
+            script.display(),
+            ready.display(),
+            hold.display()
+        ))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    use tokio::io::AsyncReadExt;
+    let mut line = [0; 6];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        reader.read_exact(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&line, b"ready\n");
+    let pid = fixture_pane_pid(workspace.id);
+    assert_eq!(
+        fs::read_to_string(format!("/proc/{}/comm", pid.trim()))
+            .unwrap()
+            .trim(),
+        "node"
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("{prefix}/restart"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(fixture_pane_pid(workspace.id), pid);
+    local_deployment::pty::kill_cli_tmux_session(workspace.id, "test:launcher_preserved").await;
+
     // Recreate and respawn the incident pane without any handover request.
     let stale_ack = acknowledge(pool, workspace.id).await;
     let transcript = archive_fixture(&config, &native_id, false);

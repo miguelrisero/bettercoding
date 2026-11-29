@@ -189,7 +189,7 @@ type ProcSnapshot = HashMap<u32, (u32, bool)>;
 
 /// Scan /proc once per tick for every supported interactive agent.
 fn snapshot_processes() -> ProcSnapshot {
-    snapshot_processes_for(CLI_AGENT_PROGRAMS)
+    snapshot_processes_for(CLI_AGENT_PROGRAMS, false)
 }
 
 /// Whether `root` or any of its descendants is a claude process. Pure over
@@ -232,7 +232,7 @@ fn subtree_has_agent(root: u32, procs: &ProcSnapshot) -> bool {
 /// the real program name only visible in the cmdline. `cmdline` is read only
 /// for those interpreter processes, so the common case still costs one
 /// `stat` read per pid.
-fn snapshot_processes_for(programs: &[&str]) -> ProcSnapshot {
+fn snapshot_processes_for(programs: &[&str], exclude_zombies: bool) -> ProcSnapshot {
     const INTERPRETERS: [&str; 4] = ["node", "python", "python3", "bun"];
 
     let mut map = ProcSnapshot::new();
@@ -256,20 +256,29 @@ fn snapshot_processes_for(programs: &[&str]) -> ProcSnapshot {
         };
         let comm = &stat[open + 1..close];
         let mut rest = stat[close + 1..].split_whitespace();
-        let _state = rest.next();
+        let state = rest.next();
         let Some(ppid) = rest.next().and_then(|p| p.parse::<u32>().ok()) else {
             continue;
         };
 
-        let is_agent = programs.contains(&comm)
-            || (INTERPRETERS.contains(&comm)
-                && std::fs::read_to_string(entry.path().join("cmdline"))
-                    .map(|c| programs.iter().any(|program| c.contains(program)))
-                    .unwrap_or(false));
+        let is_agent = (!exclude_zombies || state != Some("Z"))
+            && (programs.contains(&comm)
+                || (INTERPRETERS.contains(&comm)
+                    && std::fs::read_to_string(entry.path().join("cmdline"))
+                        .map(|c| programs.iter().any(|program| c.contains(program)))
+                        .unwrap_or(false)));
 
         map.insert(pid, (ppid, is_agent));
     }
     map
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_live_pane_agent(root: u32, program: &str) -> Option<bool> {
+    let procs = snapshot_processes_for(&[program], true);
+    procs
+        .contains_key(&root)
+        .then(|| subtree_has_agent(root, &procs))
 }
 
 /// Whether an agent process is alive inside a workspace's CLI tmux session.
@@ -444,7 +453,7 @@ pub async fn probe_workspace_agent(workspace_id: Uuid, program: &str) -> AgentPr
         return AgentPresence::NoSession;
     }
 
-    let procs = snapshot_processes_for(&[program]);
+    let procs = snapshot_processes_for(&[program], false);
     if procs.is_empty() {
         // /proc was unreadable; every subtree would falsely look empty.
         return AgentPresence::Unknown;

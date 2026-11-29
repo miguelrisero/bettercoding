@@ -293,12 +293,14 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
         "legacy_mismatch",
         "legacy_wrong_cwd",
         "legacy_stale_mcp",
+        "legacy_restart_mcp",
         "slow_restore",
         "expired_restore",
         "stale_permit",
         "permit_replay",
         "permit_restart",
         "confirmation_cleanup",
+        "cleanup_write_failure",
         "server_exit_before_claude",
         "server_exit_after_claude",
     ];
@@ -707,6 +709,7 @@ exec /usr/bin/tmux "$@"
                 | "legacy_mismatch"
                 | "legacy_wrong_cwd"
                 | "legacy_stale_mcp"
+                | "legacy_restart_mcp"
         ) {
             let saved = db::models::session_handover::SessionHandover::find(pool, operation_id)
                 .await
@@ -733,7 +736,7 @@ exec /usr/bin/tmux "$@"
             if scenario == "legacy_wrong_cwd" {
                 launch["cwd"] = json!(root.join("worktrees"));
             }
-            if scenario == "legacy_stale_mcp" {
+            if matches!(scenario, "legacy_stale_mcp" | "legacy_restart_mcp") {
                 let config = spec
                     .base_args
                     .windows(2)
@@ -794,6 +797,8 @@ exec /usr/bin/tmux "$@"
                 | "permit_replay"
                 | "permit_restart"
                 | "confirmation_cleanup"
+                | "cleanup_write_failure"
+                | "legacy_restart_mcp"
                 | "server_exit_before_claude"
                 | "server_exit_after_claude"
         ) {
@@ -1105,7 +1110,8 @@ async fn exercise_permit(
         native: Some(Wait::from_secs(2)),
         restore_started: (scenario == "slow_restore").then_some(&SLOW_RESTORE_STARTED),
     };
-    let confirmation_gate = if scenario == "confirmation_cleanup" {
+    let confirmation_gate = if matches!(scenario, "confirmation_cleanup" | "cleanup_write_failure")
+    {
         let gate = cwd.join("confirmation.gate");
         let ready = cwd.join("confirmation.ready");
         assert!(
@@ -1124,7 +1130,8 @@ async fn exercise_permit(
     } else {
         None
     };
-    let separate = scenario.starts_with("server_exit_");
+    let before_start = matches!(scenario, "server_exit_before_claude" | "legacy_restart_mcp");
+    let separate = before_start || scenario == "server_exit_after_claude";
     let mut server = if separate {
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         command
@@ -1135,7 +1142,7 @@ async fn exercise_permit(
             ])
             .env("BC_HANDOVER_RECONCILE_CHILD", "1")
             .kill_on_drop(true);
-        if scenario == "server_exit_before_claude" {
+        if before_start {
             assert!(
                 Command::new("mkfifo")
                     .args([cwd.join("before-start.gate"), cwd.join("server-exit.ready")])
@@ -1204,7 +1211,6 @@ async fn exercise_permit(
         .find(|path| path.exists())
         .unwrap();
     if let Some(mut server) = server.take() {
-        let before_start = scenario == "server_exit_before_claude";
         let before_gate = cwd.join("before-start.gate");
         let after_gate = cwd.join("after-start.gate");
         let mut reader = tokio::net::unix::pipe::OpenOptions::new()
@@ -1274,6 +1280,24 @@ async fn exercise_permit(
             .unwrap();
         let current = fs::read_to_string(cwd.join("agent-pid")).unwrap();
         assert_eq!(current == old, !before_start);
+        if scenario == "legacy_restart_mcp" {
+            let args = fs::read_to_string(cwd.join("args")).unwrap();
+            let args: Vec<_> = args.lines().collect();
+            let path = args
+                .windows(2)
+                .find(|args| args[0] == "--mcp-config")
+                .unwrap()[1];
+            let config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let entry = &config["mcpServers"]["bettercoding"];
+            let port = utils::port_file::read_port_file("bettercoding")
+                .await
+                .unwrap();
+            assert_eq!(
+                entry["env"]["BC_BACKEND_URL"],
+                json!(format!("http://127.0.0.1:{port}"))
+            );
+            assert_eq!(entry["command"], json!(std::env::current_exe().unwrap()));
+        }
         return;
     }
     let task = task.unwrap();
@@ -1292,6 +1316,21 @@ async fn exercise_permit(
             .unwrap()
             .parse()
             .unwrap();
+        let reject_cleanup = scenario == "cleanup_write_failure";
+        if reject_cleanup {
+            sqlx::query("CREATE TRIGGER fixture_reject_cleanup BEFORE UPDATE OF launch_json ON session_handovers WHEN json_extract(NEW.launch_json, '$.fallback_attempt.cleanup') = 'launch_timeout' BEGIN SELECT RAISE(ABORT, 'fixture rejects cleanup'); END")
+                .execute(pool).await.unwrap();
+            let (status, _) = request(
+                app,
+                "POST",
+                &format!("/api/workspaces/{workspace_id}/cli-activity"),
+                json!({"hook_event_name":"SessionStart", "session_id":native}),
+                Some(&format!("{token}-fallback")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert!(read().await.fallback_ready_at.is_some());
+        }
         tokio::time::timeout(Wait::from_secs(4), task)
             .await
             .unwrap()
@@ -1301,6 +1340,37 @@ async fn exercise_permit(
         assert!(!local_deployment::pty::handover_process_exited(pid, start).unwrap());
         assert!(std::path::Path::new(&format!("/proc/{child}/exe")).exists());
         let journal: Value = serde_json::from_str(&pending.launch_json).unwrap();
+        if reject_cleanup {
+            assert!(journal["fallback_attempt"]["cleanup"].is_null());
+            sqlx::query("DROP TRIGGER fixture_reject_cleanup")
+                .execute(pool)
+                .await
+                .unwrap();
+            writer.write_all(b"go\n").await.unwrap();
+            let result = std::path::Path::new(helper["result"].as_str().unwrap());
+            bounded_until(|| {
+                result.with_file_name("confirmed").exists()
+                    || result.with_file_name("finished").exists()
+                    || local_deployment::pty::handover_process_exited(pid, start).unwrap()
+            })
+            .await;
+            assert!(!local_deployment::pty::handover_process_exited(pid, start).unwrap());
+            let (status, _) = request(
+                app,
+                "POST",
+                &format!("/api/workspaces/{workspace_id}/cli-activity"),
+                json!({"hook_event_name":"SessionStart", "session_id":native}),
+                Some(&format!("{token}-fallback")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            reconcile_with_windows(deployment, Utc::now(), windows)
+                .await
+                .unwrap();
+            assert_eq!(read().await.phase, "rolled_back");
+            assert!(std::path::Path::new(&format!("/proc/{child}/exe")).exists());
+            return;
+        }
         assert_eq!(journal["fallback_attempt"]["cleanup"], "launch_timeout");
         writer.write_all(b"go\n").await.unwrap();
         bounded_until(|| local_deployment::pty::handover_process_exited(pid, start).unwrap()).await;
