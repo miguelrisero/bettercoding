@@ -1724,7 +1724,14 @@ async fn prepare_claude_resume(
     env: &ExecutionEnv,
     command: &CommandParts,
     decoder: PathBuf,
-) -> Result<Option<workspace_utils::claude_transcript_restore::ConversationLock>, ExecutorError> {
+    retry_worktree: Option<PathBuf>,
+) -> Result<
+    (
+        Option<workspace_utils::claude_transcript_restore::ConversationLock>,
+        Option<PathBuf>,
+    ),
+    ExecutorError,
+> {
     use workspace_utils::claude_transcript_restore::{ConversationLock, RestoreError};
 
     let get = |key| {
@@ -1752,19 +1759,38 @@ async fn prepare_claude_resume(
             operation: "resolve Claude working directory",
             source,
         })?;
+        let home = Path::new(home.as_deref().unwrap_or_default());
+        let config = config.as_deref().map(Path::new);
+        let pinned_config = if let Some(worktree) = retry_worktree {
+            let worktree = worktree.canonicalize().map_err(|source| RestoreError::Io {
+                operation: "resolve retry worktree",
+                source,
+            })?;
+            let configured = config.map_or_else(|| home.join(".claude"), |path| cwd.join(path));
+            if !configured.is_absolute() {
+                return Err(RestoreError::Refused(
+                    "Claude config directory must resolve to an absolute path",
+                ));
+            }
+            let pinned = resolve_retry_store(&configured, &worktree, &mut 0)?;
+            resolve_retry_store(&pinned.join("projects"), &worktree, &mut 0)?;
+            Some(pinned)
+        } else {
+            None
+        };
         let lock = match ConversationLock::acquire(
-            Path::new(home.as_deref().unwrap_or_default()),
-            config.as_deref().map(Path::new),
+            home,
+            pinned_config.as_deref().or(config),
             &cwd,
             &native_id,
             unsafe { nix::libc::geteuid() },
         ) {
             Ok(lock) => lock,
-            Err(RestoreError::NoStore) if hint.is_none() => return Ok(None),
+            Err(RestoreError::NoStore) if hint.is_none() => return Ok((None, pinned_config)),
             Err(error) => return Err(error),
         };
         lock.prepare_cancellable(hint.as_deref(), &decoder, &cancel)?;
-        Ok(Some(lock))
+        Ok((Some(lock), pinned_config))
     })
     .await
     .map_err(|error| ExecutorError::ClaudeTranscriptRestore(error.to_string()))?;
@@ -1804,14 +1830,68 @@ fn install_resume_stdio(
     }
 }
 
+// Inspect each symlink hop, including paths that leave the worktree again.
+#[cfg(target_os = "linux")]
+fn resolve_retry_store(
+    path: &Path,
+    worktree: &Path,
+    links: &mut u32,
+) -> Result<PathBuf, workspace_utils::claude_transcript_restore::RestoreError> {
+    use std::path::Component;
+
+    use workspace_utils::claude_transcript_restore::RestoreError;
+
+    let mut resolved = PathBuf::from("/");
+    for part in path.components() {
+        match part {
+            Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if resolved.starts_with(worktree) {
+                    return Err(RestoreError::Refused(
+                        "Claude store path crosses the worktree",
+                    ));
+                }
+                let metadata =
+                    std::fs::symlink_metadata(&resolved).map_err(|source| RestoreError::Io {
+                        operation: "inspect retry Claude store path",
+                        source,
+                    })?;
+                if metadata.is_symlink() {
+                    *links += 1;
+                    if *links > 40 {
+                        return Err(RestoreError::Refused("too many Claude store symlinks"));
+                    }
+                    let target =
+                        std::fs::read_link(&resolved).map_err(|source| RestoreError::Io {
+                            operation: "read retry Claude store symlink",
+                            source,
+                        })?;
+                    resolved.pop();
+                    resolved = resolve_retry_store(&resolved.join(target), worktree, links)?;
+                } else if !metadata.is_dir() {
+                    return Err(RestoreError::Refused(
+                        "Claude store path must name a directory",
+                    ));
+                }
+            }
+            Component::Prefix(_) => unreachable!("Linux paths have no prefix"),
+        }
+    }
+    Ok(resolved)
+}
+
 impl ClaudeCode {
-    /// Restore once and carry the guard into the retry launch.
+    /// Prepare the exact command and carry any transcript guard into launch.
     #[cfg(target_os = "linux")]
     #[allow(clippy::type_complexity)]
-    pub async fn prepare_retry_resume(
+    pub async fn prepare_retry_launch(
         mut self,
         current_dir: PathBuf,
-        request: crate::actions::coding_agent_follow_up::CodingAgentFollowUpRequest,
+        action: crate::actions::ExecutorActionType,
         mut env: ExecutionEnv,
         inventory_hint: Option<PathBuf>,
         cancel: CancellationToken,
@@ -1824,31 +1904,61 @@ impl ClaudeCode {
         + Send,
         ExecutorError,
     > {
-        if request.executor_config.has_overrides() {
-            self.apply_overrides(&request.executor_config);
+        use crate::actions::ExecutorActionType;
+
+        let (cwd, prompt, config, resume) = match action {
+            ExecutorActionType::CodingAgentInitialRequest(request) => (
+                request.effective_dir(&current_dir),
+                request.prompt,
+                request.executor_config,
+                None,
+            ),
+            ExecutorActionType::CodingAgentFollowUpRequest(request) => (
+                request.effective_dir(&current_dir),
+                request.prompt,
+                request.executor_config,
+                Some((request.session_id, request.reset_to_message_id)),
+            ),
+            _ => unreachable!("Claude retry requires a coding-agent request"),
+        };
+        if config.has_overrides() {
+            self.apply_overrides(&config);
         }
-        let cwd = request.effective_dir(&current_dir);
-        let mut args = vec!["--resume".to_owned(), request.session_id.clone()];
-        if let Some(message_id) = request.reset_to_message_id {
-            args.extend(["--resume-session-at".to_owned(), message_id]);
-        }
-        let command = self.build_command_builder()?.build_follow_up(&args)?;
-        let decoder = workspace_utils::shell::resolve_executable_path("zstd")
-            .await
-            .filter(|path| path.is_absolute())
-            .unwrap_or_default();
-        env.claude_inventory_hint = inventory_hint;
+        env = env.with_profile(&self.cmd);
         env.start_cancel = Some(cancel);
-        let profile_env = env.clone().with_profile(&self.cmd);
-        let lock =
-            prepare_claude_resume(&cwd, &request.session_id, &profile_env, &command, decoder)
-                .await?
-                .ok_or_else(|| {
-                    ExecutorError::ClaudeTranscriptRestore(
-                        "Claude projects directory is missing".into(),
-                    )
-                })?;
-        env.claude_resume_budget = Some(Duration::from_secs(30));
+        env.check_start_cancel()?;
+        let builder = self.build_command_builder()?;
+        let (command, lock) = if let Some((native_id, message_id)) = resume {
+            let mut args = vec!["--resume".to_owned(), native_id.clone()];
+            if let Some(message_id) = message_id {
+                args.extend(["--resume-session-at".to_owned(), message_id]);
+            }
+            let command = builder.build_follow_up(&args)?;
+            let decoder = workspace_utils::shell::resolve_executable_path("zstd")
+                .await
+                .filter(|path| path.is_absolute())
+                .unwrap_or_default();
+            env.claude_inventory_hint = inventory_hint;
+            let (lock, pinned) =
+                prepare_claude_resume(&cwd, &native_id, &env, &command, decoder, Some(current_dir))
+                    .await?;
+            let (Some(lock), Some(pinned)) = (lock, pinned) else {
+                return Err(ExecutorError::ClaudeTranscriptRestore(
+                    "Claude projects directory is missing".into(),
+                ));
+            };
+            let command = command.pin_claude_config(&pinned)?;
+            env.insert(
+                "CLAUDE_CONFIG_DIR",
+                pinned.to_str().expect("config pin checked UTF-8"),
+            );
+            env.claude_resume_budget = Some(Duration::from_secs(30));
+            (command, Some(lock))
+        } else {
+            (builder.build_initial()?, None)
+        };
+        // The launch environment already contains the profile and the verified config pin.
+        self.cmd.env = None;
         Ok(
             move |approvals, cancel, notice| -> futures::future::BoxFuture<'static, _> {
                 self.use_approvals(approvals);
@@ -1857,8 +1967,15 @@ impl ClaudeCode {
                     env.set_spawn_notice(id, notice);
                 }
                 Box::pin(async move {
-                    self.spawn_internal(&cwd, &request.prompt, command, &env, Some(lock))
-                        .await
+                    let resume = lock.is_some();
+                    let launch = self.spawn_internal(&cwd, &prompt, command, &env, lock);
+                    if resume {
+                        launch.await
+                    } else {
+                        tokio::time::timeout(Duration::from_secs(30), launch)
+                            .await
+                            .map_err(|_| ExecutorError::LaunchTimeout)?
+                    }
                 })
             },
         )
@@ -1875,12 +1992,13 @@ impl ClaudeCode {
         decoder: PathBuf,
     ) -> Result<SpawnedChild, ExecutorError> {
         let profile_env = env.clone().with_profile(&self.cmd);
-        let lock = prepare_claude_resume(
+        let (lock, _) = prepare_claude_resume(
             current_dir,
             session_id,
             &profile_env,
             &command_parts,
             decoder,
+            None,
         )
         .await?;
         let mut launch_env = env.clone();

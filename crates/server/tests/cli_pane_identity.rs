@@ -328,15 +328,41 @@ printf '%s\n' "$$" > .headless-ready
 IFS= read -r release < .headless-gate
 "#,
     );
+    let retry_home = root.join("retry home");
+    fs::create_dir(&retry_home).unwrap();
+    symlink(&config, retry_home.join(".claude")).unwrap();
+    let profile_arg = |path: &Path| {
+        shlex::try_quote(path.to_str().unwrap())
+            .unwrap()
+            .into_owned()
+    };
     let profiles = utils::assets::profiles_path();
     assert_eq!(profiles.parent(), Some(data.as_path()));
     fs::write(
         profiles,
         serde_json::to_vec(&serde_json::json!({
-            "executors": {"CLAUDE_CODE": {"FIXTURE_HEADLESS": {"CLAUDE_CODE": {
-                "base_command_override": headless,
-                "env": {"HOME": root.join("home"), "CLAUDE_CONFIG_DIR": config},
-            }}}},
+            "executors": {"CLAUDE_CODE": {
+                "FIXTURE_HEADLESS": {"CLAUDE_CODE": {
+                    "base_command_override": headless,
+                    "env": {"HOME": root.join("home"), "CLAUDE_CONFIG_DIR": config},
+                }},
+                "FIXTURE_RETRY_STORE": {"CLAUDE_CODE": {
+                    "base_command_override": headless,
+                    "env": {"CLAUDE_CONFIG_DIR": root.join("retry mutable config")},
+                }},
+                "FIXTURE_RETRY_PIN": {"CLAUDE_CODE": {
+                    "base_command_override": format!(
+                        "/usr/bin/env CLAUDE_CONFIG_DIR=ignored /usr/bin/env -u CLAUDE_CONFIG_DIR HOME={} {}",
+                        profile_arg(&root.join("retry home")),
+                        profile_arg(&headless),
+                    ),
+                    "env": {"CLAUDE_CONFIG_DIR": root.join("ignored profile config")},
+                }},
+                "FIXTURE_RETRY_CONTINUE": {"CLAUDE_CODE": {
+                    "base_command_override": headless,
+                    "additional_params": ["--continue"],
+                }},
+            }},
         }))
         .unwrap(),
     )
@@ -941,6 +967,11 @@ IFS= read -r release < .headless-gate
             "expired",
             "unreserved",
             "missing-profile",
+            "store-route",
+            "pinned-store",
+            "fresh-continue",
+            "serialized-reset",
+            "claim-error",
         ] {
             retry_preflight_preserves_reset_order(&app, &deployment, root, &dirs, mode).await;
         }
@@ -1576,7 +1607,7 @@ async fn retry_preflight_preserves_reset_order(
         (&surviving_id, &surviving_message, "2020-01-01T00:00:00Z"),
         (&dropped_id, &dropped_message, "2020-01-02T00:00:00Z"),
     ] {
-        if mode == "fresh" && native == &surviving_id {
+        if matches!(mode, "fresh" | "fresh-continue") && native == &surviving_id {
             continue;
         }
         let process = ExecutionProcess::create(
@@ -1728,15 +1759,56 @@ async fn retry_preflight_preserves_reset_order(
     };
     let decoder_gate = cwd.join(".restore-gate");
     let decoder_cwd = root.join("bin/headless-decoder-cwd");
-    if mode == "expired" {
+    let gated = matches!(mode, "expired" | "serialized-reset");
+    if gated {
         fifo(&decoder_gate);
         fs::write(&decoder_cwd, format!("{}\n", cwd.display())).unwrap();
     }
-    let variant = if mode == "missing-profile" {
-        "MISSING_RETRY_FIXTURE"
-    } else {
-        "FIXTURE_HEADLESS"
+    let variant = match mode {
+        "missing-profile" => "MISSING_RETRY_FIXTURE",
+        "fresh-continue" => "FIXTURE_RETRY_CONTINUE",
+        "pinned-store" => "FIXTURE_RETRY_PIN",
+        "store-route" => {
+            let outside = root.join("retry mutable config");
+            fs::create_dir(&outside).unwrap();
+            let link = worktree.join("transcript-projects");
+            symlink(config_dir.join("projects"), &link).unwrap();
+            symlink(&link, outside.join("projects")).unwrap();
+            assert_eq!(
+                outside.join("projects").canonicalize().unwrap(),
+                config_dir.join("projects").canonicalize().unwrap()
+            );
+            "FIXTURE_RETRY_STORE"
+        }
+        _ => "FIXTURE_HEADLESS",
     };
+    if mode == "claim-error" {
+        sqlx::query(&format!(
+            "CREATE TRIGGER fixture_retry_claim_error BEFORE UPDATE ON session_queued_messages
+             WHEN NEW.id = X'{}' AND NEW.state = 'pasting'
+             BEGIN SELECT RAISE(ABORT, 'fixture executor claim failure'); END",
+            queued.id.simple(),
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let session = Session::find_by_id(pool, session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let reset = server::routes::sessions::reset_process(
+        axum::Extension(session),
+        axum::extract::State(deployment.clone()),
+        axum::Json(server::routes::sessions::ResetProcessRequest {
+            process_id: history[0],
+            perform_git_reset: Some(false),
+            force_when_dirty: Some(true),
+        }),
+    );
+    let mut reset = std::pin::pin!(reset);
+    let session_lock = deployment.cli_collab().session_lock(session_id).await;
+    let mut lock_after_reset = std::pin::pin!(session_lock.lock());
     let request = Request::post(format!("/api/sessions/{session_id}/follow-up"))
         .header("content-type", "application/json")
         .body(Body::from(serde_json::json!({
@@ -1744,14 +1816,26 @@ async fn retry_preflight_preserves_reset_order(
             "retry_process_id": boundary, "force_when_dirty": true, "replace": true,
         }).to_string())).unwrap();
     let response = tokio::spawn(app.clone().oneshot(request));
-    if mode == "expired" {
+    if gated {
         wait_for_file(&cwd.join(".restore-ready")).await;
         assert!(matches!(
             acquire(&surviving_id),
             Err(RestoreError::Busy { .. })
         ));
-        assert_eq!(sqlx::query("UPDATE workspace_spawn_reservations SET expires_at = '2000-01-01T00:00:00Z' WHERE workspace_id = ?")
-            .bind(workspace_id).execute(pool).await.unwrap().rows_affected(), 1);
+        if mode == "serialized-reset" {
+            assert!(futures_util::poll!(reset.as_mut()).is_pending());
+            assert!(futures_util::poll!(lock_after_reset.as_mut()).is_pending());
+            assert!(
+                !ExecutionProcess::find_by_id(pool, history[0])
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .dropped
+            );
+        } else {
+            assert_eq!(sqlx::query("UPDATE workspace_spawn_reservations SET expires_at = '2000-01-01T00:00:00Z' WHERE workspace_id = ?")
+                .bind(workspace_id).execute(pool).await.unwrap().rows_affected(), 1);
+        }
         release_gate(&decoder_gate).await;
     }
     let response = tokio::time::timeout(std::time::Duration::from_secs(8), response)
@@ -1767,18 +1851,21 @@ async fn retry_preflight_preserves_reset_order(
             .await
             .unwrap();
     }
-    if mode == "expired" {
+    if gated {
         fs::remove_file(decoder_cwd).unwrap();
     }
     assert!(!lock_path(&dropped_id).exists());
     assert_eq!(fs::read(dropped_archive).unwrap(), b"bad archive");
-    if matches!(mode, "valid" | "fresh") {
+    if matches!(
+        mode,
+        "valid" | "fresh" | "pinned-store" | "serialized-reset"
+    ) {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["outcome"], "started");
         wait_for_file(&cwd.join(".headless-ready")).await;
         let args = fs::read_to_string(cwd.join(".headless-args")).unwrap();
         let args: Vec<_> = args.lines().collect();
-        if mode == "valid" {
+        if mode != "fresh" {
             assert!(
                 args.windows(2)
                     .any(|pair| pair == ["--resume", &surviving_id])
@@ -1787,11 +1874,24 @@ async fn retry_preflight_preserves_reset_order(
                 args.windows(2)
                     .any(|pair| pair == ["--resume-session-at", &surviving_message])
             );
-            let probes = fs::read_to_string(reset_marker).unwrap();
-            assert!(
-                !probes.is_empty() && probes.lines().all(|line| line == "1"),
-                "{probes}"
-            );
+            if mode == "valid" {
+                let probes = fs::read_to_string(reset_marker).unwrap();
+                assert!(
+                    !probes.is_empty() && probes.lines().all(|line| line == "1"),
+                    "{probes}"
+                );
+            }
+            if mode == "pinned-store" {
+                assert_eq!(args[1], root.join("retry home").to_str().unwrap());
+                assert_eq!(
+                    args[2],
+                    config_dir.canonicalize().unwrap().to_str().unwrap()
+                );
+            }
+            if mode == "serialized-reset" {
+                // The polled route must own the first waiter ahead of this probe.
+                assert!(futures_util::poll!(lock_after_reset.as_mut()).is_pending());
+            }
             assert!(matches!(
                 acquire(&surviving_id),
                 Err(RestoreError::Busy { .. })
@@ -1856,8 +1956,21 @@ async fn retry_preflight_preserves_reset_order(
         })
         .await
         .unwrap();
-        if mode == "valid" {
+        if mode != "fresh" {
             assert!(acquire(&surviving_id).is_ok());
+        }
+        if mode == "serialized-reset" {
+            tokio::time::timeout(std::time::Duration::from_secs(5), reset)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                ExecutionProcess::find_by_id(pool, history[0])
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .dropped
+            );
         }
     } else {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -1874,6 +1987,34 @@ async fn retry_preflight_preserves_reset_order(
                 assert!(body.to_string().contains("MISSING_RETRY_FIXTURE"), "{body}")
             }
             "unreserved" => assert_eq!(body["error_data"]["outcome"], "conflict"),
+            "store-route" => assert!(
+                body.to_string()
+                    .contains("Claude store path crosses the worktree"),
+                "{body}"
+            ),
+            "fresh-continue" => assert!(body.to_string().contains("--continue"), "{body}"),
+            "claim-error" => {
+                assert!(
+                    body.to_string()
+                        .contains("Writer state could not be verified"),
+                    "{body}"
+                );
+                let reclaimed = WorkspaceSpawnReservation::acquire(
+                    pool,
+                    workspace_id,
+                    SpawnReservationHolder::Executor,
+                )
+                .await
+                .unwrap()
+                .expect("a failed claim must release the reservation");
+                WorkspaceSpawnReservation::release(pool, workspace_id, &reclaimed.fence)
+                    .await
+                    .unwrap();
+                sqlx::query("DROP TRIGGER fixture_retry_claim_error")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
             _ => unreachable!(),
         }
         assert!(!FIXTURE_HEADLESS_SPAWNS.lock().unwrap().contains_key(&cwd));
@@ -1909,7 +2050,7 @@ async fn retry_preflight_preserves_reset_order(
             .unwrap()
             .unwrap();
         assert_eq!(serde_json::to_vec(&draft).unwrap(), draft_before);
-        if mode == "expired" {
+        if matches!(mode, "expired" | "claim-error") {
             assert_eq!(fs::read(&transcript).unwrap(), b"fixture transcript\n");
             assert!(acquire(&surviving_id).is_ok());
         } else {

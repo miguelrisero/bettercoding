@@ -453,6 +453,8 @@ pub async fn reset_process(
 ) -> Result<ResponseJson<ApiResponse<()>>, ApiError> {
     let force_when_dirty = payload.force_when_dirty.unwrap_or(false);
     let perform_git_reset = payload.perform_git_reset.unwrap_or(true);
+    let lock = deployment.cli_collab().session_lock(session.id).await;
+    let _guard = lock.lock().await;
 
     deployment
         .container()

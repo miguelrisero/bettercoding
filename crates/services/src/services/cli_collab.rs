@@ -363,7 +363,7 @@ impl CliCollabService {
         self.notify.notify_one();
     }
 
-    async fn session_lock(&self, session_id: Uuid) -> Arc<Mutex<()>> {
+    pub async fn session_lock(&self, session_id: Uuid) -> Arc<Mutex<()>> {
         let mut locks = self.session_locks.lock().await;
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(&session_id).and_then(Weak::upgrade) {
@@ -1001,7 +1001,7 @@ impl CliCollabService {
         executor_config: &ExecutorConfig,
         dispatch_context: Option<&RetryDispatchContext>,
         source: QueuedMessageSource,
-        mut existing: Option<SessionQueuedMessage>,
+        existing: Option<SessionQueuedMessage>,
         replace_after_preflight: bool,
         cancel: CancellationToken,
     ) -> Result<DispatchOutcome, CliCollabError> {
@@ -1073,24 +1073,6 @@ impl CliCollabService {
                 if cancel.is_cancelled() {
                     return Err(CliCollabError::RetryPreflight("request cancelled".into()));
                 }
-                if replace_after_preflight && existing.is_some() {
-                    let result = self
-                        .store_slot_result(
-                            session.id,
-                            prompt,
-                            executor_config,
-                            dispatch_context,
-                            source,
-                            true,
-                        )
-                        .await?;
-                    match result {
-                        StoreQueuedMessageResult::Stored(row) => existing = Some(row),
-                        StoreQueuedMessageResult::Conflict(_) => {
-                            return Err(CliCollabError::RetryPreflight("queue slot is busy".into()));
-                        }
-                    }
-                }
                 Ok(launch)
             }
             .await;
@@ -1111,21 +1093,41 @@ impl CliCollabService {
         };
 
         let claimed = if let Some(row) = existing {
-            match SessionQueuedMessage::claim_for_executor(
-                &self.db.pool,
-                row.id,
-                &self.executor_claim_owner,
-            )
-            .await?
-            {
-                Some(row) => Some(row),
-                None => {
-                    let _ = WorkspaceSpawnReservation::release(
+            let claim = async {
+                if replace_after_preflight {
+                    let config = serde_json::to_string(executor_config)?;
+                    let context = dispatch_context.map(serde_json::to_string).transpose()?;
+                    return Ok::<_, CliCollabError>(
+                        SessionQueuedMessage::replace_and_claim_for_executor(
+                            &self.db.pool,
+                            row.id,
+                            prompt,
+                            &config,
+                            context.as_deref(),
+                            source,
+                            &self.executor_claim_owner,
+                        )
+                        .await?,
+                    );
+                }
+                Ok(SessionQueuedMessage::claim_for_executor(
+                    &self.db.pool,
+                    row.id,
+                    &self.executor_claim_owner,
+                )
+                .await?)
+            }
+            .await;
+            match claim {
+                Ok(Some(row)) => Some(row),
+                result => {
+                    WorkspaceSpawnReservation::release(
                         &self.db.pool,
                         session.workspace_id,
                         &reservation.fence,
                     )
-                    .await;
+                    .await?;
+                    result?;
                     return Ok(DispatchOutcome::Conflict {
                         status: self.status(session.id).await?,
                     });

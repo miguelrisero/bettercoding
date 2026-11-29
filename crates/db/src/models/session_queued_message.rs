@@ -300,6 +300,45 @@ impl SessionQueuedMessage {
         Self::claim(pool, id, None, Some(owner), None).await
     }
 
+    /// Replace and claim the exact queued row without exposing the replacement to another writer.
+    pub async fn replace_and_claim_for_executor(
+        pool: &SqlitePool,
+        id: Uuid,
+        prompt: &str,
+        executor_config: &str,
+        dispatch_context: Option<&str>,
+        source: QueuedMessageSource,
+        owner: &str,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        let sql = format!(
+            r#"UPDATE session_queued_messages SET
+                   prompt = $1,
+                   executor_config = $2,
+                   dispatch_context = $3,
+                   source = $4,
+                   state = 'pasting',
+                   executor_claim_owner = $5,
+                   paste_claim_owner = NULL,
+                   claude_session_id = NULL,
+                   failure_reason = NULL,
+                   pasted_at = NULL,
+                   acked_at = NULL,
+                   updated_at = datetime('now', 'subsec')
+               WHERE id = $6 AND state = 'queued'
+               RETURNING {}"#,
+            Self::SELECT_FIELDS
+        );
+        sqlx::query_as::<_, Self>(&sql)
+            .bind(prompt)
+            .bind(executor_config)
+            .bind(dispatch_context)
+            .bind(source)
+            .bind(owner)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+    }
+
     pub async fn mark_pasted(
         pool: &SqlitePool,
         id: Uuid,

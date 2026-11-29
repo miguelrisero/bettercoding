@@ -1995,18 +1995,16 @@ impl CliExecutorDispatcher for LocalContainerService {
                 ),
                 self.cleanup_actions_for_repos(&repos).map(Box::new),
             );
-            let prepared: Option<PreparedLaunch> = match action.typ() {
-                ExecutorActionType::CodingAgentFollowUpRequest(request) => {
-                    let hint = self.claude_inventory_hint(&request.session_id).await?;
-                    let env = self.execution_env(&workspace, &current_dir).await?;
-                    Some(Box::new(
-                        claude
-                            .prepare_retry_resume(current_dir, request.clone(), env, hint, cancel)
-                            .await?,
-                    ))
-                }
-                _ => None,
+            let hint = match action.claude_resume_id() {
+                Some(native_id) => self.claude_inventory_hint(native_id).await?,
+                None => None,
             };
+            let env = self.execution_env(&workspace, &current_dir).await?;
+            let prepared: Option<PreparedLaunch> = Some(Box::new(
+                claude
+                    .prepare_retry_launch(current_dir, action.typ().clone(), env, hint, cancel)
+                    .await?,
+            ));
             let container = self.clone();
             let session = session.clone();
             let retry = retry.clone();
