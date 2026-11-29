@@ -1420,6 +1420,8 @@ impl StandardCodingAgentExecutor for ClaudeCode {
             env,
             #[cfg(target_os = "linux")]
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .await
     }
@@ -1717,6 +1719,15 @@ impl StandardCodingAgentExecutor for ClaudeCode {
     }
 }
 
+const RETRY_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
+const RETRY_RESET_ALLOWANCE: Duration = Duration::from_secs(30);
+const RETRY_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const RETRY_RESERVATION_TTL: Duration = Duration::from_secs(
+    RETRY_RESTORE_TIMEOUT.as_secs()
+        + RETRY_RESET_ALLOWANCE.as_secs()
+        + RETRY_LAUNCH_TIMEOUT.as_secs(),
+);
+
 #[cfg(target_os = "linux")]
 async fn prepare_claude_resume(
     current_dir: &Path,
@@ -1754,6 +1765,9 @@ async fn prepare_claude_resume(
     let native_id = native_id.to_owned();
     let hint = env.claude_inventory_hint.clone();
     let cancel = env.start_cancel.clone().unwrap_or_default();
+    let deadline = retry_worktree
+        .as_ref()
+        .map(|_| std::time::Instant::now() + RETRY_RESTORE_TIMEOUT);
     let result = tokio::task::spawn_blocking(move || {
         let cwd = std::path::absolute(cwd).map_err(|source| RestoreError::Io {
             operation: "resolve Claude working directory",
@@ -1789,7 +1803,7 @@ async fn prepare_claude_resume(
             Err(RestoreError::NoStore) if hint.is_none() => return Ok((None, pinned_config)),
             Err(error) => return Err(error),
         };
-        lock.prepare_cancellable(hint.as_deref(), &decoder, &cancel)?;
+        lock.prepare_before(hint.as_deref(), &decoder, &cancel, deadline)?;
         Ok((Some(lock), pinned_config))
     })
     .await
@@ -1900,6 +1914,7 @@ impl ClaudeCode {
             Arc<dyn ExecutorApprovalService>,
             CancellationToken,
             Option<(uuid::Uuid, tokio::sync::watch::Sender<Option<uuid::Uuid>>)>,
+            chrono::DateTime<chrono::Utc>,
         ) -> futures::future::BoxFuture<'static, Result<SpawnedChild, ExecutorError>>
         + Send,
         ExecutorError,
@@ -1952,7 +1967,7 @@ impl ClaudeCode {
                 "CLAUDE_CONFIG_DIR",
                 pinned.to_str().expect("config pin checked UTF-8"),
             );
-            env.claude_resume_budget = Some(Duration::from_secs(30));
+            env.claude_resume_budget = Some(RETRY_LAUNCH_TIMEOUT);
             (command, Some(lock))
         } else {
             (builder.build_initial()?, None)
@@ -1960,7 +1975,11 @@ impl ClaudeCode {
         // The launch environment already contains the profile and the verified config pin.
         self.cmd.env = None;
         Ok(
-            move |approvals, cancel, notice| -> futures::future::BoxFuture<'static, _> {
+            move |approvals,
+                  cancel,
+                  notice,
+                  expires_at|
+                  -> futures::future::BoxFuture<'static, _> {
                 self.use_approvals(approvals);
                 env.start_cancel = Some(cancel);
                 if let Some((id, notice)) = notice {
@@ -1968,11 +1987,12 @@ impl ClaudeCode {
                 }
                 Box::pin(async move {
                     let resume = lock.is_some();
-                    let launch = self.spawn_internal(&cwd, &prompt, command, &env, lock);
+                    let launch =
+                        self.spawn_internal(&cwd, &prompt, command, &env, lock, Some(expires_at));
                     if resume {
                         launch.await
                     } else {
-                        tokio::time::timeout(Duration::from_secs(30), launch)
+                        tokio::time::timeout(RETRY_LAUNCH_TIMEOUT, launch)
                             .await
                             .map_err(|_| ExecutorError::LaunchTimeout)?
                     }
@@ -2004,7 +2024,7 @@ impl ClaudeCode {
         let mut launch_env = env.clone();
         launch_env.claude_resume_budget =
             Some(env.claude_resume_budget.unwrap_or(Duration::from_secs(30)));
-        self.spawn_internal(current_dir, prompt, command_parts, &launch_env, lock)
+        self.spawn_internal(current_dir, prompt, command_parts, &launch_env, lock, None)
             .await
     }
 
@@ -2017,6 +2037,7 @@ impl ClaudeCode {
         #[cfg(target_os = "linux")] mut claude_lock: Option<
             workspace_utils::claude_transcript_restore::ConversationLock,
         >,
+        #[cfg(target_os = "linux")] retry_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<SpawnedChild, ExecutorError> {
         let launch = async {
             #[cfg(all(test, target_os = "linux"))]
@@ -2039,6 +2060,10 @@ impl ClaudeCode {
             if self.disable_api_key.unwrap_or(false) {
                 command.env_remove("ANTHROPIC_API_KEY");
                 tracing::info!("ANTHROPIC_API_KEY removed from environment");
+            }
+            #[cfg(target_os = "linux")]
+            if retry_expires_at.is_some_and(|expires_at| chrono::Utc::now() >= expires_at) {
+                return Err(ExecutorError::LaunchTimeout);
             }
             env.spawn_group(&mut command)
         };

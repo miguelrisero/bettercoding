@@ -24,7 +24,7 @@ use db::{
         workspace_spawn_reservation::{SpawnReservationHolder, WorkspaceSpawnReservation},
     },
 };
-use executors::profile::ExecutorConfig;
+use executors::{executors::claude::RETRY_RESERVATION_TTL, profile::ExecutorConfig};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, watch};
@@ -173,6 +173,7 @@ pub type PreparedRetry = Box<
     dyn FnOnce(
             CancellationToken,
             watch::Sender<Option<Uuid>>,
+            chrono::DateTime<Utc>,
         ) -> futures::future::BoxFuture<'static, AnyhowResult<ExecutionProcess>>
         + Send,
 >;
@@ -1054,92 +1055,89 @@ impl CliCollabService {
             return defer(existing).await;
         }
 
-        let prepared = if let Some(retry) = guarded_retry {
-            let preflight = async {
+        let claim = async {
+            if let Some(retry) = guarded_retry {
                 let launch = self
                     .dispatcher
                     .prepare_retry(session, prompt, executor_config, retry, cancel.clone())
                     .await
                     .map_err(|error| CliCollabError::RetryPreflight(error.to_string()))?;
-                let current =
-                    WorkspaceSpawnReservation::find(&self.db.pool, session.workspace_id).await?;
-                if !current.is_some_and(|row| {
-                    row.fence == reservation.fence && row.expires_at > Utc::now()
-                }) {
-                    return Err(CliCollabError::RetryPreflight(
-                        "executor reservation expired".into(),
-                    ));
-                }
+                let mut tx = self.db.pool.begin_with("BEGIN IMMEDIATE").await?;
                 if cancel.is_cancelled() {
                     return Err(CliCollabError::RetryPreflight("request cancelled".into()));
                 }
-                Ok(launch)
-            }
-            .await;
-            match preflight {
-                Ok(launch) => launch,
-                Err(error) => {
-                    WorkspaceSpawnReservation::release(
-                        &self.db.pool,
-                        session.workspace_id,
-                        &reservation.fence,
-                    )
-                    .await?;
-                    return Err(error);
-                }
-            }
-        } else {
-            None
-        };
-
-        let claimed = if let Some(row) = existing {
-            let claim = async {
-                if replace_after_preflight {
-                    let config = serde_json::to_string(executor_config)?;
-                    let context = dispatch_context.map(serde_json::to_string).transpose()?;
-                    return Ok::<_, CliCollabError>(
+                let expires_at = reservation
+                    .renew_executor(&mut *tx, RETRY_RESERVATION_TTL)
+                    .await?
+                    .ok_or_else(|| {
+                        CliCollabError::RetryPreflight("executor reservation expired".into())
+                    })?;
+                let claimed = match &existing {
+                    Some(row) if replace_after_preflight => {
+                        let config = serde_json::to_string(executor_config)?;
+                        let context = serde_json::to_string(retry)?;
                         SessionQueuedMessage::replace_and_claim_for_executor(
-                            &self.db.pool,
+                            &mut tx,
                             row.id,
                             prompt,
                             &config,
-                            context.as_deref(),
+                            Some(&context),
                             source,
                             &self.executor_claim_owner,
                         )
-                        .await?,
-                    );
+                        .await?
+                    }
+                    Some(row) => {
+                        SessionQueuedMessage::claim_retry_for_executor(
+                            &mut tx,
+                            row.id,
+                            &self.executor_claim_owner,
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
+                if existing.is_some() && claimed.is_none() {
+                    tx.rollback().await?;
+                } else {
+                    tx.commit().await?;
                 }
-                Ok(SessionQueuedMessage::claim_for_executor(
+                Ok((launch.map(|launch| (launch, expires_at)), claimed))
+            } else {
+                let claimed = match &existing {
+                    Some(row) => {
+                        SessionQueuedMessage::claim_for_executor(
+                            &self.db.pool,
+                            row.id,
+                            &self.executor_claim_owner,
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
+                Ok((None, claimed))
+            }
+        }
+        .await;
+        let (prepared, claimed) = match claim {
+            Ok(result) if existing.is_none() || result.1.is_some() => result,
+            result => {
+                WorkspaceSpawnReservation::release(
                     &self.db.pool,
-                    row.id,
-                    &self.executor_claim_owner,
+                    session.workspace_id,
+                    &reservation.fence,
                 )
-                .await?)
+                .await?;
+                result?;
+                return Ok(DispatchOutcome::Conflict {
+                    status: self.status(session.id).await?,
+                });
             }
-            .await;
-            match claim {
-                Ok(Some(row)) => Some(row),
-                result => {
-                    WorkspaceSpawnReservation::release(
-                        &self.db.pool,
-                        session.workspace_id,
-                        &reservation.fence,
-                    )
-                    .await?;
-                    result?;
-                    return Ok(DispatchOutcome::Conflict {
-                        status: self.status(session.id).await?,
-                    });
-                }
-            }
-        } else {
-            None
         };
 
         let (spawn_notice, mut spawned) = watch::channel(None);
         let dispatch = match prepared {
-            Some(launch) => launch(cancel.clone(), spawn_notice.clone()),
+            Some((launch, expires_at)) => launch(cancel.clone(), spawn_notice.clone(), expires_at),
             None => self.dispatcher.dispatch_cancellable(
                 session,
                 prompt,

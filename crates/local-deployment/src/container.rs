@@ -2000,19 +2000,23 @@ impl CliExecutorDispatcher for LocalContainerService {
                 None => None,
             };
             let env = self.execution_env(&workspace, &current_dir).await?;
-            let prepared: Option<PreparedLaunch> = Some(Box::new(
-                claude
-                    .prepare_retry_launch(current_dir, action.typ().clone(), env, hint, cancel)
-                    .await?,
-            ));
+            let prepared = claude
+                .prepare_retry_launch(current_dir, action.typ().clone(), env, hint, cancel)
+                .await?;
             let container = self.clone();
             let session = session.clone();
             let retry = retry.clone();
-            let launch: PreparedRetry = Box::new(move |cancel, spawn_notice| {
+            let launch: PreparedRetry = Box::new(move |cancel, spawn_notice, expires_at| {
                 Box::pin(async move {
                     if cancel.is_cancelled() {
                         return Err(ContainerError::from(ExecutorError::StartCancelled).into());
                     }
+                    if chrono::Utc::now() >= expires_at {
+                        return Err(ContainerError::from(ExecutorError::LaunchTimeout).into());
+                    }
+                    let prepared: PreparedLaunch = Box::new(move |approvals, cancel, notice| {
+                        prepared(approvals, cancel, notice, expires_at)
+                    });
                     container
                         .reset_session_to_process(
                             session.id,
@@ -2037,7 +2041,7 @@ impl CliExecutorDispatcher for LocalContainerService {
                             &ExecutionProcessRunReason::CodingAgent,
                             cancel,
                             Some(spawn_notice),
-                            prepared,
+                            Some(prepared),
                         )
                         .await
                         .map_err(|error| {

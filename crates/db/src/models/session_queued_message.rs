@@ -302,7 +302,7 @@ impl SessionQueuedMessage {
 
     /// Replace and claim the exact queued row without exposing the replacement to another writer.
     pub async fn replace_and_claim_for_executor(
-        pool: &SqlitePool,
+        db: &mut sqlx::SqliteConnection,
         id: Uuid,
         prompt: &str,
         executor_config: &str,
@@ -335,7 +335,27 @@ impl SessionQueuedMessage {
             .bind(source)
             .bind(owner)
             .bind(id)
-            .fetch_optional(pool)
+            .fetch_optional(db)
+            .await
+    }
+
+    /// Claim a stored retry on the same connection that renews the fence.
+    pub async fn claim_retry_for_executor(
+        db: &mut sqlx::SqliteConnection,
+        id: Uuid,
+        owner: &str,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        let sql = format!(
+            "UPDATE session_queued_messages SET state = 'pasting', claude_session_id = NULL, \
+             executor_claim_owner = ?, paste_claim_owner = NULL, pasted_at = NULL, \
+             failure_reason = NULL, updated_at = datetime('now', 'subsec') \
+             WHERE id = ? AND state = 'queued' RETURNING {}",
+            Self::SELECT_FIELDS
+        );
+        sqlx::query_as::<_, Self>(&sql)
+            .bind(owner)
+            .bind(id)
+            .fetch_optional(db)
             .await
     }
 

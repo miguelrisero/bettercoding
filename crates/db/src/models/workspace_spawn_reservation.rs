@@ -79,6 +79,25 @@ impl WorkspaceSpawnReservation {
         }))
     }
 
+    /// Renew only an executor fence that still owns an unexpired reservation.
+    pub async fn renew_executor<'e>(
+        &self,
+        db: impl sqlx::SqliteExecutor<'e>,
+        ttl: std::time::Duration,
+    ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+        let ttl = format!("+{} seconds", ttl.as_secs());
+        sqlx::query_scalar(
+            "UPDATE workspace_spawn_reservations SET expires_at = datetime('now', 'subsec', ?) \
+             WHERE workspace_id = ? AND fence = ? AND holder = 'executor' \
+               AND julianday(expires_at) > julianday('now') RETURNING expires_at",
+        )
+        .bind(ttl)
+        .bind(self.workspace_id)
+        .bind(&self.fence)
+        .fetch_optional(db)
+        .await
+    }
+
     pub async fn release(
         pool: &SqlitePool,
         workspace_id: Uuid,

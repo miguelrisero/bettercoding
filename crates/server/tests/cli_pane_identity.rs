@@ -965,6 +965,8 @@ IFS= read -r release < .headless-gate
             "valid",
             "fresh",
             "expired",
+            "expiry-at-claim",
+            "stalled-decoder",
             "unreserved",
             "missing-profile",
             "store-route",
@@ -1759,7 +1761,10 @@ async fn retry_preflight_preserves_reset_order(
     };
     let decoder_gate = cwd.join(".restore-gate");
     let decoder_cwd = root.join("bin/headless-decoder-cwd");
-    let gated = matches!(mode, "expired" | "serialized-reset");
+    let gated = matches!(
+        mode,
+        "expired" | "expiry-at-claim" | "serialized-reset" | "stalled-decoder"
+    );
     if gated {
         fifo(&decoder_gate);
         fs::write(&decoder_cwd, format!("{}\n", cwd.display())).unwrap();
@@ -1816,6 +1821,7 @@ async fn retry_preflight_preserves_reset_order(
             "retry_process_id": boundary, "force_when_dirty": true, "replace": true,
         }).to_string())).unwrap();
     let response = tokio::spawn(app.clone().oneshot(request));
+    let mut stalled_decoder = None;
     if gated {
         wait_for_file(&cwd.join(".restore-ready")).await;
         assert!(matches!(
@@ -1832,13 +1838,37 @@ async fn retry_preflight_preserves_reset_order(
                     .unwrap()
                     .dropped
             );
+        } else if mode == "stalled-decoder" {
+            let pid: u32 = fs::read_to_string(cwd.join(".decoder-pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let stat = PathBuf::from(format!("/proc/{pid}/stat"));
+            assert!(stat.exists());
+            stalled_decoder = Some(stat);
+        } else if mode == "expiry-at-claim" {
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            release_gate(&decoder_gate).await;
+            wait_for_file(&transcript).await;
+            let live = WorkspaceSpawnReservation::find(pool, workspace_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(live.expires_at > chrono::Utc::now());
+            assert_eq!(sqlx::query("UPDATE workspace_spawn_reservations SET expires_at = '2000-01-01T00:00:00Z' WHERE workspace_id = ? AND fence = ?")
+                .bind(workspace_id).bind(live.fence).execute(&mut *tx).await.unwrap().rows_affected(), 1);
+            tx.commit().await.unwrap();
         } else {
             assert_eq!(sqlx::query("UPDATE workspace_spawn_reservations SET expires_at = '2000-01-01T00:00:00Z' WHERE workspace_id = ?")
                 .bind(workspace_id).execute(pool).await.unwrap().rows_affected(), 1);
         }
-        release_gate(&decoder_gate).await;
+        if !matches!(mode, "expiry-at-claim" | "stalled-decoder") {
+            release_gate(&decoder_gate).await;
+        }
     }
-    let response = tokio::time::timeout(std::time::Duration::from_secs(8), response)
+    let response_budget = if stalled_decoder.is_some() { 14 } else { 8 };
+    let response = tokio::time::timeout(std::time::Duration::from_secs(response_budget), response)
         .await
         .unwrap()
         .unwrap()
@@ -1960,7 +1990,7 @@ async fn retry_preflight_preserves_reset_order(
             assert!(acquire(&surviving_id).is_ok());
         }
         if mode == "serialized-reset" {
-            tokio::time::timeout(std::time::Duration::from_secs(5), reset)
+            let _response = tokio::time::timeout(std::time::Duration::from_secs(5), reset)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1979,10 +2009,27 @@ async fn retry_preflight_preserves_reset_order(
                 body.to_string().contains("decoder archive test failed"),
                 "{body}"
             ),
-            "expired" => assert!(
+            "expired" | "expiry-at-claim" => assert!(
                 body.to_string().contains("executor reservation expired"),
                 "{body}"
             ),
+            "stalled-decoder" => {
+                assert!(
+                    body.to_string()
+                        .contains("transcript restore deadline expired"),
+                    "{body}"
+                );
+                assert!(
+                    !stalled_decoder.unwrap().exists(),
+                    "retry must reap its decoder"
+                );
+                assert!(
+                    WorkspaceSpawnReservation::find(pool, workspace_id)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
             "missing-profile" => {
                 assert!(body.to_string().contains("MISSING_RETRY_FIXTURE"), "{body}")
             }
@@ -2050,7 +2097,7 @@ async fn retry_preflight_preserves_reset_order(
             .unwrap()
             .unwrap();
         assert_eq!(serde_json::to_vec(&draft).unwrap(), draft_before);
-        if matches!(mode, "expired" | "claim-error") {
+        if matches!(mode, "expired" | "expiry-at-claim" | "claim-error") {
             assert_eq!(fs::read(&transcript).unwrap(), b"fixture transcript\n");
             assert!(acquire(&surviving_id).is_ok());
         } else {

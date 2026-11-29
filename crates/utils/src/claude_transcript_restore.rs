@@ -7,6 +7,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    time::Instant,
 };
 
 use nix::{
@@ -34,6 +35,8 @@ pub enum RestoreError {
     NoStore,
     #[error("transcript restore was cancelled")]
     Cancelled,
+    #[error("transcript restore deadline expired")]
+    TimedOut,
     #[error("conversation lock is busy ({})", holder_message(.holder_pids))]
     Busy { holder_pids: Vec<u32> },
     #[error("{0}")]
@@ -236,7 +239,24 @@ impl ConversationLock {
         decoder: &Path,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<()> {
-        self.prepare_with_cancel(inventory_hint, decoder, || {}, File::sync_all, cancel)
+        self.prepare_before(inventory_hint, decoder, cancel, None)
+    }
+
+    pub fn prepare_before(
+        &self,
+        inventory_hint: Option<&Path>,
+        decoder: &Path,
+        cancel: &tokio_util::sync::CancellationToken,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        self.prepare_with_cancel(
+            inventory_hint,
+            decoder,
+            || {},
+            File::sync_all,
+            cancel,
+            deadline,
+        )
     }
 
     /// Open an existing, safe transcript for append without restoring or cleaning recovery files.
@@ -438,6 +458,7 @@ impl ConversationLock {
             before_final_check,
             sync_dir,
             &tokio_util::sync::CancellationToken::new(),
+            None,
         )
     }
 
@@ -448,8 +469,9 @@ impl ConversationLock {
         before_final_check: impl FnOnce(),
         sync_dir: impl Fn(&File) -> io::Result<()>,
         cancel: &tokio_util::sync::CancellationToken,
+        deadline: Option<Instant>,
     ) -> Result<()> {
-        check_cancel(cancel)?;
+        check_restore_stop(cancel, deadline)?;
         let Some((project_name, project)) = self.locate(hint)? else {
             return Ok(());
         };
@@ -514,7 +536,14 @@ impl ConversationLock {
         let record_info =
             fstat(record.as_raw_fd()).at("inspect recovery record before decoding")?;
         let metadata = Record::read(&record, self.uid, source_name)?;
-        let mut temporary = decode(decoder, &archive, &project, metadata.bytes, cancel)?;
+        let mut temporary = decode(
+            decoder,
+            &archive,
+            &project,
+            metadata.bytes,
+            cancel,
+            deadline,
+        )?;
         temporary.rewind().at("rewind decoded transcript")?;
         metadata.verify_prefix(&temporary)?;
         metadata.apply(&temporary)?;
@@ -524,7 +553,7 @@ impl ConversationLock {
         self.check_project(&project_name, &project)?;
         check_unchanged(&project, archive_name, &archive_info)?;
         check_unchanged(&project, record_name, &record_info)?;
-        check_cancel(cancel)?;
+        check_restore_stop(cancel, deadline)?;
         match linkat(
             None,
             proc_fd(&temporary).as_path(),
@@ -833,15 +862,20 @@ fn decimal<T: std::str::FromStr>(value: &str) -> Option<T> {
     digits(value).then(|| value.parse().ok()).flatten()
 }
 
-fn check_cancel(cancel: &tokio_util::sync::CancellationToken) -> Result<()> {
+fn check_restore_stop(
+    cancel: &tokio_util::sync::CancellationToken,
+    deadline: Option<Instant>,
+) -> Result<()> {
     if cancel.is_cancelled() {
         Err(RestoreError::Cancelled)
+    } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        Err(RestoreError::TimedOut)
     } else {
         Ok(())
     }
 }
 
-fn stop_decoder<T>(child: &mut std::process::Child) -> Result<T> {
+fn stop_decoder(child: &mut std::process::Child) -> Result<()> {
     if child.try_wait().at("check transcript decoder")?.is_none() {
         // The unreaped direct child pins the PID through both signals.
         nix::sys::signal::kill(
@@ -859,7 +893,7 @@ fn stop_decoder<T>(child: &mut std::process::Child) -> Result<T> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             if child.try_wait().at("reap transcript decoder")?.is_some() {
-                return Err(RestoreError::Cancelled);
+                return Ok(());
             }
             if std::time::Instant::now() >= deadline {
                 break;
@@ -869,20 +903,21 @@ fn stop_decoder<T>(child: &mut std::process::Child) -> Result<T> {
         child.kill().at("kill transcript decoder")?;
         child.wait().at("reap transcript decoder")?;
     }
-    Err(RestoreError::Cancelled)
+    Ok(())
 }
 
 fn wait_decoder(
     child: &mut std::process::Child,
     cancel: &tokio_util::sync::CancellationToken,
+    deadline: Option<Instant>,
 ) -> Result<std::process::ExitStatus> {
     loop {
-        if let Some(status) = child.try_wait().at("wait for transcript decoder")? {
-            check_cancel(cancel)?;
-            return Ok(status);
+        if let Err(error) = check_restore_stop(cancel, deadline) {
+            stop_decoder(child)?;
+            return Err(error);
         }
-        if cancel.is_cancelled() {
-            return stop_decoder(child);
+        if let Some(status) = child.try_wait().at("wait for transcript decoder")? {
+            return Ok(status);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -894,6 +929,7 @@ fn decode(
     project: &File,
     bytes: u64,
     cancel: &tokio_util::sync::CancellationToken,
+    deadline: Option<Instant>,
 ) -> Result<File> {
     if !decoder.is_absolute() {
         return Err(RestoreError::Refused(
@@ -907,17 +943,18 @@ fn decode(
             .stderr(Stdio::null());
         Ok(cmd)
     };
-    check_cancel(cancel)?;
+    check_restore_stop(cancel, deadline)?;
     let mut test = command(archive, &["-q", "-t"])?
         .stdout(Stdio::null())
         .spawn()
         .at("run decoder archive test")?;
-    if !wait_decoder(&mut test, cancel)?.success() {
+    if !wait_decoder(&mut test, cancel, deadline)?.success() {
         return Err(RestoreError::Refused("decoder archive test failed"));
     }
     archive.rewind().at("rewind tested archive")?;
     let mut temporary = open_file(Some(project), ".", OFlag::O_TMPFILE | OFlag::O_RDWR, 0o600)
         .at("open anonymous transcript")?;
+    check_restore_stop(cancel, deadline)?;
     let mut child = command(archive, &["-q", "-d", "-c"])?
         .stdout(Stdio::piped())
         .spawn()
@@ -927,9 +964,7 @@ fn decode(
         let mut copied = 0;
         let mut buffer = [0; 8192];
         loop {
-            if cancel.is_cancelled() {
-                return stop_decoder(&mut child);
-            }
+            check_restore_stop(cancel, deadline)?;
             let mut fd = libc::pollfd {
                 fd: output.as_raw_fd(),
                 events: libc::POLLIN,
@@ -956,8 +991,14 @@ fn decode(
     })();
     // Close the pipe before waiting so a decoder with excess output can exit.
     drop(output);
-    let status = wait_decoder(&mut child, cancel)?;
-    let (copied, extra) = result?;
+    let (copied, extra) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            stop_decoder(&mut child)?;
+            return Err(error);
+        }
+    };
+    let status = wait_decoder(&mut child, cancel, deadline)?;
     if extra || (status.success() && copied != bytes) {
         return Err(RestoreError::Refused(
             "decoded transcript size differs from the recovery record",
