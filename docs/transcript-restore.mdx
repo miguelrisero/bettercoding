@@ -124,6 +124,13 @@ Use approved copies of finished transcripts.
 
 ### Test server isolation
 
+Use only a local build of the backend and frontend from the reviewed commit, without pre-release or published binaries.
+Leave `SENTRY_DSN`, `POSTHOG_API_KEY`, `POSTHOG_API_ENDPOINT`, `VITE_SENTRY_DSN`, `VITE_POSTHOG_API_KEY`, and `VITE_POSTHOG_API_ENDPOINT` unset for that build.
+
+The pre-release workflow supplies telemetry settings at `.github/workflows/pre-release.yml:178–180`, `:336–340`, `:352–356`, `:371–375`, and `:903–907`.
+The backend reads its build settings at `crates/utils/src/sentry.rs:26–35` and `crates/services/src/services/analytics.rs:22–29`.
+The frontend reads its build settings at `packages/local-web/src/app/entry/Bootstrap.tsx:20–41`.
+
 Set these values for the test server and its child processes only.
 Use fresh private directories and a fresh socket name for each transcript check.
 Use absolute paths for the private directories.
@@ -144,9 +151,16 @@ Use a clean environment that includes these values.
 | `PREVIEW_PROXY_PORT` | Different free loopback port distinct from `:4111` | `crates/server/src/main.rs:132–142` |
 | `BC_SHARED_API_BASE` | Unused loopback address, such as `http://127.0.0.1:9` | `crates/local-deployment/src/lib.rs:182–184` |
 | `BC_SHARED_RELAY_API_BASE` | Unused loopback address, such as `http://127.0.0.1:9` | `crates/local-deployment/src/lib.rs:185–187` |
+| `SENTRY_DSN` | Unset | `crates/utils/src/sentry.rs:26–35` |
 
 Verify that neither loopback endpoint has a listener.
-Both environment values take precedence over their compiled-in values.
+Both shared endpoint values take precedence over their compiled-in values.
+
+Leave `SENTRY_DSN` unset in the test server environment to keep the runtime fallback empty.
+Backend startup checks Sentry separately from analytics (`crates/server/src/main.rs:57–71`).
+Restart returns a gateway error when the restore fails (`crates/server/src/routes/cli_agent.rs:389–393`).
+The server logs that response as an error (`crates/server/src/error.rs:597–604`).
+Sentry treats error logs as events (`crates/utils/src/sentry.rs:99–102`).
 
 Place a complete, valid `v8` configuration at `$BC_DATA_DIR/config.json` before the first server start.
 Set its top-level `analytics_enabled` field to `false`.
