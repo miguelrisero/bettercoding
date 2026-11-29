@@ -3297,8 +3297,73 @@ async fn passive_launch_and_resume(
                 })
                 .await
                 .unwrap();
+                let pane = local_deployment::pty::cli_workspace_pane_id(workspace)
+                    .await
+                    .unwrap();
+                let socket = std::env::var("BC_CLI_TMUX_SOCKET").unwrap();
+                let sleeper = bin.parent().unwrap().join("claude");
+                let spare = Command::new("/usr/bin/tmux")
+                    .args([
+                        "-L",
+                        &socket,
+                        "split-window",
+                        "-d",
+                        "-P",
+                        "-F",
+                        "#{pane_id}",
+                        "-t",
+                        &pane,
+                    ])
+                    .arg(format!("exec '{}' 60", sleeper.display()))
+                    .output()
+                    .unwrap();
+                assert!(spare.status.success());
+                let spare = String::from_utf8(spare.stdout).unwrap();
+                let spare = spare.trim();
+                assert!(
+                    Command::new("/usr/bin/tmux")
+                        .args(["-L", &socket, "break-pane", "-d", "-s", &pane])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                assert_eq!(
+                    local_deployment::pty::cli_workspace_pane_id(workspace)
+                        .await
+                        .unwrap(),
+                    spare
+                );
+                let pane_pid = |target: &str| {
+                    let output = Command::new("/usr/bin/tmux")
+                        .args([
+                            "-L",
+                            &socket,
+                            "display-message",
+                            "-p",
+                            "-t",
+                            target,
+                            "#{pane_pid}",
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success());
+                    output.stdout
+                };
+                let spare_pid = pane_pid(spare);
                 drop(helper);
                 let response = restart.await.unwrap();
+                assert_eq!(
+                    pane_pid(spare),
+                    spare_pid,
+                    "Restart replaced the unchecked pane"
+                );
+                assert!(
+                    Command::new("/usr/bin/tmux")
+                        .args(["-L", &socket, "kill-pane", "-t", spare])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
                 assert!(detached.live_pid().is_some());
                 response
             } else {

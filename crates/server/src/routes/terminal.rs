@@ -760,12 +760,37 @@ pub(crate) async fn refresh_handover_hooks(
                 expected = cli_mcp_servers(Some(&user), Some(&names)).ok_or_else(refused)?;
             }
             let mut saved = saved.clone();
-            if unrestricted {
-                saved.remove(MCP_SERVER_NAME);
-            }
+            let supplement = unrestricted && saved.remove(MCP_SERVER_NAME).is_some();
             if saved != expected {
                 return Err(refused());
             }
+            if supplement {
+                let (exe, url) = mcp_server_launch().await.ok_or_else(refused)?;
+                saved.insert(
+                    MCP_SERVER_NAME.into(),
+                    serde_json::json!({
+                        "type": "stdio", "command": exe, "args": ["mcp"],
+                        "env": { "BC_BACKEND_URL": url },
+                    }),
+                );
+            }
+            let path = utils::assets::asset_dir()
+                .join("cli-mcp")
+                .join(format!("{workspace_id}.{}.json", Uuid::new_v4()));
+            write_private(
+                &path,
+                serde_json::json!({"mcpServers": saved})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await?;
+            let mcp_path = spec
+                .base_args
+                .iter()
+                .position(|arg| arg == "--mcp-config")
+                .unwrap()
+                + 1;
+            spec.base_args[mcp_path] = path.to_string_lossy().into_owned();
         }
     }
     spec.base_args[index] = write_cli_hook_settings(workspace_id, Uuid::new_v4(), settings)

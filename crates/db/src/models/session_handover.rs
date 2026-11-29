@@ -64,9 +64,20 @@ impl SessionHandover {
         native_id: &str,
         granted_at: DateTime<Utc>,
     ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("UPDATE session_handovers SET fallback_started_at = ? WHERE workspace_id = ? AND binding_id = ? AND fallback_session_id = ? AND json_extract(launch_json, '$.fallback_attempt.id') = ? AND json_type(launch_json, '$.fallback_attempt.helper') = 'object' AND rollback_started = 1 AND fallback_started_at IS NULL AND phase IN ('starting', 'awaiting_confirmation') AND EXISTS (SELECT 1 FROM cli_pane_bindings b WHERE b.id = session_handovers.binding_id AND b.released_at IS NULL)")
+        let result = sqlx::query("UPDATE session_handovers SET fallback_started_at = ? WHERE workspace_id = ? AND binding_id = ? AND fallback_session_id = ? AND json_extract(launch_json, '$.fallback_attempt.id') = ? AND json_type(launch_json, '$.fallback_attempt.helper') = 'object' AND json_extract(launch_json, '$.fallback_attempt.cleanup') IS NULL AND rollback_started = 1 AND fallback_started_at IS NULL AND phase IN ('starting', 'awaiting_confirmation') AND EXISTS (SELECT 1 FROM cli_pane_bindings b WHERE b.id = session_handovers.binding_id AND b.released_at IS NULL)")
             .bind(granted_at).bind(workspace_id).bind(binding).bind(native_id).bind(attempt.to_string())
             .execute(connection).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Fence an unused grant against the helper's spawn transaction.
+    pub async fn expire_unused_permit(
+        &self,
+        pool: &SqlitePool,
+        attempt: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query("UPDATE session_handovers SET launch_json = json_set(launch_json, '$.fallback_attempt.cleanup', 'unused_permit') WHERE operation_id = ? AND json_extract(launch_json, '$.fallback_attempt.id') = ? AND fallback_started_at IS NULL AND phase IN ('starting', 'awaiting_confirmation')")
+            .bind(self.operation_id).bind(attempt.to_string()).execute(pool).await?;
         Ok(result.rows_affected() == 1)
     }
 

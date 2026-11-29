@@ -1267,7 +1267,9 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                         {
                             done.store(true, Ordering::Release);
                             renew.thread().unpark();
-                            release()?;
+                            if permit.is_none() {
+                                release()?;
+                            }
                             confirmed = true;
                             writeln!(
                                 std::fs::File::create_new(attempt_dir.join("confirmed"))?,
@@ -1666,6 +1668,20 @@ fn pidfd_signal(fd: &std::os::fd::OwnedFd, signal: i32) {
 pub fn stop_handover_helper(fd: &std::os::fd::OwnedFd) {
     pidfd_signal(fd, libc::SIGUSR1);
     pidfd_signal(fd, libc::SIGCONT);
+}
+
+#[cfg(target_os = "linux")]
+pub fn handover_helper_exited(fd: &std::os::fd::OwnedFd) -> bool {
+    pidfd_exited(fd)
+}
+
+#[cfg(target_os = "linux")]
+pub fn handover_process_exited(pid: u32, start: &str) -> std::io::Result<bool> {
+    match open_pidfd(pid) {
+        Ok(fd) => Ok(pidfd_exited(&fd) || process_start(pid).is_some_and(|actual| actual != start)),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2313,6 +2329,28 @@ pub async fn respawn_cli_tmux_pane(
     respawn_cli_tmux_pane_on(cli_tmux_socket(), &session_name, working_dir, bootstrap).await
 }
 
+#[cfg(target_os = "linux")]
+pub async fn respawn_checked_claude_pane(
+    workspace_id: Uuid,
+    _claim: &CliRespawnClaim,
+    pane: &str,
+    working_dir: &Path,
+    bootstrap: &str,
+) -> Result<String, PtyError> {
+    let socket = cli_tmux_socket();
+    let session = cli_tmux_session_name(workspace_id);
+    maybe_seed_cli_trust("claude", working_dir);
+    if !claude_processes_in_exact_pane(workspace_id, pane)
+        .await
+        .is_some_and(|pids| pids.is_empty())
+    {
+        return Err(PtyError::CreateFailed(
+            "The checked restart pane changed or has a live Claude process".into(),
+        ));
+    }
+    respawn_exact_pane(socket, &session, pane.to_owned(), working_dir, bootstrap).await
+}
+
 /// [`respawn_cli_tmux_pane`] against an explicit socket and session, so the
 /// whole resolve-then-respawn sequence can be driven against a scratch tmux
 /// server in tests. The original defect lived in exactly this wiring — what
@@ -2336,8 +2374,18 @@ async fn respawn_cli_tmux_pane_on(
         tracing::warn!(?workspace_id, session_name, socket, caller = "restart_agent", success = false, %error, "CLI pane resolution failed");
         error
     })?;
-    let args = cli_respawn_argv_on(socket, &pane_id, working_dir, bootstrap);
+    respawn_exact_pane(socket, session_name, pane_id, working_dir, bootstrap).await
+}
 
+async fn respawn_exact_pane(
+    socket: &str,
+    session_name: &str,
+    pane_id: String,
+    working_dir: &Path,
+    bootstrap: &str,
+) -> Result<String, PtyError> {
+    let workspace_id = workspace_id_from_cli_session_name(session_name);
+    let args = cli_respawn_argv_on(socket, &pane_id, working_dir, bootstrap);
     let output = run_cli_tmux_output_os(&args)
         .await
         .map_err(|error| {
@@ -2368,8 +2416,7 @@ async fn respawn_cli_tmux_pane_on(
 pub async fn wait_for_claude_restart_holder(
     workspace_id: Uuid,
     native_id: &str,
-    require_old_helper: bool,
-) -> Result<bool, PtyError> {
+) -> Result<Option<String>, PtyError> {
     let socket = cli_tmux_socket();
     let session = cli_tmux_session_name(workspace_id);
     let pane = resolve_cli_pane_id_on(socket, &session).await?;
@@ -2380,11 +2427,10 @@ pub async fn wait_for_claude_restart_holder(
         .await
         .ok_or_else(|| PtyError::CreateFailed("Could not read restart pane processes".into()))?;
     if pane_subtree_has_program(&listing, root, "claude") {
-        return Ok(false);
+        return Ok(None);
     }
     let workspace = workspace_id.to_string();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    let mut found_helper = false;
     for pid in std::iter::once(root).chain(descendant_pids(root)) {
         let Some(start) = process_start(pid) else {
             continue;
@@ -2406,7 +2452,6 @@ pub async fn wait_for_claude_restart_holder(
         if process_start(pid).as_deref() != Some(&start) || pidfd_exited(&fd) {
             continue;
         }
-        found_helper = true;
         let fd = tokio::io::unix::AsyncFd::new(fd)
             .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
         // Claude can exit before its parent reaps it and drops the conversation lock.
@@ -2414,7 +2459,7 @@ pub async fn wait_for_claude_restart_holder(
             .map_err(|_| PtyError::CreateFailed(format!("Claude resume blocked: conversation lock is busy (holder PIDs: {pid}). Use Restart to retry.")))?
             .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
     }
-    Ok(found_helper || !require_old_helper)
+    Ok(Some(pane))
 }
 
 /// Read the exact pane identity without changing the terminal.

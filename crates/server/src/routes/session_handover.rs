@@ -68,6 +68,17 @@ struct FallbackAttempt {
     native_window_ms: i64,
     exit: PathBuf,
     fence: String,
+    #[serde(default)]
+    recovery_deadline: Option<DateTime<Utc>>,
+    #[serde(default)]
+    cleanup: Option<FallbackCleanup>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FallbackCleanup {
+    LaunchTimeout,
+    UnusedPermit,
 }
 
 impl Launch {
@@ -156,6 +167,7 @@ async fn begin(
             .ok_or_else(|| {
                 ApiError::Conflict("Another writer is starting for this workspace".into())
             })?;
+    let mut cleanup_pending = false;
     let result = async {
     if request.request_id.is_empty()
         || request.initial_prompt.trim().is_empty()
@@ -318,7 +330,7 @@ async fn begin(
         {
             Ok(()) => op.set_phase(pool, "awaiting_confirmation", None).await?,
             Err(error) => {
-                rollback(
+                cleanup_pending = rollback(
                     &deployment,
                     &op,
                     &format!("Successor launch failed: {error}"),
@@ -333,7 +345,9 @@ async fn begin(
         )))
     }
     .await;
-    WorkspaceSpawnReservation::release(pool, request.workspace_id, &reservation.fence).await?;
+    if !cleanup_pending {
+        WorkspaceSpawnReservation::release(pool, request.workspace_id, &reservation.fence).await?;
+    }
     result
 }
 
@@ -388,6 +402,7 @@ async fn respawn(
 pub struct HandoverWindows {
     pub restore: Option<Wait>,
     pub native: Option<Wait>,
+    pub restore_started: Option<&'static std::sync::OnceLock<tokio::time::Instant>>,
 }
 
 async fn rollback(
@@ -396,7 +411,7 @@ async fn rollback(
     reason: &str,
     reservation: &WorkspaceSpawnReservation,
     windows: HandoverWindows,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let pool = &deployment.db().pool;
     if CliPaneBinding::find_active_for_workspace(pool, op.workspace_id)
         .await?
@@ -409,7 +424,7 @@ async fn rollback(
             Some("Handover binding was superseded; newer pane preserved"),
         )
         .await?;
-        return Ok(());
+        return Ok(false);
     }
     for session_id in [op.predecessor_session_id, op.successor_session_id] {
         if ExecutionProcess::has_running_coding_agent_for_session(pool, session_id).await? {
@@ -419,11 +434,11 @@ async fn rollback(
                 Some("Fallback refused: a headless writer owns a handover session"),
             )
             .await?;
-            return Ok(());
+            return Ok(false);
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let result: Result<(), ApiError> = {
+    let result: Result<bool, ApiError> = {
         let _ = (reservation, windows);
         Err(ApiError::BadGateway(
             "Guarded Claude fallback requires Linux".into(),
@@ -431,15 +446,18 @@ async fn rollback(
     };
     #[cfg(target_os = "linux")]
     let result = launch_fallback(deployment, op, reason, reservation, windows).await;
-    if let Err(error) = result {
-        op.set_phase(
-            pool,
-            "failed",
-            Some(&format!("{reason}; fallback failed: {error}")),
-        )
-        .await?;
+    match result {
+        Ok(cleanup_pending) => Ok(cleanup_pending),
+        Err(error) => {
+            op.set_phase(
+                pool,
+                "failed",
+                Some(&format!("{reason}; fallback failed: {error}")),
+            )
+            .await?;
+            Ok(false)
+        }
     }
-    Ok(())
 }
 
 #[allow(clippy::result_large_err)]
@@ -580,7 +598,7 @@ async fn launch_fallback(
     reason: &str,
     reservation: &WorkspaceSpawnReservation,
     windows: HandoverWindows,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::UnixListener,
@@ -590,6 +608,33 @@ async fn launch_fallback(
     let pool = &deployment.db().pool;
     let mut launch: Launch = serde_json::from_str(&op.launch_json).map_err(json_error)?;
     let legacy = launch.fallback.is_none();
+    if legacy {
+        let predecessor = CliPaneBinding::find_by_id(pool, op.predecessor_binding_id).await?;
+        let session = Session::find_by_id(pool, op.predecessor_session_id).await?;
+        let workspace = db::models::workspace::Workspace::find_by_id(pool, op.workspace_id).await?;
+        let configured_dir = workspace
+            .and_then(|workspace| workspace.container_ref)
+            .zip(session.filter(|session| session.workspace_id == op.workspace_id))
+            .and_then(|(base, session)| session.effective_working_dir(FsPath::new(&base)));
+        let linked =
+            db::models::claude_session_link::ClaudeSessionLink::find(pool, &op.fallback_session_id)
+                .await?;
+        if !predecessor.is_some_and(|binding| {
+            binding.workspace_id == op.workspace_id
+                && binding.session_id == op.predecessor_session_id
+                && binding.claude_session_id.as_deref() == Some(op.fallback_session_id.as_str())
+        }) || configured_dir.as_ref() != Some(&launch.cwd)
+            || linked.is_some_and(|link| {
+                link.workspace_id != op.workspace_id
+                    || link.session_id != op.predecessor_session_id
+                    || FsPath::new(&link.cwd) != launch.cwd
+            })
+        {
+            return Err(ApiError::BadGateway(
+                "Legacy fallback refused: predecessor working directory cannot be verified".into(),
+            ));
+        }
+    }
     fallback_policy(op, &mut launch)?;
     let mut spec = launch.fallback.as_ref().unwrap().spec();
     terminal::refresh_handover_hooks(op.workspace_id, &mut spec, legacy).await?;
@@ -621,6 +666,8 @@ async fn launch_fallback(
         native_window_ms,
         exit,
         fence: reservation.fence.clone(),
+        recovery_deadline: None,
+        cleanup: None,
     });
     sqlx::query("UPDATE session_handovers SET rollback_started = 1, fallback_started_at = NULL, fallback_ready_at = NULL, fallback_pid = NULL, fallback_start_time = NULL, failure = ?, launch_json = ? WHERE operation_id = ?")
         .bind(reason).bind(serde_json::to_string(&launch).map_err(json_error)?).bind(op.operation_id).execute(pool).await?;
@@ -636,7 +683,11 @@ async fn launch_fallback(
     );
     let pane =
         respawn_cli_tmux_pane(op.workspace_id, &claim, "claude", &launch.cwd, &bootstrap).await?;
-    let restore_deadline = Instant::now() + windows.restore.unwrap_or(Wait::from_secs(30));
+    let restore_started = Instant::now();
+    if let Some(observer) = windows.restore_started {
+        let _ = observer.set(restore_started);
+    }
+    let restore_deadline = restore_started + windows.restore.unwrap_or(Wait::from_secs(30));
     let request = format!("{attempt_id} {}\n", op.binding_id);
     let result = attempt.handover_receipts().join("result");
     let blocked = attempt.handover_receipts().join("blocked");
@@ -667,7 +718,13 @@ async fn launch_fallback(
     drop(listener);
     drop(permit_dir);
     let pid = helper.pid;
-    launch.fallback_attempt.as_mut().unwrap().helper = Some(helper);
+    let launch_window = native_window.min(Wait::from_millis(7_500));
+    let saved_attempt = launch.fallback_attempt.as_mut().unwrap();
+    saved_attempt.helper = Some(helper);
+    saved_attempt.recovery_deadline = Some(
+        Utc::now()
+            + Duration::from_std(launch_window).map_err(|e| ApiError::BadRequest(e.to_string()))?,
+    );
     let launch_json = serde_json::to_string(&launch).map_err(json_error)?;
     let granted_at = timeout_at(restore_deadline, async {
         if !op
@@ -697,7 +754,7 @@ async fn launch_fallback(
     .await
     .map_err(|_| ApiError::BadGateway("Claude fallback restore deadline expired".into()))??;
     let helper_fd = tokio::io::unix::AsyncFd::new(helper_fd)?;
-    let native_deadline = granted_at + native_window.min(Wait::from_millis(7_500));
+    let native_deadline = granted_at + launch_window;
     let confirmed = attempt.handover_receipts().join("confirmed");
     let started = timeout_at(native_deadline, async {
         while !attempt.handover_agent_running(&pane, pid).await {
@@ -727,14 +784,21 @@ async fn launch_fallback(
         let _ = stream.try_write(b"!");
         drop(stream);
         local_deployment::pty::stop_handover_helper(helper_fd.get_ref());
-        let _ = tokio::time::timeout(Wait::from_secs(3), helper_fd.readable()).await;
-        return Err(ApiError::BadGateway(
-            "Claude fallback launch check expired or the process exited".into(),
-        ));
+        let reason = "Claude fallback launch check expired or the process exited";
+        launch.fallback_attempt.as_mut().unwrap().cleanup = Some(FallbackCleanup::LaunchTimeout);
+        sqlx::query("UPDATE session_handovers SET launch_json = ? WHERE operation_id = ?")
+            .bind(serde_json::to_string(&launch).map_err(json_error)?)
+            .bind(op.operation_id)
+            .execute(pool)
+            .await?;
+        if local_deployment::pty::handover_helper_exited(helper_fd.get_ref()) {
+            return Err(ApiError::BadGateway(reason.into()));
+        }
+        return Ok(true);
     }
     drop(stream);
     terminal::forget_ended_session(pool, op.workspace_id).await;
-    Ok(())
+    Ok(false)
 }
 
 async fn finish_fallback(
@@ -982,12 +1046,42 @@ pub async fn reconcile_with_windows(
 ) -> Result<(), ApiError> {
     let pool = &deployment.db().pool;
     for pending in SessionHandover::unfinished(pool).await? {
-        let _guard = cli_lifecycle_lock(pending.workspace_id).lock_owned().await;
+        let Ok(_guard) = cli_lifecycle_lock(pending.workspace_id).try_lock_owned() else {
+            continue;
+        };
         let op = load(deployment, pending.operation_id).await?;
         if !matches!(op.phase.as_str(), "starting" | "awaiting_confirmation") {
             continue;
         }
         let launch: Launch = serde_json::from_str(&op.launch_json).map_err(json_error)?;
+        #[cfg(target_os = "linux")]
+        if let Some(attempt) = &launch.fallback_attempt
+            && let Some(cleanup) = attempt.cleanup
+        {
+            if let Some(helper) = &attempt.helper
+                && process_start_identity(helper.pid).as_ref() == Some(&helper.start)
+                && !local_deployment::pty::handover_process_exited(helper.pid, &helper.start)?
+            {
+                if let Ok(fd) = local_deployment::pty::pin_handover_helper(
+                    helper.pid,
+                    &helper.start,
+                    &helper.result,
+                ) {
+                    local_deployment::pty::stop_handover_helper(&fd);
+                }
+                continue;
+            }
+            WorkspaceSpawnReservation::release(pool, op.workspace_id, &attempt.fence).await?;
+            if matches!(cleanup, FallbackCleanup::LaunchTimeout) {
+                op.set_phase(
+                    pool,
+                    "failed",
+                    Some("Fallback failed: launch check expired; helper exited"),
+                )
+                .await?;
+                continue;
+            }
+        }
         let stale =
             CliPaneBinding::find_active_for_workspace(&deployment.db().pool, op.workspace_id)
                 .await?
@@ -1015,15 +1109,18 @@ pub async fn reconcile_with_windows(
             }
             #[cfg(target_os = "linux")]
             if let Some(attempt) = &launch.fallback_attempt {
-                // The pinned helper owns the fence until it settles the grant or exits.
                 if let Some(helper) = &attempt.helper
-                    && local_deployment::pty::pin_handover_helper(
+                    && let Ok(fd) = local_deployment::pty::pin_handover_helper(
                         helper.pid,
                         &helper.start,
                         &helper.result,
                     )
-                    .is_ok()
                 {
+                    if now >= attempt.recovery_deadline.unwrap_or(op.deadline_at)
+                        && op.expire_unused_permit(pool, attempt.id).await?
+                    {
+                        local_deployment::pty::stop_handover_helper(&fd);
+                    }
                     continue;
                 }
                 WorkspaceSpawnReservation::release(pool, op.workspace_id, &attempt.fence).await?;
@@ -1063,12 +1160,10 @@ pub async fn reconcile_with_windows(
                 windows,
             )
             .await;
-            WorkspaceSpawnReservation::release(
-                &deployment.db().pool,
-                op.workspace_id,
-                &reservation.fence,
-            )
-            .await?;
+            if !matches!(result, Ok(true)) {
+                WorkspaceSpawnReservation::release(pool, op.workspace_id, &reservation.fence)
+                    .await?;
+            }
             result?;
         }
     }

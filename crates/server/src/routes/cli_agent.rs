@@ -318,19 +318,20 @@ async fn restart_agent(
             ));
         }
         #[cfg(target_os = "linux")]
-        if let Some(native_id) = context.resume_session_id.as_deref().filter(|_| guarded)
-            && !local_deployment::pty::wait_for_claude_restart_holder(
-                workspace_id,
-                native_id,
-                presence == AgentPresence::Alive,
-            )
-            .await
-            .map_err(|error| ApiError::BadGateway(error.to_string()))?
+        let checked_pane = if let Some(native_id) =
+            context.resume_session_id.as_deref().filter(|_| guarded)
         {
-            return Err(ApiError::Conflict(
-                "The agent is already running in this workspace".into(),
-            ));
-        }
+            Some(
+                local_deployment::pty::wait_for_claude_restart_holder(workspace_id, native_id)
+                    .await
+                    .map_err(|error| ApiError::BadGateway(error.to_string()))?
+                    .ok_or_else(|| {
+                        ApiError::Conflict("The agent is already running in this workspace".into())
+                    })?,
+            )
+        } else {
+            None
+        };
         let spec = terminal::prepare_cli_launch_spec(
             pool,
             context.spec,
@@ -351,7 +352,6 @@ async fn restart_agent(
             .transpose()
             .map_err(|error| ApiError::BadGateway(error.to_string()))?
             .flatten();
-        helper_owns_reservation = resume.is_some();
         let bootstrap =
             cli_restart_bootstrap(&spec, context.resume_session_id.as_deref(), resume.as_ref());
         // Surface the tmux failure verbatim rather than letting `?` fold it into
@@ -361,15 +361,31 @@ async fn restart_agent(
         // "no server running" — and hiding it turns a one-line diagnosis into a
         // log dig. 502 rather than 500: the failing dependency is the tmux server
         // we shell out to, not this handler.
-        let pane_id = respawn_cli_tmux_pane(
-            workspace_id,
-            &claim,
-            &context.program,
-            &context.working_dir,
-            &bootstrap,
-        )
-        .await
-        .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+        let respawn = async {
+            #[cfg(target_os = "linux")]
+            if let Some(pane) = checked_pane {
+                return local_deployment::pty::respawn_checked_claude_pane(
+                    workspace_id,
+                    &claim,
+                    &pane,
+                    &context.working_dir,
+                    &bootstrap,
+                )
+                .await;
+            }
+            respawn_cli_tmux_pane(
+                workspace_id,
+                &claim,
+                &context.program,
+                &context.working_dir,
+                &bootstrap,
+            )
+            .await
+        };
+        let pane_id = respawn
+            .await
+            .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+        helper_owns_reservation = resume.is_some();
         if let Some(attempt) = resume {
             attempt
                 .wait(workspace_id, Some(pane_id))
