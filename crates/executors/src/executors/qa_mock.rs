@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use ts_rs::TS;
-use workspace_utils::{command_ext::GroupSpawnNoWindowExt, msg_store::MsgStore};
+use workspace_utils::msg_store::MsgStore;
 
 use crate::{
     env::ExecutionEnv,
@@ -66,12 +66,13 @@ impl StandardCodingAgentExecutor for QaMockExecutor {
         );
 
         let mut cmd = mock_command(current_dir, &script, env);
-        if let Err(error) = env.check_start_cancel() {
-            let _ = tokio::fs::remove_file(&log_file).await;
-            return Err(error);
+        match env.spawn_group(&mut cmd) {
+            Ok(child) => Ok(SpawnedChild::from(child)),
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&log_file).await;
+                Err(error)
+            }
         }
-        let child = cmd.group_spawn_no_window().map_err(ExecutorError::Io)?;
-        Ok(SpawnedChild::from(child))
     }
 
     async fn spawn_follow_up(

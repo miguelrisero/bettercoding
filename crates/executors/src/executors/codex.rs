@@ -61,7 +61,7 @@ use serde_json::Value;
 use strum_macros::{AsRefStr, EnumString};
 use tokio::process::Command;
 use ts_rs::TS;
-use workspace_utils::{command_ext::GroupSpawnNoWindowExt, msg_store::MsgStore};
+use workspace_utils::msg_store::MsgStore;
 
 use self::{
     client::{AppServerClient, LogWriter},
@@ -755,8 +755,7 @@ impl Codex {
             .with_profile(&self.cmd)
             .apply_to_command(&mut process);
 
-        env.check_start_cancel()?;
-        let mut child = process.group_spawn_no_window()?;
+        let mut child = env.spawn_group(&mut process)?;
 
         let child_stdout = child.inner().stdout.take().ok_or_else(|| {
             ExecutorError::Io(std::io::Error::other("Codex app server missing stdout"))

@@ -241,6 +241,8 @@ impl Deployment for LocalDeployment {
             analytics_ctx,
             approvals.clone(),
             remote_client.clone().ok(),
+            #[cfg(target_os = "linux")]
+            shutdown.clone(),
         )
         .await;
 

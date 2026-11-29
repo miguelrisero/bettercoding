@@ -554,6 +554,14 @@ async fn reap_guarded_group(
     })?
 }
 
+#[cfg(target_os = "linux")]
+/// Check for group exit after reaping the leader, without sending a signal.
+pub fn reaped_process_group_gone(group: i32) -> bool {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+
+    group > 0 && kill(Pid::from_raw(-group), None) == Err(Errno::ESRCH)
+}
+
 pub async fn kill_process_group(child: &mut AsyncGroupChild) -> std::io::Result<()> {
     #[cfg(unix)]
     {

@@ -23,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 use workspace_utils::{
     approvals::{ApprovalStatus, QuestionStatus},
-    command_ext::GroupSpawnNoWindowExt,
     diff::create_unified_diff,
     log_msg::LogMsg,
     msg_store::MsgStore,
@@ -1864,8 +1863,7 @@ impl ClaudeCode {
                 command.env_remove("ANTHROPIC_API_KEY");
                 tracing::info!("ANTHROPIC_API_KEY removed from environment");
             }
-            env.check_start_cancel()?;
-            Ok::<_, ExecutorError>(command.group_spawn_no_window()?)
+            env.spawn_group(&mut command)
         };
         #[cfg(target_os = "linux")]
         let (mut child, pipe) = if let Some(budget) = env.claude_resume_budget {

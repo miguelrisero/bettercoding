@@ -53,7 +53,10 @@ use services::services::{
     remote_client::RemoteClient,
     remote_sync,
 };
-use tokio::{sync::RwLock, task::JoinHandle};
+use tokio::{
+    sync::{RwLock, watch},
+    task::JoinHandle,
+};
 use tokio_util::io::ReaderStream;
 use utils::{
     log_msg::LogMsg,
@@ -94,6 +97,7 @@ const WORKSPACE_TOUCH_DEBOUNCE: Duration = Duration::from_mins(2);
 struct PendingStart {
     cancel: CancellationToken,
     done: CancellationToken,
+    spawn_notice: Option<watch::Sender<bool>>,
 }
 
 struct TrackedChild {
@@ -124,6 +128,39 @@ impl TrackedChild {
             drop(self.spawned.claude_lock.take());
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_reaped_group_exit(
+        child: &RwLock<Self>,
+        shutdown: &CancellationToken,
+    ) -> bool {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let mut tracked = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return false,
+                tracked = async {
+                    tokio::time::sleep(delay).await;
+                    child.write().await
+                } => tracked,
+            };
+            if shutdown.is_cancelled() {
+                return false;
+            }
+            if tracked.reaped {
+                return true;
+            }
+            let Some(group) = tracked.reaped_group else {
+                return false;
+            };
+            if utils::process::reaped_process_group_gone(group) {
+                tracked.reaped = true;
+                drop(tracked.spawned.claude_lock.take());
+                return true;
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
     }
 }
 
@@ -180,6 +217,8 @@ pub struct LocalContainerService {
     child_store: Arc<ChildStore>,
     cancellation_tokens: Arc<RwLock<HashMap<Uuid, CancellationToken>>>,
     pending_starts: Arc<RwLock<HashMap<Uuid, PendingStart>>>,
+    #[cfg(target_os = "linux")]
+    shutdown: CancellationToken,
     #[cfg(all(debug_assertions, target_os = "linux"))]
     fixture_spawn_observer: Arc<OnceLock<fn(u32)>>,
     msg_stores: Arc<RwLock<HashMap<Uuid, Arc<MsgStore>>>>,
@@ -210,6 +249,7 @@ impl LocalContainerService {
         analytics: Option<AnalyticsContext>,
         approvals: Approvals,
         remote_client: Option<RemoteClient>,
+        #[cfg(target_os = "linux")] shutdown: CancellationToken,
     ) -> Self {
         let child_store = Arc::new(RwLock::new(HashMap::new()));
         let cancellation_tokens = Arc::new(RwLock::new(HashMap::new()));
@@ -224,6 +264,8 @@ impl LocalContainerService {
             child_store,
             cancellation_tokens,
             pending_starts: Default::default(),
+            #[cfg(target_os = "linux")]
+            shutdown,
             #[cfg(all(debug_assertions, target_os = "linux"))]
             fixture_spawn_observer: Default::default(),
             msg_stores,
@@ -949,13 +991,13 @@ impl LocalContainerService {
             };
 
             // Serialize guarded completion with stop_execution through the completion write.
-            let tracked = container.get_child_from_store(&exec_id).await;
-            let mut tracked = match &tracked {
-                Some(tracked) => Some(tracked.write().await),
+            let child = container.get_child_from_store(&exec_id).await;
+            let mut tracked = match &child {
+                Some(child) => Some(child.write().await),
                 None => None,
             };
-            if let Some(tracked) = &mut tracked
-                && let Err(error) = tracked.reap_guarded().await
+            if let Some(tracked_child) = &mut tracked
+                && let Err(error) = tracked_child.reap_guarded().await
             {
                 let message = format!("Guarded Claude process group could not be reaped: {error}");
                 tracing::error!(%exec_id, %message);
@@ -972,6 +1014,24 @@ impl LocalContainerService {
                 if let Some(store) = msg_stores.read().await.get(&exec_id).cloned() {
                     store.push(LogMsg::Stderr(message));
                     store.push_finished();
+                }
+                #[cfg(target_os = "linux")]
+                if error.kind() == io::ErrorKind::TimedOut
+                    && tracked_child.reaped_group.is_some()
+                    && let Some(child) = &child
+                {
+                    drop(tracked);
+                    if TrackedChild::wait_for_reaped_group_exit(child, &container.shutdown).await {
+                        container.remove_child_from_store(&exec_id).await;
+                        if let Some(cancel) = container.take_cancellation_token(&exec_id).await {
+                            cancel.cancel();
+                        }
+                        drop(container.take_exit_monitor_handle(&exec_id).await);
+                        msg_stores.write().await.remove(&exec_id);
+                        if let Some(stream) = container.take_db_stream_handle(&exec_id).await {
+                            let _ = tokio::time::timeout(Duration::from_secs(5), stream).await;
+                        }
+                    }
                 }
                 return;
             }
@@ -1667,11 +1727,13 @@ impl LocalContainerService {
         executor_action: &ExecutorAction,
         run_reason: &ExecutionProcessRunReason,
         cancel: CancellationToken,
+        spawn_notice: Option<watch::Sender<bool>>,
     ) -> Result<ExecutionProcess, ContainerError> {
         let id = Uuid::new_v4();
         let pending = PendingStart {
             cancel: cancel.child_token(),
             done: CancellationToken::new(),
+            spawn_notice,
         };
         self.pending_starts
             .write()
@@ -1722,6 +1784,7 @@ impl LocalContainerService {
         queued_data: &DraftFollowUpData,
         reset_to_message_id: Option<String>,
         cancel: CancellationToken,
+        spawn_notice: watch::Sender<bool>,
     ) -> Result<ExecutionProcess, ContainerError> {
         let executor_profile_id = queued_data.executor_config.profile_id();
 
@@ -1776,6 +1839,7 @@ impl LocalContainerService {
             &action,
             &ExecutionProcessRunReason::CodingAgent,
             cancel,
+            Some(spawn_notice),
         )
         .await
     }
@@ -1796,6 +1860,7 @@ impl CliExecutorDispatcher for LocalContainerService {
             executor_config,
             retry,
             CancellationToken::new(),
+            watch::channel(false).0,
         )
         .await
     }
@@ -1807,6 +1872,7 @@ impl CliExecutorDispatcher for LocalContainerService {
         executor_config: &executors::profile::ExecutorConfig,
         retry: Option<&RetryDispatchContext>,
         cancel: CancellationToken,
+        spawn_notice: watch::Sender<bool>,
     ) -> anyhow::Result<ExecutionProcess> {
         let workspace = Workspace::find_by_id(&self.db.pool, session.workspace_id)
             .await?
@@ -1839,6 +1905,7 @@ impl CliExecutorDispatcher for LocalContainerService {
                 &data,
                 retry.and_then(|retry| retry.reset_to_message_id.clone()),
                 cancel,
+                spawn_notice,
             )
             .await
         {
@@ -2090,6 +2157,7 @@ impl ContainerService for LocalContainerService {
             executor_action,
             run_reason,
             CancellationToken::new(),
+            None,
         )
         .await
     }
@@ -2153,6 +2221,12 @@ impl ContainerService for LocalContainerService {
             commit_reminder_enabled,
             commit_reminder_prompt,
         );
+        if let Some(notice) = pending
+            .as_ref()
+            .and_then(|start| start.spawn_notice.clone())
+        {
+            env.set_spawn_notice(notice);
+        }
 
         // Always inject workspace/session context
         let workspace_id = workspace.id.to_string();
@@ -2472,6 +2546,33 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    fn test_container(db: DBService, git: GitService) -> LocalContainerService {
+        let config = Arc::new(RwLock::new(Config::default()));
+        LocalContainerService {
+            workspace_manager: WorkspaceManager::new(db.clone()),
+            file_service: FileService::new(db.pool.clone()).unwrap(),
+            db,
+            child_store: Default::default(),
+            cancellation_tokens: Default::default(),
+            pending_starts: Default::default(),
+            #[cfg(target_os = "linux")]
+            shutdown: CancellationToken::new(),
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            fixture_spawn_observer: Default::default(),
+            msg_stores: Default::default(),
+            db_stream_handles: Default::default(),
+            exit_monitor_handles: Default::default(),
+            workspace_touch_times: Default::default(),
+            notification_service: NotificationService::new(config.clone()),
+            config,
+            git,
+            analytics: None,
+            approvals: Approvals::new(),
+            cli_collab: Default::default(),
+            remote_client: None,
+        }
+    }
 
     /// Cleanup must preserve busy or unreadable panes while reclaiming confirmed idle or missing panes.
     #[tokio::test]
@@ -3036,6 +3137,150 @@ mod tests {
         assert!(acquire().is_ok());
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exit_monitor_releases_lock_after_cleanup_times_out() {
+        use std::{
+            os::unix::fs::{DirBuilderExt, MetadataExt},
+            process::Stdio,
+        };
+
+        use command_group::AsyncCommandGroup;
+        use executors::executors::SpawnedChild;
+        use utils::claude_transcript_restore::{ConversationLock, RestoreError};
+
+        let fixture =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).unwrap();
+        let root = fixture.path();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("projects"))
+            .unwrap();
+        let uid = std::fs::metadata(root).unwrap().uid();
+        let acquire = || {
+            ConversationLock::acquire(
+                root,
+                Some(root),
+                root,
+                "11111111-1111-4111-8111-111111111111",
+                uid,
+            )
+        };
+        let lock = acquire().unwrap();
+        let mut leader = tokio::process::Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .group_spawn()
+            .unwrap();
+        let group = leader.id().unwrap() as i32;
+        let mut member = tokio::process::Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(group)
+            .spawn()
+            .unwrap();
+        drop(leader.inner().stdin.take());
+        assert!(leader.inner().wait().await.unwrap().success());
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::run_migrations_for_tests(&pool).await.unwrap();
+        let service = test_container(DBService { pool }, GitService::new());
+        let pool = &service.db.pool;
+        let workspace = Workspace::create(
+            pool,
+            &CreateWorkspace {
+                branch: "main".into(),
+                name: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        let session = Session::create(
+            pool,
+            &CreateSession {
+                executor: None,
+                name: None,
+            },
+            Uuid::new_v4(),
+            workspace.id,
+        )
+        .await
+        .unwrap();
+        let process = ExecutionProcess::create(
+            pool,
+            &CreateExecutionProcess {
+                session_id: session.id,
+                executor_action: ExecutorAction::new(
+                    ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
+                        prompt: "fixture".into(),
+                        executor_config: ExecutorConfig::new(BaseCodingAgent::ClaudeCode),
+                        working_dir: None,
+                    }),
+                    None,
+                ),
+                run_reason: ExecutionProcessRunReason::CodingAgent,
+            },
+            Uuid::new_v4(),
+            &[],
+        )
+        .await
+        .unwrap();
+        let id = process.id;
+        let store = Arc::new(MsgStore::new());
+        let mut logs = store.get_receiver();
+        service.msg_stores.write().await.insert(id, store);
+        let mut spawned = SpawnedChild::from(leader);
+        spawned.claude_lock = Some(lock);
+        service
+            .add_child_to_store(
+                id,
+                TrackedChild {
+                    spawned,
+                    reaped: false,
+                    reaped_group: Some(group),
+                },
+            )
+            .await;
+        let monitor = service.spawn_exit_monitor(&id, None, None);
+
+        let failure = tokio::time::timeout(Duration::from_secs(5), logs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(failure, LogMsg::Stderr(message) if message.contains("process group still exists after leader reap"))
+        );
+        assert_eq!(
+            ExecutionProcess::find_by_id(pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ExecutionProcessStatus::Failed
+        );
+        assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));
+        drop(member.stdin.take());
+        assert!(member.wait().await.unwrap().success());
+        tokio::time::timeout(Duration::from_secs(5), monitor)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(acquire().is_ok());
+        assert_eq!(
+            ExecutionProcess::find_by_id(pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ExecutionProcessStatus::Failed
+        );
+    }
+
     #[tokio::test]
     async fn local_destructive_retry_classifies_post_reset_spawn_failure() {
         let pool = SqlitePoolOptions::new()
@@ -3184,29 +3429,7 @@ mod tests {
         .await
         .unwrap();
 
-        let config = Arc::new(RwLock::new(Config::default()));
-        let notification_service = NotificationService::new(config.clone());
-        let service = LocalContainerService {
-            db: db.clone(),
-            workspace_manager: WorkspaceManager::new(db.clone()),
-            child_store: Arc::new(RwLock::new(HashMap::new())),
-            cancellation_tokens: Arc::new(RwLock::new(HashMap::new())),
-            pending_starts: Default::default(),
-            #[cfg(all(debug_assertions, target_os = "linux"))]
-            fixture_spawn_observer: Default::default(),
-            msg_stores: Arc::new(RwLock::new(HashMap::new())),
-            db_stream_handles: Arc::new(RwLock::new(HashMap::new())),
-            exit_monitor_handles: Arc::new(RwLock::new(HashMap::new())),
-            workspace_touch_times: Arc::new(RwLock::new(HashMap::new())),
-            config,
-            git,
-            file_service: FileService::new(db.pool.clone()).unwrap(),
-            analytics: None,
-            approvals: Approvals::new(),
-            cli_collab: Arc::new(OnceLock::new()),
-            notification_service,
-            remote_client: None,
-        };
+        let service = test_container(db.clone(), git);
         let mut missing_profile = ExecutorConfig::new(BaseCodingAgent::ClaudeCode);
         missing_profile.variant = Some("__MISSING_RETRY_CALL_SITE_TEST_PROFILE".to_string());
         let retry = RetryDispatchContext {

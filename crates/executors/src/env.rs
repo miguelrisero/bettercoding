@@ -1,9 +1,10 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use git::GitService;
-use tokio::process::Command;
+use tokio::{process::Command, sync::watch};
+use workspace_utils::command_ext::GroupSpawnNoWindowExt;
 
-use crate::command::CmdOverrides;
+use crate::{command::CmdOverrides, executors::ExecutorError};
 
 /// Repository context for executor operations
 #[derive(Debug, Clone, Default)]
@@ -84,6 +85,7 @@ pub struct ExecutionEnv {
     #[cfg(target_os = "linux")]
     pub(crate) claude_inventory_hint: Option<PathBuf>,
     pub(crate) start_cancel: Option<crate::executors::CancellationToken>,
+    spawn_notice: Option<watch::Sender<bool>>,
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) stall_claude_launch: bool,
     pub repo_context: RepoContext,
@@ -105,6 +107,7 @@ impl ExecutionEnv {
             #[cfg(target_os = "linux")]
             claude_inventory_hint: None,
             start_cancel: None,
+            spawn_notice: None,
             #[cfg(all(test, target_os = "linux"))]
             stall_claude_launch: false,
             repo_context,
@@ -122,6 +125,22 @@ impl ExecutionEnv {
             return Err(crate::executors::ExecutorError::StartCancelled);
         }
         Ok(())
+    }
+
+    pub fn set_spawn_notice(&mut self, notice: watch::Sender<bool>) {
+        self.spawn_notice = Some(notice);
+    }
+
+    pub(crate) fn spawn_group(
+        &self,
+        command: &mut Command,
+    ) -> Result<command_group::AsyncGroupChild, ExecutorError> {
+        self.check_start_cancel()?;
+        let child = command.group_spawn_no_window()?;
+        if let Some(notice) = &self.spawn_notice {
+            notice.send_replace(true);
+        }
+        Ok(child)
     }
 
     /// Insert an environment variable

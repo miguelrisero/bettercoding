@@ -10,9 +10,11 @@ use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
 
 use command_group::AsyncGroupChild;
 use tokio::io::AsyncWrite;
-use workspace_utils::command_ext::GroupSpawnNoWindowExt;
 
-use crate::executors::{ExecutorError, SpawnedChild};
+use crate::{
+    env::ExecutionEnv,
+    executors::{ExecutorError, SpawnedChild},
+};
 
 /// Create a fresh stdout pipe for the child process and return an async writer
 /// that writes directly to the child's new stdout.
@@ -40,8 +42,9 @@ pub(crate) fn allocate_stdout_pipe()
 }
 
 /// Create a helper child process to be used only for stdout duplication.
-pub fn spawn_local_output_process()
--> Result<(SpawnedChild, impl AsyncWrite + Send + Unpin), ExecutorError> {
+pub(crate) fn spawn_local_output_process(
+    env: &ExecutionEnv,
+) -> Result<(SpawnedChild, impl AsyncWrite + Send + Unpin), ExecutorError> {
     let (pipe_reader, pipe_writer) = os_pipe::pipe().map_err(|e| {
         ExecutorError::Io(std::io::Error::other(format!(
             "Failed to create stdout pipe: {e}"
@@ -75,7 +78,7 @@ pub fn spawn_local_output_process()
 
     cmd.kill_on_drop(true);
 
-    let mut child = cmd.group_spawn_no_window()?;
+    let mut child = env.spawn_group(&mut cmd)?;
 
     // Replace stdout with our pipe
     child.inner().stdout = Some(wrap_fd_as_child_stdout(pipe_reader)?);

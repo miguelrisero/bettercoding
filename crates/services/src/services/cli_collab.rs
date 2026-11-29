@@ -27,7 +27,7 @@ use db::{
 use executors::profile::ExecutorConfig;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 use uuid::Uuid;
@@ -177,6 +177,7 @@ pub trait CliExecutorDispatcher: Send + Sync {
         retry: Option<&RetryDispatchContext>,
     ) -> AnyhowResult<ExecutionProcess>;
 
+    /// Report a successful child spawn before doing any further startup work.
     async fn dispatch_cancellable(
         &self,
         session: &Session,
@@ -184,6 +185,7 @@ pub trait CliExecutorDispatcher: Send + Sync {
         executor_config: &ExecutorConfig,
         retry: Option<&RetryDispatchContext>,
         _cancel: CancellationToken,
+        _spawned: watch::Sender<bool>,
     ) -> AnyhowResult<ExecutionProcess> {
         self.dispatch(session, prompt, executor_config, retry).await
     }
@@ -253,6 +255,8 @@ pub enum CliCollabError {
     ExecutorClaimLost(Uuid),
     #[error("executor dispatch task failed: {0}")]
     DispatchTask(#[from] tokio::task::JoinError),
+    #[error("executor startup failed after spawn: {0}")]
+    ExecutorStartupAfterSpawn(#[source] anyhow::Error),
     #[error("queued message {0} lost its CLI paste claim")]
     PasteClaimLost(Uuid),
     #[error("CLI transport failed for workspace {workspace_id}: {source}")]
@@ -1016,21 +1020,50 @@ impl CliCollabService {
             None
         };
 
-        let dispatched = if cancel.is_cancelled() {
-            Err(super::container::ContainerError::from(
+        let (spawn_notice, mut spawned) = watch::channel(false);
+        let dispatch = self.dispatcher.dispatch_cancellable(
+            session,
+            prompt,
+            executor_config,
+            dispatch_context,
+            cancel.clone(),
+            spawn_notice.clone(),
+        );
+        tokio::pin!(dispatch);
+        let early_result = if cancel.is_cancelled() {
+            Some(Err(super::container::ContainerError::from(
                 executors::executors::ExecutorError::StartCancelled,
             )
-            .into())
+            .into()))
         } else {
-            self.dispatcher
-                .dispatch_cancellable(
-                    session,
-                    prompt,
-                    executor_config,
-                    dispatch_context,
-                    cancel.clone(),
-                )
-                .await
+            tokio::select! {
+                biased;
+                _ = spawned.changed() => None,
+                result = &mut dispatch => Some(result),
+            }
+        };
+        let did_spawn = *spawned.borrow();
+        // shortcut: a cancel between spawn and the first prompt write loses that prompt, upgrade with a delivery-uncertain state
+        let settlement = if let Some(row) = &claimed
+            && (did_spawn || early_result.as_ref().is_some_and(Result::is_ok))
+        {
+            match SessionQueuedMessage::mark_consumed(
+                &self.db.pool,
+                row.id,
+                &self.executor_claim_owner,
+            )
+            .await
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(CliCollabError::ExecutorClaimLost(row.id)),
+                Err(error) => Err(error.into()),
+            }
+        } else {
+            Ok(())
+        };
+        let dispatched = match early_result {
+            Some(result) => result,
+            None => dispatch.await,
         };
         if let Err(error) = WorkspaceSpawnReservation::release(
             &self.db.pool,
@@ -1042,20 +1075,10 @@ impl CliCollabService {
             tracing::warn!(?error, workspace_id = %session.workspace_id, "failed to release executor spawn reservation");
         }
 
+        settlement?;
         match dispatched {
-            Ok(execution_process) => {
-                if let Some(row) = claimed
-                    && !SessionQueuedMessage::mark_consumed(
-                        &self.db.pool,
-                        row.id,
-                        &self.executor_claim_owner,
-                    )
-                    .await?
-                {
-                    return Err(CliCollabError::ExecutorClaimLost(row.id));
-                }
-                Ok(DispatchOutcome::Started { execution_process })
-            }
+            Ok(execution_process) => Ok(DispatchOutcome::Started { execution_process }),
+            Err(error) if did_spawn => Err(CliCollabError::ExecutorStartupAfterSpawn(error)),
             Err(error) => {
                 tracing::warn!(?error, session_id = %session.id, "executor dispatch failed; preserving prompt in queue");
                 let destructive_reset_applied = error
@@ -2768,6 +2791,83 @@ mod tests {
         assert_eq!(
             held.failure_reason.as_deref(),
             Some(ABNORMAL_EXECUTOR_QUEUE_HOLD)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_consumes_the_claim_at_spawn() {
+        struct CancelAfterSpawn {
+            settled: CancellationToken,
+        }
+
+        #[async_trait]
+        impl CliExecutorDispatcher for CancelAfterSpawn {
+            async fn dispatch(
+                &self,
+                _: &Session,
+                _: &str,
+                _: &ExecutorConfig,
+                _: Option<&RetryDispatchContext>,
+            ) -> AnyhowResult<ExecutionProcess> {
+                unreachable!("dispatch uses the spawn notice")
+            }
+
+            async fn dispatch_cancellable(
+                &self,
+                _: &Session,
+                _: &str,
+                _: &ExecutorConfig,
+                _: Option<&RetryDispatchContext>,
+                cancel: CancellationToken,
+                spawned: watch::Sender<bool>,
+            ) -> AnyhowResult<ExecutionProcess> {
+                spawned.send_replace(true);
+                self.settled.cancelled().await;
+                cancel.cancel();
+                Err(super::super::container::ContainerError::ExecutorError(
+                    executors::executors::ExecutorError::StartCancelled,
+                )
+                .into())
+            }
+        }
+
+        let (db, _, session) = fixture().await;
+        let row = store_message(&db, session.id, "consume at spawn", QueuedMessageSource::Ui).await;
+        let settled = CancellationToken::new();
+        let (service, _) = service_with_components(
+            db.clone(),
+            report(false, Some(false), SidEvidence::Unknown),
+            Arc::new(FakeTransport),
+            Arc::new(CancelAfterSpawn {
+                settled: settled.clone(),
+            }),
+        );
+        let id = session.id;
+        let drain = tokio::spawn(async move { service.drain_session(id).await });
+        let consumption = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stored = SessionQueuedMessage::find_by_id(&db.pool, row.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if stored.state == QueuedMessageState::Consumed {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        settled.cancel();
+        assert!(matches!(
+            drain.await.unwrap(),
+            Err(CliCollabError::ExecutorStartupAfterSpawn(_))
+        ));
+        consumption.expect("the claim must be consumed while startup is still pending");
+        assert!(
+            SessionQueuedMessage::find_active(&db.pool, id)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
