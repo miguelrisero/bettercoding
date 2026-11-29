@@ -296,6 +296,7 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
         "legacy_wrong_cwd",
         "legacy_stale_mcp",
         "legacy_restart_mcp",
+        "legacy_restricted_restart_mcp",
         "slow_restore",
         "expired_restore",
         "stale_permit",
@@ -377,12 +378,38 @@ exec /usr/bin/tmux "$@"
         .await
         .unwrap();
         short_dirs.track(workspace.id);
+        let restricted_mcp = if scenario == "legacy_restricted_restart_mcp" {
+            let port = utils::port_file::read_port_file("bettercoding")
+                .await
+                .unwrap();
+            let entry = json!({
+                "type": "stdio", "command": "/bin/false", "args": ["mcp"],
+                "env": {"BC_BACKEND_URL": format!("http://127.0.0.1:{port}")},
+            });
+            fs::write(
+                root.join("home/.claude.json"),
+                json!({"mcpServers": {
+                    "bettercoding": entry,
+                    "approved": {"type": "stdio", "command": "/bin/false", "args": []},
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            Some(entry)
+        } else {
+            None
+        };
         if scenario.starts_with("legacy_") && scenario != "legacy_all" {
             let policies = root.join("data/cli-mcp");
             fs::create_dir_all(&policies).unwrap();
+            let policy = if restricted_mcp.is_some() {
+                r#"{"allowlist":["bettercoding","approved"],"legacy":true}"#
+            } else {
+                r#"{"allowlist":["approved"]}"#
+            };
             fs::write(
                 policies.join(format!("{}.servers.json", workspace.id)),
-                b"{\"allowlist\":[\"approved\"]}",
+                policy,
             )
             .unwrap();
         }
@@ -712,6 +739,7 @@ exec /usr/bin/tmux "$@"
                 | "legacy_wrong_cwd"
                 | "legacy_stale_mcp"
                 | "legacy_restart_mcp"
+                | "legacy_restricted_restart_mcp"
         ) {
             let saved = db::models::session_handover::SessionHandover::find(pool, operation_id)
                 .await
@@ -737,6 +765,28 @@ exec /usr/bin/tmux "$@"
             spec.session_args = args[..selector].iter().map(|arg| (*arg).into()).collect();
             if scenario == "legacy_wrong_cwd" {
                 launch["cwd"] = json!(root.join("worktrees"));
+            }
+            if let Some(entry) = restricted_mcp {
+                spec.base_args
+                    .retain(|arg| arg != "--dangerously-skip-permissions");
+                let config = spec
+                    .base_args
+                    .windows(2)
+                    .find(|args| args[0] == "--mcp-config")
+                    .unwrap();
+                let mut mcp: Value =
+                    serde_json::from_slice(&fs::read(&config[1]).unwrap()).unwrap();
+                mcp["mcpServers"]["bettercoding"] = entry;
+                fs::write(&config[1], mcp.to_string()).unwrap();
+                let settings = spec
+                    .base_args
+                    .windows(2)
+                    .find(|args| args[0] == "--settings")
+                    .unwrap();
+                let mut restricted: Value =
+                    serde_json::from_slice(&fs::read(&settings[1]).unwrap()).unwrap();
+                restricted["deniedMcpServers"] = json!([{"serverName": "bettercoding"}]);
+                fs::write(&settings[1], restricted.to_string()).unwrap();
             }
             if matches!(scenario, "legacy_stale_mcp" | "legacy_restart_mcp") {
                 let config = spec
@@ -801,6 +851,7 @@ exec /usr/bin/tmux "$@"
                 | "confirmation_cleanup"
                 | "cleanup_write_failure"
                 | "legacy_restart_mcp"
+                | "legacy_restricted_restart_mcp"
                 | "server_exit_before_claude"
                 | "server_exit_after_claude"
         ) {
@@ -1132,7 +1183,11 @@ async fn exercise_permit(
     } else {
         None
     };
-    let before_start = matches!(scenario, "server_exit_before_claude" | "legacy_restart_mcp");
+    let restart_mcp = matches!(
+        scenario,
+        "legacy_restart_mcp" | "legacy_restricted_restart_mcp"
+    );
+    let before_start = scenario == "server_exit_before_claude" || restart_mcp;
     let separate = before_start || scenario == "server_exit_after_claude";
     let mut server = if separate {
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
@@ -1276,7 +1331,7 @@ async fn exercise_permit(
             assert_eq!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
             fs::remove_file(before_gate).unwrap();
         }
-        let retry_listener = if scenario == "legacy_restart_mcp" {
+        let retry_listener = if restart_mcp {
             let previous_port = utils::port_file::read_port_file("bettercoding")
                 .await
                 .unwrap();
@@ -1306,13 +1361,33 @@ async fn exercise_permit(
                 .find(|args| args[0] == "--mcp-config")
                 .unwrap()[1];
             let config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-            let entry = &config["mcpServers"]["bettercoding"];
-            let retry_port = listener.local_addr().unwrap().port();
-            assert_eq!(
-                entry["env"]["BC_BACKEND_URL"],
-                json!(format!("http://127.0.0.1:{retry_port}"))
-            );
-            assert_eq!(entry["command"], json!(std::env::current_exe().unwrap()));
+            if scenario == "legacy_restricted_restart_mcp" {
+                assert!(!args.contains(&"--dangerously-skip-permissions"));
+                assert!(args.contains(&"--strict-mcp-config"));
+                let path = args
+                    .windows(2)
+                    .find(|args| args[0] == "--settings")
+                    .unwrap()[1];
+                let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(
+                    settings["deniedMcpServers"],
+                    json!([{"serverName": "bettercoding"}])
+                );
+                let servers = config["mcpServers"].as_object().unwrap();
+                assert!(!servers.contains_key("bettercoding"));
+                assert_eq!(
+                    servers.get("approved"),
+                    Some(&json!({"type": "stdio", "command": "/bin/false", "args": []}))
+                );
+            } else {
+                let entry = &config["mcpServers"]["bettercoding"];
+                let retry_port = listener.local_addr().unwrap().port();
+                assert_eq!(
+                    entry["env"]["BC_BACKEND_URL"],
+                    json!(format!("http://127.0.0.1:{retry_port}"))
+                );
+                assert_eq!(entry["command"], json!(std::env::current_exe().unwrap()));
+            }
         }
         return;
     }

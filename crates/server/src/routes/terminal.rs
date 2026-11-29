@@ -778,6 +778,7 @@ pub(crate) async fn refresh_handover_launch_config(
                 return Err(refused());
             }
         }
+        let removed = !unrestricted && saved.remove(MCP_SERVER_NAME).is_some();
         if supplement {
             let (exe, url) = mcp_server_launch().await.ok_or_else(|| {
                 ApiError::BadGateway(
@@ -795,7 +796,7 @@ pub(crate) async fn refresh_handover_launch_config(
         if legacy {
             config = serde_json::json!({"mcpServers": saved});
         }
-        if legacy || supplement {
+        if legacy || supplement || removed {
             let path = utils::assets::asset_dir()
                 .join("cli-mcp")
                 .join(format!("{workspace_id}.{}.json", Uuid::new_v4()));
