@@ -171,29 +171,6 @@ impl TrackedChild {
 
 type ChildStore = RwLock<HashMap<Uuid, Arc<RwLock<TrackedChild>>>>;
 
-async fn cleanup_failed_start(
-    child_store: &ChildStore,
-    id: Uuid,
-    mut tracked: TrackedChild,
-    start: ContainerError,
-) -> ContainerError {
-    if tracked.is_guarded() {
-        if let Err(cleanup) = tracked.reap_guarded().await {
-            child_store
-                .write()
-                .await
-                .insert(id, Arc::new(RwLock::new(tracked)));
-            return ContainerError::GuardedStartCleanupFailed {
-                start: Box::new(start),
-                cleanup,
-            };
-        }
-    } else if let Err(error) = command::kill_process_group(&mut tracked.spawned.child).await {
-        return error;
-    }
-    start
-}
-
 async fn expired_workspace_safe_to_delete<F>(
     workspace_id: Uuid,
     tmux_missing: bool,
@@ -909,6 +886,36 @@ impl LocalContainerService {
         any_committed
     }
 
+    async fn cleanup_failed_start(
+        &self,
+        id: Uuid,
+        mut tracked: TrackedChild,
+        start: ContainerError,
+        startup: Option<PendingStart>,
+    ) -> ContainerError {
+        #[cfg(not(target_os = "linux"))]
+        let _ = startup;
+        if tracked.is_guarded() {
+            if let Err(cleanup) = tracked.reap_guarded().await {
+                #[cfg(target_os = "linux")]
+                let retry = tracked.cleanup_timed_out;
+                self.add_child_to_store(id, tracked).await;
+                #[cfg(target_os = "linux")]
+                if retry {
+                    let monitor = self.spawn_exit_monitor(&id, None, startup);
+                    self.add_exit_monitor_handle(id, monitor).await;
+                }
+                return ContainerError::GuardedStartCleanupFailed {
+                    start: Box::new(start),
+                    cleanup,
+                };
+            }
+        } else if let Err(error) = command::kill_process_group(&mut tracked.spawned.child).await {
+            return error;
+        }
+        start
+    }
+
     /// Spawn a background task that polls the child process for completion and
     /// cleans up the execution entry when it exits.
     fn spawn_exit_monitor(
@@ -1267,7 +1274,7 @@ impl LocalContainerService {
                 if let Some(child_lock) = child_lock {
                     let mut child_handler = child_lock.write().await;
                     #[cfg(target_os = "linux")]
-                    let status = if child_handler.reaped {
+                    let status = if child_handler.reaped || child_handler.cleanup_timed_out {
                         Ok(Some(failure_exit_status()))
                     } else if child_handler.is_guarded() {
                         utils::process::process_exit_status(&child_handler.spawned.child)
@@ -2295,19 +2302,15 @@ impl ContainerService for LocalContainerService {
             cleanup_timed_out: false,
         };
         if let Some(error) = stdio_error {
-            return Err(cleanup_failed_start(
-                &self.child_store,
-                id,
-                tracked,
-                ContainerError::Io(error),
-            )
-            .await);
+            return Err(self
+                .cleanup_failed_start(id, tracked, ContainerError::Io(error), pending)
+                .await);
         }
         let tracking = self
             .track_child_msgs_in_store(execution_process.id, &mut tracked.spawned.child)
             .await;
         if let Err(error) = tracking {
-            return Err(cleanup_failed_start(&self.child_store, id, tracked, error).await);
+            return Err(self.cleanup_failed_start(id, tracked, error, pending).await);
         }
 
         let cancel = tracked.spawned.cancel.take();
@@ -3120,45 +3123,60 @@ mod tests {
         child.inner().wait().await.unwrap();
         let mut spawned = SpawnedChild::from(child);
         spawned.claude_lock = Some(lock);
-        let child_store = RwLock::new(HashMap::new());
+        let pool = SqlitePoolOptions::new()
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        let service = test_container(DBService { pool }, GitService::new());
         let id = Uuid::new_v4();
 
-        let error = cleanup_failed_start(
-            &child_store,
-            id,
-            TrackedChild {
-                spawned,
-                reaped: false,
-                #[cfg(target_os = "linux")]
-                reaped_group: None,
-                #[cfg(target_os = "linux")]
-                cleanup_timed_out: false,
-            },
-            ContainerError::Io(io::Error::other("missing Claude protocol pipe")),
-        )
-        .await;
+        let error = service
+            .cleanup_failed_start(
+                id,
+                TrackedChild {
+                    spawned,
+                    reaped: false,
+                    reaped_group: None,
+                    cleanup_timed_out: false,
+                },
+                ContainerError::Io(io::Error::other("missing Claude protocol pipe")),
+                None,
+            )
+            .await;
         assert!(error.to_string().contains("missing Claude protocol pipe"));
         assert!(error.to_string().contains("process group leader missing"));
-        assert!(child_store.read().await.contains_key(&id));
+        assert!(service.get_child_from_store(&id).await.is_some());
         assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));
-        child_store.write().await.remove(&id);
+        service.remove_child_from_store(&id).await;
         assert!(acquire().is_ok());
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn exit_monitor_releases_lock_after_cleanup_times_out() {
-        assert_lock_release_after_cleanup_timeout(false).await;
+        assert_lock_release_after_cleanup_timeout(CleanupTimeoutPath::Exit).await;
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cancelled_startup_releases_lock_after_stop_times_out() {
-        assert_lock_release_after_cleanup_timeout(true).await;
+        assert_lock_release_after_cleanup_timeout(CleanupTimeoutPath::CancelledStartup).await;
     }
 
     #[cfg(target_os = "linux")]
-    async fn assert_lock_release_after_cleanup_timeout(cancel_startup: bool) {
+    #[tokio::test]
+    async fn failed_start_releases_lock_after_cleanup_times_out() {
+        assert_lock_release_after_cleanup_timeout(CleanupTimeoutPath::FailedStartup).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    enum CleanupTimeoutPath {
+        Exit,
+        CancelledStartup,
+        FailedStartup,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_lock_release_after_cleanup_timeout(path: CleanupTimeoutPath) {
         use std::{
             os::unix::fs::{DirBuilderExt, MetadataExt},
             process::Stdio,
@@ -3255,24 +3273,39 @@ mod tests {
         service.msg_stores.write().await.insert(id, store);
         let mut spawned = SpawnedChild::from(leader);
         spawned.claude_lock = Some(lock);
-        service
-            .add_child_to_store(
-                id,
-                TrackedChild {
-                    spawned,
-                    reaped: false,
-                    reaped_group: Some(group),
-                    cleanup_timed_out: false,
-                },
-            )
-            .await;
-        let startup = cancel_startup.then(|| {
-            let startup = PendingStart::default();
-            startup.cancel.cancel();
-            startup.done.cancel();
-            startup
-        });
-        let monitor = service.spawn_exit_monitor(&id, None, startup);
+        let tracked = TrackedChild {
+            spawned,
+            reaped: false,
+            reaped_group: Some(group),
+            cleanup_timed_out: false,
+        };
+        let monitor = match path {
+            CleanupTimeoutPath::FailedStartup => {
+                let error = service
+                    .cleanup_failed_start(
+                        id,
+                        tracked,
+                        ContainerError::Io(io::Error::other("missing Claude protocol pipe")),
+                        None,
+                    )
+                    .await;
+                assert!(matches!(
+                    error,
+                    ContainerError::GuardedStartCleanupFailed { .. }
+                ));
+                service.take_exit_monitor_handle(&id).await.unwrap()
+            }
+            CleanupTimeoutPath::Exit | CleanupTimeoutPath::CancelledStartup => {
+                service.add_child_to_store(id, tracked).await;
+                let startup = matches!(path, CleanupTimeoutPath::CancelledStartup).then(|| {
+                    let startup = PendingStart::default();
+                    startup.cancel.cancel();
+                    startup.done.cancel();
+                    startup
+                });
+                service.spawn_exit_monitor(&id, None, startup)
+            }
+        };
 
         let failure = tokio::time::timeout(Duration::from_secs(5), logs.recv())
             .await

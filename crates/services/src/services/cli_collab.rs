@@ -1161,12 +1161,44 @@ impl CliCollabService {
                 Ok(false) => return Err(CliCollabError::ExecutorClaimLost(id)),
                 Err(error) => {
                     let Some(delay) = delays.next() else {
+                        tracing::warn!(queue_id = %id, %error, "Continuing executor claim settlement in the background");
+                        self.retry_executor_claim_consumption(id);
                         return Err(error.into());
                     };
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
             }
         }
+    }
+
+    fn retry_executor_claim_consumption(&self, id: Uuid) {
+        let db = self.db.clone();
+        let owner = self.executor_claim_owner.clone();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            let mut delay = Duration::from_secs(1);
+            loop {
+                let result = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    result = async {
+                        tokio::time::sleep(delay).await;
+                        SessionQueuedMessage::mark_consumed(&db.pool, id, &owner).await
+                    } => result,
+                };
+                match result {
+                    Ok(true) => return,
+                    Ok(false) => {
+                        tracing::warn!(queue_id = %id, "Executor claim no longer belongs to settlement task");
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::debug!(queue_id = %id, %error, "Executor claim settlement will retry");
+                    }
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        });
     }
 
     fn status_from_row(row: SessionQueuedMessage) -> Result<QueueStatus, CliCollabError> {
@@ -2921,6 +2953,68 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn consume_retry_recovers_after_the_request_budget() {
+        let (db, _, session) = fixture().await;
+        let (service, _) = service_with_components(
+            db.clone(),
+            report(false, Some(false), SidEvidence::Unknown),
+            Arc::new(FakeTransport),
+            Arc::new(NeverDispatcher),
+        );
+        let row = store_message(
+            &db,
+            session.id,
+            "consume after retry",
+            QueuedMessageSource::Ui,
+        )
+        .await;
+        SessionQueuedMessage::claim_for_executor(&db.pool, row.id, &service.executor_claim_owner)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER block_consume BEFORE UPDATE OF state ON session_queued_messages
+             WHEN NEW.state = 'consumed'
+             BEGIN SELECT RAISE(ABORT, 'consume unavailable'); END",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            service.consume_executor_claim(row.id).await,
+            Err(CliCollabError::Database(_))
+        ));
+        assert_eq!(
+            SessionQueuedMessage::find_by_id(&db.pool, row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            QueuedMessageState::Pasting
+        );
+        sqlx::query("DROP TRIGGER block_consume")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stored = SessionQueuedMessage::find_by_id(&db.pool, row.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if stored.state == QueuedMessageState::Consumed {
+                    break;
+                }
+                assert_eq!(stored.state, QueuedMessageState::Pasting);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the detached task must consume the original claim");
     }
 
     #[tokio::test]
