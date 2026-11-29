@@ -29,7 +29,7 @@ use executors::{
 };
 use serde::{Deserialize, Serialize};
 use services::services::{
-    cli_collab::{DispatchOutcome, RetryDispatchContext},
+    cli_collab::{CliCollabError, DispatchOutcome, RetryDispatchContext},
     container::ContainerService,
 };
 use ts_rs::TS;
@@ -299,8 +299,18 @@ pub async fn follow_up(
     };
     let outcome = match dispatch {
         Ok(outcome) => outcome,
-        Err(error @ services::services::cli_collab::CliCollabError::ClaudeTranscriptRestore(_)) => {
-            return Err(error.into());
+        Err(error @ CliCollabError::ClaudeTranscriptRestore(_)) => return Err(error.into()),
+        Err(CliCollabError::ExecutorStartupAfterSpawn {
+            execution_id,
+            source,
+        }) => {
+            tracing::warn!(?source, %execution_id, session_id = %session.id, "follow-up dispatch failed after spawn");
+            return Ok((
+                StatusCode::CONFLICT,
+                ResponseJson(ApiResponse::error(&format!(
+                    "Execution {execution_id} started. The executor may have received the prompt before it stopped."
+                ))),
+            ));
         }
         Err(error) => {
             tracing::warn!(?error, session_id = %session.id, "follow-up dispatch gate failed closed");

@@ -44,7 +44,7 @@ pub(crate) fn allocate_stdout_pipe()
 /// Create a helper child process to be used only for stdout duplication.
 pub(crate) fn spawn_local_output_process(
     env: &ExecutionEnv,
-) -> Result<(SpawnedChild, impl AsyncWrite + Send + Unpin), ExecutorError> {
+) -> Result<(SpawnedChild, impl AsyncWrite + Send + Unpin + use<>), ExecutorError> {
     let (pipe_reader, pipe_writer) = os_pipe::pipe().map_err(|e| {
         ExecutorError::Io(std::io::Error::other(format!(
             "Failed to create stdout pipe: {e}"

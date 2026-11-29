@@ -185,7 +185,7 @@ pub trait CliExecutorDispatcher: Send + Sync {
         executor_config: &ExecutorConfig,
         retry: Option<&RetryDispatchContext>,
         _cancel: CancellationToken,
-        _spawned: watch::Sender<bool>,
+        _spawned: watch::Sender<Option<Uuid>>,
     ) -> AnyhowResult<ExecutionProcess> {
         self.dispatch(session, prompt, executor_config, retry).await
     }
@@ -255,8 +255,12 @@ pub enum CliCollabError {
     ExecutorClaimLost(Uuid),
     #[error("executor dispatch task failed: {0}")]
     DispatchTask(#[from] tokio::task::JoinError),
-    #[error("executor startup failed after spawn: {0}")]
-    ExecutorStartupAfterSpawn(#[source] anyhow::Error),
+    #[error("executor {execution_id} startup failed after spawn: {source}")]
+    ExecutorStartupAfterSpawn {
+        execution_id: Uuid,
+        #[source]
+        source: anyhow::Error,
+    },
     #[error("queued message {0} lost its CLI paste claim")]
     PasteClaimLost(Uuid),
     #[error("CLI transport failed for workspace {workspace_id}: {source}")]
@@ -1020,7 +1024,7 @@ impl CliCollabService {
             None
         };
 
-        let (spawn_notice, mut spawned) = watch::channel(false);
+        let (spawn_notice, mut spawned) = watch::channel(None);
         let dispatch = self.dispatcher.dispatch_cancellable(
             session,
             prompt,
@@ -1042,22 +1046,12 @@ impl CliCollabService {
                 result = &mut dispatch => Some(result),
             }
         };
-        let did_spawn = *spawned.borrow();
+        let execution_id = *spawned.borrow();
         // shortcut: a cancel between spawn and the first prompt write loses that prompt, upgrade with a delivery-uncertain state
         let settlement = if let Some(row) = &claimed
-            && (did_spawn || early_result.as_ref().is_some_and(Result::is_ok))
+            && (execution_id.is_some() || early_result.as_ref().is_some_and(Result::is_ok))
         {
-            match SessionQueuedMessage::mark_consumed(
-                &self.db.pool,
-                row.id,
-                &self.executor_claim_owner,
-            )
-            .await
-            {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(CliCollabError::ExecutorClaimLost(row.id)),
-                Err(error) => Err(error.into()),
-            }
+            self.consume_executor_claim(row.id).await
         } else {
             Ok(())
         };
@@ -1075,10 +1069,22 @@ impl CliCollabService {
             tracing::warn!(?error, workspace_id = %session.workspace_id, "failed to release executor spawn reservation");
         }
 
+        if let Some(execution_id) = execution_id {
+            let result = match settlement {
+                Ok(()) => dispatched,
+                Err(error) => Err(error.into()),
+            };
+            return result
+                .map(|execution_process| DispatchOutcome::Started { execution_process })
+                .map_err(|source| CliCollabError::ExecutorStartupAfterSpawn {
+                    execution_id,
+                    source,
+                });
+        }
+
         settlement?;
         match dispatched {
             Ok(execution_process) => Ok(DispatchOutcome::Started { execution_process }),
-            Err(error) if did_spawn => Err(CliCollabError::ExecutorStartupAfterSpawn(error)),
             Err(error) => {
                 tracing::warn!(?error, session_id = %session.id, "executor dispatch failed; preserving prompt in queue");
                 let destructive_reset_applied = error
@@ -1141,6 +1147,24 @@ impl CliCollabService {
                 Ok(DispatchOutcome::Queued {
                     status: self.status(session.id).await?,
                 })
+            }
+        }
+    }
+
+    async fn consume_executor_claim(&self, id: Uuid) -> Result<(), CliCollabError> {
+        let mut delays = [50, 100, 200, 400].into_iter();
+        loop {
+            match SessionQueuedMessage::mark_consumed(&self.db.pool, id, &self.executor_claim_owner)
+                .await
+            {
+                Ok(true) => return Ok(()),
+                Ok(false) => return Err(CliCollabError::ExecutorClaimLost(id)),
+                Err(error) => {
+                    let Some(delay) = delays.next() else {
+                        return Err(error.into());
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
             }
         }
     }
@@ -2795,9 +2819,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_start_consumes_the_claim_at_spawn() {
+    async fn cancelled_start_consumes_the_claim_after_a_transient_write_failure() {
         struct CancelAfterSpawn {
             settled: CancellationToken,
+            execution_id: Uuid,
+            calls: AtomicUsize,
         }
 
         #[async_trait]
@@ -2819,9 +2845,10 @@ mod tests {
                 _: &ExecutorConfig,
                 _: Option<&RetryDispatchContext>,
                 cancel: CancellationToken,
-                spawned: watch::Sender<bool>,
+                spawned: watch::Sender<Option<Uuid>>,
             ) -> AnyhowResult<ExecutionProcess> {
-                spawned.send_replace(true);
+                assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+                spawned.send_replace(Some(self.execution_id));
                 self.settled.cancelled().await;
                 cancel.cancel();
                 Err(super::super::container::ContainerError::ExecutorError(
@@ -2833,13 +2860,32 @@ mod tests {
 
         let (db, _, session) = fixture().await;
         let row = store_message(&db, session.id, "consume at spawn", QueuedMessageSource::Ui).await;
+        sqlx::query("CREATE TABLE consume_failures (id INTEGER PRIMARY KEY)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        // RAISE(FAIL) preserves the insert but aborts the first consume write.
+        sqlx::query(
+            "CREATE TRIGGER fail_first_consume BEFORE UPDATE OF state ON session_queued_messages
+             WHEN NEW.state = 'consumed' AND NOT EXISTS (SELECT 1 FROM consume_failures)
+             BEGIN
+                 INSERT INTO consume_failures VALUES (1);
+                 SELECT RAISE(FAIL, 'transient consume failure');
+             END",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
         let settled = CancellationToken::new();
+        let execution_id = Uuid::new_v4();
         let (service, _) = service_with_components(
             db.clone(),
             report(false, Some(false), SidEvidence::Unknown),
             Arc::new(FakeTransport),
             Arc::new(CancelAfterSpawn {
                 settled: settled.clone(),
+                execution_id,
+                calls: AtomicUsize::new(0),
             }),
         );
         let id = session.id;
@@ -2860,9 +2906,15 @@ mod tests {
         settled.cancel();
         assert!(matches!(
             drain.await.unwrap(),
-            Err(CliCollabError::ExecutorStartupAfterSpawn(_))
+            Err(CliCollabError::ExecutorStartupAfterSpawn { execution_id: actual, .. })
+                if actual == execution_id
         ));
         consumption.expect("the claim must be consumed while startup is still pending");
+        let failures: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM consume_failures")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(failures, 1);
         assert!(
             SessionQueuedMessage::find_active(&db.pool, id)
                 .await

@@ -85,7 +85,7 @@ pub struct ExecutionEnv {
     #[cfg(target_os = "linux")]
     pub(crate) claude_inventory_hint: Option<PathBuf>,
     pub(crate) start_cancel: Option<crate::executors::CancellationToken>,
-    spawn_notice: Option<watch::Sender<bool>>,
+    spawn_notice: Option<(uuid::Uuid, watch::Sender<Option<uuid::Uuid>>)>,
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) stall_claude_launch: bool,
     pub repo_context: RepoContext,
@@ -127,8 +127,8 @@ impl ExecutionEnv {
         Ok(())
     }
 
-    pub fn set_spawn_notice(&mut self, notice: watch::Sender<bool>) {
-        self.spawn_notice = Some(notice);
+    pub fn set_spawn_notice(&mut self, id: uuid::Uuid, notice: watch::Sender<Option<uuid::Uuid>>) {
+        self.spawn_notice = Some((id, notice));
     }
 
     pub(crate) fn spawn_group(
@@ -137,8 +137,8 @@ impl ExecutionEnv {
     ) -> Result<command_group::AsyncGroupChild, ExecutorError> {
         self.check_start_cancel()?;
         let child = command.group_spawn_no_window()?;
-        if let Some(notice) = &self.spawn_notice {
-            notice.send_replace(true);
+        if let Some((id, notice)) = &self.spawn_notice {
+            notice.send_replace(Some(*id));
         }
         Ok(child)
     }
