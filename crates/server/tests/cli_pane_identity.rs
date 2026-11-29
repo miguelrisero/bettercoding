@@ -928,10 +928,12 @@ IFS= read -r release < .headless-gate
     )
     .await;
     codex_registration_failure_closes_pane(&app, pool, root, &dirs).await;
-    queued_resume_preserves_control(&app, &deployment, root, &dirs, &socket.0).await;
     #[cfg(debug_assertions)]
-    headless_finish_dispatches_same_conversation(&deployment, root, &dirs).await;
-    tracking_failure_reaps_headless_child(&deployment, root, &dirs).await;
+    {
+        queued_resume_preserves_control(&app, &deployment, root, &dirs, &socket.0).await;
+        headless_finish_dispatches_same_conversation(&deployment, root, &dirs).await;
+        tracking_failure_reaps_headless_child(&deployment, root, &dirs).await;
+    }
     for mode in ["corrupt", "stop", "early-stop", "drop-launch"] {
         corrupt_headless_resume_preserves_queue(&app, &deployment, root, &dirs, mode).await;
     }
@@ -1206,10 +1208,33 @@ async fn corrupt_headless_resume_preserves_queue(
     )
     .await
     .unwrap();
+    let claimed = if mode == "drop-launch" {
+        use db::models::session_queued_message::QueuedMessageSource;
+
+        SessionQueuedMessage::store(
+            pool,
+            binding.session_id,
+            "keep this prompt",
+            Some(&serde_json::to_string(&executor_config).unwrap()),
+            QueuedMessageSource::Ui,
+            false,
+        )
+        .await
+        .unwrap();
+        Some(
+            SessionQueuedMessage::find_active(pool, binding.session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+        )
+    } else {
+        None
+    };
     let request = Request::post(format!("/api/sessions/{}/follow-up", binding.session_id))
         .header("content-type", "application/json")
         .body(Body::from(
-            serde_json::json!({"prompt": "keep this prompt", "executor_config": executor_config})
+            serde_json::json!({"prompt": "keep this prompt", "executor_config": executor_config, "replace": claimed.is_some()})
                 .to_string(),
         ))
         .unwrap();
@@ -1262,9 +1287,37 @@ async fn corrupt_headless_resume_preserves_queue(
         .await
         .unwrap();
         assert_eq!(current.status, ExecutionProcessStatus::Running);
-        if mode == "drop-launch" {
+        if let Some(id) = claimed {
+            use db::models::session_queued_message::{
+                ABNORMAL_EXECUTOR_QUEUE_HOLD, QueuedMessageState,
+            };
+
+            let row = SessionQueuedMessage::find_by_id(pool, id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, QueuedMessageState::Pasting);
             response.abort();
             assert!(response.await.unwrap_err().is_cancelled());
+            let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let row = SessionQueuedMessage::find_by_id(pool, id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if row.state == QueuedMessageState::Queued {
+                        break row;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the dropped request must settle its own claim");
+            assert_eq!(row.prompt, "keep this prompt");
+            assert_eq!(
+                row.failure_reason.as_deref(),
+                Some(ABNORMAL_EXECUTOR_QUEUE_HOLD)
+            );
             container
                 .stop_execution(&current, ExecutionProcessStatus::Killed)
                 .await
@@ -1367,6 +1420,7 @@ async fn corrupt_headless_resume_preserves_queue(
     .unwrap();
 }
 
+#[cfg(debug_assertions)]
 async fn tracking_failure_reaps_headless_child(
     deployment: &LocalDeployment,
     root: &Path,
@@ -1474,11 +1528,13 @@ async fn tracking_failure_reaps_headless_child(
 static FIXTURE_HEADLESS_SPAWNS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Vec<String>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+#[cfg(debug_assertions)]
 struct FixtureHeadlessChild {
     gate: PathBuf,
     cwd: PathBuf,
 }
 
+#[cfg(debug_assertions)]
 fn fixture_identity(stat: &str) -> Option<(u32, u32, &str)> {
     let (name, tail) = stat.rsplit_once(')')?;
     let pid = name.split_whitespace().next()?.parse().ok()?;
@@ -1487,16 +1543,14 @@ fn fixture_identity(stat: &str) -> Option<(u32, u32, &str)> {
     Some((pid, group, fields.nth(16)?))
 }
 
+#[cfg(debug_assertions)]
 impl Drop for FixtureHeadlessChild {
     fn drop(&mut self) {
-        #[cfg(debug_assertions)]
         let mut records = FIXTURE_HEADLESS_SPAWNS
             .lock()
             .unwrap()
             .remove(&self.cwd)
             .unwrap_or_default();
-        #[cfg(not(debug_assertions))]
-        let mut records = Vec::new();
         records.push(fs::read_to_string(self.cwd.join(".headless-descendant")).unwrap_or_default());
         let groups: Vec<_> = records
             .iter()
@@ -1547,6 +1601,7 @@ impl Drop for FixtureHeadlessChild {
     }
 }
 
+#[cfg(debug_assertions)]
 async fn queued_resume_preserves_control(
     app: &axum::Router,
     deployment: &LocalDeployment,
@@ -3359,6 +3414,7 @@ async fn launcher_exit_keeps_native_lock(
     local_deployment::pty::kill_cli_tmux_session(workspace, "test:launcher_exit").await;
 }
 
+#[cfg(debug_assertions)]
 fn fixture_process_live(pid: u32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()

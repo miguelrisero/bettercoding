@@ -99,6 +99,8 @@ struct PendingClaudeStart {
 struct TrackedChild {
     spawned: executors::executors::SpawnedChild,
     reaped: bool,
+    #[cfg(target_os = "linux")]
+    reaped_group: Option<i32>,
 }
 
 impl TrackedChild {
@@ -113,7 +115,11 @@ impl TrackedChild {
     async fn reap_guarded(&mut self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if self.spawned.claude_lock.is_some() {
-            utils::process::reap_guarded_process_group(&mut self.spawned.child).await?;
+            utils::process::reap_guarded_process_group(
+                &mut self.spawned.child,
+                &mut self.reaped_group,
+            )
+            .await?;
             self.reaped = true;
             drop(self.spawned.claude_lock.take());
         }
@@ -1558,6 +1564,53 @@ impl LocalContainerService {
         Ok(())
     }
 
+    async fn start_execution_cancellable(
+        &self,
+        workspace: &Workspace,
+        session: &Session,
+        executor_action: &ExecutorAction,
+        run_reason: &ExecutionProcessRunReason,
+        cancel: CancellationToken,
+    ) -> Result<ExecutionProcess, ContainerError> {
+        let id = Uuid::new_v4();
+        #[cfg(target_os = "linux")]
+        if executor_action.claude_resume_id().is_some() {
+            let pending = PendingClaudeStart {
+                cancel: cancel.child_token(),
+                done: CancellationToken::new(),
+            };
+            self.pending_claude
+                .write()
+                .await
+                .insert(id, pending.clone());
+            let cancel_on_drop = pending.cancel.clone().drop_guard();
+            let container = self.clone();
+            let (workspace, session, action, reason) = (
+                workspace.clone(),
+                session.clone(),
+                executor_action.clone(),
+                run_reason.clone(),
+            );
+            let result = tokio::spawn(async move {
+                let _done = pending.done.drop_guard();
+                let result = container
+                    .start_execution_with_id(&workspace, &session, &action, &reason, id)
+                    .await;
+                container.pending_claude.write().await.remove(&id);
+                result
+            })
+            .await
+            .map_err(|error| ContainerError::Other(error.into()))?;
+            cancel_on_drop.disarm();
+            return result;
+        }
+        if cancel.is_cancelled() {
+            return Err(executors::executors::ExecutorError::ClaudeResumeCancelled.into());
+        }
+        self.start_execution_with_id(workspace, session, executor_action, run_reason, id)
+            .await
+    }
+
     /// Start a follow-up execution from a queued message
     async fn start_queued_follow_up(
         &self,
@@ -1565,6 +1618,7 @@ impl LocalContainerService {
         session: &Session,
         queued_data: &DraftFollowUpData,
         reset_to_message_id: Option<String>,
+        cancel: CancellationToken,
     ) -> Result<ExecutionProcess, ContainerError> {
         let executor_profile_id = queued_data.executor_config.profile_id();
 
@@ -1613,11 +1667,12 @@ impl LocalContainerService {
 
         let action = ExecutorAction::new(action_type, cleanup_action.map(Box::new));
 
-        self.start_execution(
+        self.start_execution_cancellable(
             workspace,
             session,
             &action,
             &ExecutionProcessRunReason::CodingAgent,
+            cancel,
         )
         .await
     }
@@ -1632,6 +1687,24 @@ impl CliExecutorDispatcher for LocalContainerService {
         executor_config: &executors::profile::ExecutorConfig,
         retry: Option<&RetryDispatchContext>,
     ) -> anyhow::Result<ExecutionProcess> {
+        self.dispatch_cancellable(
+            session,
+            prompt,
+            executor_config,
+            retry,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn dispatch_cancellable(
+        &self,
+        session: &Session,
+        prompt: &str,
+        executor_config: &executors::profile::ExecutorConfig,
+        retry: Option<&RetryDispatchContext>,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<ExecutionProcess> {
         let workspace = Workspace::find_by_id(&self.db.pool, session.workspace_id)
             .await?
             .ok_or_else(|| anyhow!("workspace {} not found", session.workspace_id))?;
@@ -1639,6 +1712,12 @@ impl CliExecutorDispatcher for LocalContainerService {
             message: prompt.to_string(),
             executor_config: executor_config.clone(),
         };
+        if cancel.is_cancelled() {
+            return Err(ContainerError::from(
+                executors::executors::ExecutorError::ClaudeResumeCancelled,
+            )
+            .into());
+        }
         let destructive_reset_completed = if let Some(retry) = retry {
             self.reset_session_to_process(
                 session.id,
@@ -1657,6 +1736,7 @@ impl CliExecutorDispatcher for LocalContainerService {
                 session,
                 &data,
                 retry.and_then(|retry| retry.reset_to_message_id.clone()),
+                cancel,
             )
             .await
         {
@@ -1902,39 +1982,14 @@ impl ContainerService for LocalContainerService {
         executor_action: &ExecutorAction,
         run_reason: &ExecutionProcessRunReason,
     ) -> Result<ExecutionProcess, ContainerError> {
-        let id = Uuid::new_v4();
-        #[cfg(target_os = "linux")]
-        if executor_action.claude_resume_id().is_some() {
-            let pending = PendingClaudeStart::default();
-            self.pending_claude
-                .write()
-                .await
-                .insert(id, pending.clone());
-            let cancel_on_drop = pending.cancel.clone().drop_guard();
-            let container = self.clone();
-            let (workspace, session, action, reason) = (
-                workspace.clone(),
-                session.clone(),
-                executor_action.clone(),
-                run_reason.clone(),
-            );
-            let task = tokio::spawn(async move {
-                // This task owns the full launch, including the blocking restore join.
-                let _done = pending.done.drop_guard();
-                let result = container
-                    .start_execution_with_id(&workspace, &session, &action, &reason, id)
-                    .await;
-                container.pending_claude.write().await.remove(&id);
-                result
-            });
-            let result = task
-                .await
-                .map_err(|error| ContainerError::Other(error.into()))?;
-            cancel_on_drop.disarm();
-            return result;
-        }
-        self.start_execution_with_id(workspace, session, executor_action, run_reason, id)
-            .await
+        self.start_execution_cancellable(
+            workspace,
+            session,
+            executor_action,
+            run_reason,
+            CancellationToken::new(),
+        )
+        .await
     }
 
     #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -2059,6 +2114,8 @@ impl ContainerService for LocalContainerService {
         let mut tracked = TrackedChild {
             spawned,
             reaped: false,
+            #[cfg(target_os = "linux")]
+            reaped_group: None,
         };
         if let Some(error) = stdio_error {
             return Err(cleanup_failed_start(
@@ -2976,6 +3033,8 @@ mod tests {
             TrackedChild {
                 spawned,
                 reaped: false,
+                #[cfg(target_os = "linux")]
+                reaped_group: None,
             },
             ContainerError::Io(io::Error::other("missing Claude protocol pipe")),
         )

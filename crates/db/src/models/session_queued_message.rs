@@ -200,22 +200,44 @@ impl SessionQueuedMessage {
             }
         }
 
+        Self::insert_with_context(
+            pool,
+            session_id,
+            prompt,
+            executor_config,
+            dispatch_context,
+            source,
+            None,
+        )
+        .await
+    }
+
+    pub async fn insert_with_context(
+        pool: &SqlitePool,
+        session_id: Uuid,
+        prompt: &str,
+        executor_config: Option<&str>,
+        dispatch_context: Option<&str>,
+        source: QueuedMessageSource,
+        failure_reason: Option<&str>,
+    ) -> Result<StoreQueuedMessageResult, sqlx::Error> {
         if let Some(existing) = Self::find_active(pool, session_id).await? {
             return Ok(StoreQueuedMessageResult::Conflict(existing));
         }
 
         let id = Uuid::new_v4();
-        sqlx::query!(
+        sqlx::query(
             r#"INSERT INTO session_queued_messages
-                   (id, session_id, prompt, executor_config, dispatch_context, source, state)
-               VALUES ($1, $2, $3, $4, $5, $6, 'queued')"#,
-            id,
-            session_id,
-            prompt,
-            executor_config,
-            dispatch_context,
-            source
+                   (id, session_id, prompt, executor_config, dispatch_context, source, state, failure_reason)
+               VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7)"#,
         )
+        .bind(id)
+        .bind(session_id)
+        .bind(prompt)
+        .bind(executor_config)
+        .bind(dispatch_context)
+        .bind(source)
+        .bind(failure_reason)
         .execute(pool)
         .await?;
         Self::find_by_id(pool, id)
