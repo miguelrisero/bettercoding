@@ -41,6 +41,7 @@ import {
   inputImageQueue,
   readInputImage,
   readInputImageRequest,
+  readInputOpenUrl,
 } from './inputRichContent';
 import {
   inputEmbeddingDocument,
@@ -905,26 +906,21 @@ function InputBody({
         return;
       }
       if (event.data?.type === 'bc.input.open') {
-        const { valid, inputId, version } = bridge.current;
-        const data = event.data;
-        const destination =
-          valid &&
-          data.protocol === 1 &&
-          data.input_id === inputId &&
-          data.version === version
-            ? inputFileLinkUrl(
-                data.url,
-                workspaceId,
-                host,
-                window.location.origin
-              )
-            : null;
+        const destination = inputFileLinkUrl(
+          readInputOpenUrl(event.data, bridge.current),
+          workspaceId,
+          host,
+          window.location.origin
+        );
         if (!destination) {
           console.debug('Ignored invalid Input file link');
           return;
         }
         // With the noopener feature, even a successful open returns null.
-        const popup = window.open('about:blank', '_blank');
+        const popup =
+          window.document.activeElement === frame.current
+            ? window.open('about:blank', '_blank')
+            : null;
         if (popup) {
           popup.opener = null;
           const link = popup.document.createElement('a');
@@ -1209,7 +1205,10 @@ function InputBody({
         <div className="flex-1 p-base md:p-double space-y-double">
           {!navigated && fileLinkFallback && (
             <a
-              className={`${quietButton} inline-flex min-h-11 items-center underline`}
+              className={cn(
+                quietButton,
+                'inline-flex min-h-11 items-center underline'
+              )}
               href={fileLinkFallback}
               target="_blank"
               rel="noopener noreferrer"

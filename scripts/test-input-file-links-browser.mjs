@@ -78,8 +78,13 @@ const server = createServer((request, response) => {
         <p><a id="leave" href="${contentPath}?again=1">Leave Input</a></p>
         </main><script>${runtime}</script><script>
         addEventListener('message', event => {
-          if (event.source === parent && event.data?.type === 'bc.input.init')
-            document.querySelector('main').dataset.ready = 'true';
+          if (event.source !== parent || event.data?.type !== 'bc.input.init') return;
+          const { protocol, bridge_id, input_id, version } = event.data;
+          document.querySelector('main').dataset.ready = 'true';
+          addEventListener('fixture-open', () => parent.postMessage({
+            type: 'bc.input.open', protocol, bridge_id, input_id, version,
+            url: ${JSON.stringify('https://unused.invalid' + previewPath + '.forged')},
+          }, '*'), { once: true });
         });
         </script>`);
     }
@@ -161,6 +166,24 @@ async function verify(browser, viewport, forceBlock) {
     assert.ok(await report.isVisible());
     assert.equal(await page.getByText(/Page navigated away/).count(), 0);
 
+    if (!forceBlock) {
+      const reply = page.getByRole('textbox', { name: 'Reply' });
+      await use(reply);
+      assert.ok(await reply.evaluate((element) => document.activeElement === element));
+      await page.evaluate(() => {
+        const open = window.open;
+        window.fixtureOpenAttempts = 0;
+        window.open = (...args) => {
+          window.fixtureOpenAttempts++;
+          return open.apply(window, args);
+        };
+      });
+      await report.evaluate(() => window.dispatchEvent(new Event('fixture-open')));
+      await page.locator(`a[href="${destination}.forged"]`).waitFor();
+      assert.equal(await page.evaluate(() => window.fixtureOpenAttempts), 0);
+      assert.equal(context.pages().length, 1);
+    }
+
     // Observe a sandboxed new-tab attempt and an in-frame navigation separately.
     await use(content.locator('#other-tab'));
     await use(content.locator('#leave'));
@@ -182,8 +205,8 @@ try {
       for (const [name, viewport] of cases) {
         const observed = await verify(browser, viewport, false);
         if (engine === chromium) assert.equal(observed, 'direct');
-        const blocked = await verify(browser, viewport, true);
-        console.log(`${engine.name()} ${name}: ${observed}; forced block: ${blocked}`);
+        await verify(browser, viewport, true);
+        console.log(`${engine.name()} ${name}: ${observed}; forced block: fallback`);
       }
     } finally {
       await browser.close();

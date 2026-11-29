@@ -5,8 +5,12 @@
   function openFileLink(event) {
     if (!config?.preview_prefixes?.length || !event.isTrusted) return;
     if (event.button !== (event.type === "auxclick" ? 1 : 0)) return;
-    const href = event.target?.closest?.("a[href]")?.getAttribute("href");
-    if (!href || href.length > 8192 || !/^(https?:\/\/|\/api\/)/i.test(href)) return;
+    const href = event.target
+      ?.closest?.("a[href]")
+      ?.getAttribute("href")
+      ?.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "")
+      .replace(/[\t\n\r]/g, "");
+    if (!href || !/^(https?:\/\/|\/api\/)/i.test(href)) return;
     let url;
     try {
       url = href.startsWith("/") ? new URL(document.baseURI).origin + href : href;

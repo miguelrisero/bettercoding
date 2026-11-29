@@ -106,22 +106,21 @@ async fn forward_ws(
 
 #[allow(clippy::result_large_err)]
 fn upstream_api_uri(original_uri: &Uri) -> Result<Uri, ApiError> {
-    let (_, tail) = original_uri
-        .path()
+    let bad_request = || ApiError::BadRequest("Invalid rewritten relay path".to_string());
+    let path = original_uri.path();
+    let (_, tail) = path
         .strip_prefix("/api/host/")
         .and_then(|path| path.split_once('/'))
-        .ok_or_else(|| ApiError::BadRequest("Invalid rewritten relay path".to_string()))?;
+        .ok_or_else(bad_request)?;
     // The upstream HTTP client normalizes backslashes and dot segments.
-    if original_uri.path().contains('\\')
+    if path.contains('\\')
         || tail.split('/').any(|segment| {
             [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
                 .iter()
                 .any(|dot| segment.eq_ignore_ascii_case(dot))
         })
     {
-        return Err(ApiError::BadRequest(
-            "Invalid rewritten relay path".to_string(),
-        ));
+        return Err(bad_request());
     }
     let mut uri = format!("/api/{tail}");
 
@@ -130,8 +129,7 @@ fn upstream_api_uri(original_uri: &Uri) -> Result<Uri, ApiError> {
         uri.push_str(query);
     }
 
-    uri.parse()
-        .map_err(|_| ApiError::BadRequest("Invalid rewritten relay path".to_string()))
+    uri.parse().map_err(|_| bad_request())
 }
 
 fn relay_http_response(response: ProxiedResponse) -> Response {

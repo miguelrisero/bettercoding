@@ -201,7 +201,7 @@ jobs:
           export INPUT_FILE_LINK_PLAYWRIGHT="$tools/node_modules/playwright/index.mjs"
           export INPUT_FILE_LINK_FIXTURE_DIST="$RUNNER_TEMP/input-file-link-fixture/dist"
           npm install --prefix "$tools" --no-audit --no-fund playwright@1.56.1
-          node "$tools/node_modules/playwright/cli.js" install --with-deps chromium webkit
+          node "$tools/node_modules/playwright/cli.js" install --with-deps --only-shell chromium webkit
           pnpm --dir packages/local-web exec node test-fixtures/input-file-links/build.mjs
           node scripts/test-input-file-links-browser.mjs
 

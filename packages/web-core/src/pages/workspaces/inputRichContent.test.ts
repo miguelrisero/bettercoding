@@ -4,8 +4,10 @@ import { describe, expect, it } from 'vitest';
 import {
   inputFileLinkUrl,
   inputImagePath,
+  inputPreviewPrefixes,
   readInputImage,
   readInputImageRequest,
+  readInputOpenUrl,
   inputImageQueue,
 } from './inputRichContent';
 
@@ -121,71 +123,53 @@ describe('Input image boundary', () => {
 });
 
 describe('Input file link boundary', () => {
-  it.each([
-    [
-      `${origin}${route}folder/a%20b.html`,
-      null,
-      `${origin}${route}folder/a%20b.html`,
-    ],
-    [
-      `https://another.test${route}report.html`,
-      null,
-      `${origin}${route}report.html`,
-    ],
-    [
-      'http://relay.test/api/host/h/workspaces/w/files/preview/report.html',
-      'h',
-      `${origin}/api/host/h/workspaces/w/files/preview/report.html`,
-    ],
-    [
-      `https://another.test${route}report.html`,
-      'h',
-      `${origin}/api/host/h/workspaces/w/files/preview/report.html`,
-    ],
-  ])(
-    'rebuilds %s on the current origin and card host',
-    (source, host, expected) => {
-      expect(inputFileLinkUrl(source, 'w', host, origin)).toBe(expected);
-    }
-  );
-
-  it.each([
-    'https://another.test/api/workspaces/other/files/preview/report.html',
-    'https://relay.test/api/host/other/workspaces/w/files/preview/report.html',
-    `${origin}${route}folder/../report.html`,
-    `${origin}${route}folder/%2e%2e/report.html`,
-    `${origin}${route}a%2fb.html`,
-    `${origin}${route}a%5cb.html`,
-    `https://user:secret@app.test${route}report.html`,
-    `https://@app.test${route}report.html`,
-    `${origin}${route}report.html?x=1`,
-    `${origin}${route}report.html?`,
-    `${origin}${route}report.html#section`,
-    `${origin}${route}report.html#`,
-    `${origin}${route}report\t.html`,
-    `${origin}${route}`,
-    'javascript:void(0)',
-    'data:text/plain,report',
-    `${origin}/api/workspaces/w/files/input-image/a.png`,
-  ])('rejects unsafe file link %s', (source) => {
-    expect(inputFileLinkUrl(source, 'w', 'h', origin)).toBeNull();
+  it('rejects a lone surrogate in both file selectors', () => {
+    expect(
+      inputImagePath('.bettercoding-uploads/\uD800.png', 'w', null, origin)
+    ).toBeNull();
+    expect(
+      inputFileLinkUrl(`${origin}${route}\uD800.png`, 'w', null, origin)
+    ).toBeNull();
   });
 
-  it('bounds the file link length at 8192 characters', () => {
-    const prefix = origin + route;
-    const source = prefix + 'a'.repeat(8192 - prefix.length);
-    expect(inputFileLinkUrl(source, 'w', null, origin)).toBe(source);
-    expect(inputFileLinkUrl(`${source}a`, 'w', null, origin)).toBeNull();
+  it('reads an open URL only from the current bridge', () => {
+    const bridge = { id: 'b', inputId: 'i', version: 1, valid: true, loads: 1 };
+    const data = {
+      type: 'bc.input.open',
+      protocol: 1,
+      bridge_id: 'b',
+      input_id: 'i',
+      version: 1,
+      url: `${origin}${route}report.html`,
+    };
+    expect(readInputOpenUrl(data, bridge)).toBe(data.url);
+    for (const invalid of [
+      { ...data, type: 'bc.input.image.request' },
+      { ...data, protocol: 2 },
+      { ...data, bridge_id: 'old' },
+      { ...data, input_id: 'other' },
+      { ...data, version: 2 },
+      { ...data, url: 1 },
+    ])
+      expect(readInputOpenUrl(invalid, bridge)).toBeNull();
+    expect(readInputOpenUrl(data, { ...bridge, valid: false })).toBeNull();
+  });
+  it('rebuilds a local preview link on the current origin', () => {
+    expect(
+      inputFileLinkUrl(
+        `https://another.test${route}report.html`,
+        'w',
+        null,
+        origin
+      )
+    ).toBe(`${origin}${route}report.html`);
   });
 
-  it.each(['Q1%23draft.html', 'a%3Fb.html', '100%25.html'])(
-    'keeps encoded filename characters in %s',
-    (file) => {
-      expect(
-        inputFileLinkUrl(`https://files.test${route}${file}`, 'w', null, origin)
-      ).toBe(`${origin}${route}${file}`);
-    }
-  );
+  it('rejects a wire URL with an unescaped tab', () => {
+    expect(
+      inputFileLinkUrl(`${origin}${route}report\t.html`, 'w', 'h', origin)
+    ).toBeNull();
+  });
 });
 
 // Execute the exact trusted script appended by the backend. DOM stand-ins keep
@@ -295,36 +279,111 @@ describe('trusted Input rich content runtime', () => {
     ]);
   });
 
-  it.each([
-    [false, `${origin}${route}report.html`],
-    [true, `${origin}/plain.html`],
-    [true, `${origin}/api/workspaces/other/files/preview/report.html`],
-    [true, `${origin}${route}a%2Fb.html`],
-    [true, `${origin}${route}a%5Cb.html`],
-    [true, `${origin}${route}folder/%2e%2e/report.html`],
-    [true, `${origin}${route}folder//report.html`],
-    [true, `${origin}${route}a%00b.html`],
-    [true, `${origin}${route}report.html#`],
-    [true, `${origin}${route}report.html?`],
-  ])(
-    'leaves the default click intact with file links enabled: %s for %s',
-    (enabled, url) => {
+  const relayRoute = '/api/host/h/workspaces/w/files/preview/';
+  const report = `${origin}${route}report.html`;
+  const maxUrl =
+    origin + route + 'a'.repeat(8192 - origin.length - route.length);
+  const links: [href: string, file: string | null, wireUrl?: string][] = [
+    [`${origin}${route}folder/a%20b.html`, 'folder/a%20b.html'],
+    [`https://another.test${route}report.html`, 'report.html'],
+    [`http://relay.test${relayRoute}report.html`, 'report.html'],
+    [`https://files.test${route}Q1%23draft.html`, 'Q1%23draft.html'],
+    [`https://files.test${route}a%3Fb.html`, 'a%3Fb.html'],
+    [`https://files.test${route}100%25.html`, '100%25.html'],
+    [` ${report}`, 'report.html', report],
+    [`\u0000\r\n${origin}${route}re\tport.html `, 'report.html', report],
+    [`${route}report.html`, 'report.html', report],
+    [maxUrl, maxUrl.slice(origin.length + route.length)],
+    [`${maxUrl}a`, null],
+    [
+      'https://another.test/api/workspaces/other/files/preview/report.html',
+      null,
+    ],
+    [
+      'https://relay.test/api/host/other/workspaces/w/files/preview/report.html',
+      null,
+    ],
+    [`${origin}${route}folder/../report.html`, null],
+    [`${origin}${route}folder/%2e%2e/report.html`, null],
+    [`${origin}${route}folder//report.html`, null],
+    [`${origin}${route}a%00b.html`, null],
+    [`${origin}${route}a%2Fb.html`, null],
+    [`${origin}${route}a%5Cb.html`, null],
+    [`${origin}${route}\uD800.png`, null],
+    [`https://user:secret@app.test${route}report.html`, null],
+    [`https://@app.test${route}report.html`, null],
+    [`${report}?x=1`, null],
+    [`${report}?`, null],
+    [`${report}#section`, null],
+    [`${report}#`, null],
+    [`${origin}${route}`, null],
+    ['javascript:void(0)', null],
+    ['data:text/plain,report', null],
+    [`${origin}/plain.html`, null],
+    [`${origin}/api/workspaces/w/files/input-image/a.png`, null],
+  ];
+
+  it.each(links)(
+    'agrees with the parent for URL case %#',
+    (href, file, wireUrl) => {
       const page = runtime([]);
       page.listeners.message({
         source: page.parent,
-        data: { ...page.init, preview_prefixes: enabled ? [route] : [] },
-      });
-      page.listeners.click({
-        isTrusted: true,
-        button: 0,
-        target: { closest: () => ({ getAttribute: () => url }) },
-        preventDefault: () => {
-          throw new Error('Default click must remain intact');
+        data: {
+          ...page.init,
+          preview_prefixes: inputPreviewPrefixes('w', 'h'),
         },
       });
-      expect(page.messages).toHaveLength(0);
+      let prevented = false;
+      page.listeners.click({
+        type: 'click',
+        isTrusted: true,
+        button: 0,
+        target: { closest: () => ({ getAttribute: () => href }) },
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      const url = wireUrl ?? href;
+      const destination = inputFileLinkUrl(url, 'w', 'h', origin);
+      expect(destination).toBe(
+        file === null ? null : origin + relayRoute + file
+      );
+      expect(prevented).toBe(destination !== null);
+      expect(page.messages).toEqual(
+        prevented
+          ? [
+              {
+                type: 'bc.input.open',
+                protocol: 1,
+                bridge_id: 'b',
+                input_id: 'i',
+                version: 1,
+                url,
+              },
+            ]
+          : []
+      );
     }
   );
+
+  it('keeps default navigation without preview prefixes', () => {
+    const page = runtime([]);
+    page.listeners.message({
+      source: page.parent,
+      data: { ...page.init, preview_prefixes: [] },
+    });
+    page.listeners.click({
+      type: 'click',
+      isTrusted: true,
+      button: 0,
+      target: { closest: () => ({ getAttribute: () => report }) },
+      preventDefault: () => {
+        throw new Error('Default click must remain intact');
+      },
+    });
+    expect(page.messages).toHaveLength(0);
+  });
   it('renders HTML and fenced Mermaid blocks while preserving malformed source', async () => {
     const page = runtime([
       'flowchart TD\nA-->B',
