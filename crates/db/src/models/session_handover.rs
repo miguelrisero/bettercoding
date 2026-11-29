@@ -87,9 +87,18 @@ impl SessionHandover {
         pool: &SqlitePool,
         attempt: Uuid,
     ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("UPDATE session_handovers SET launch_json = json_set(launch_json, '$.fallback_attempt.cleanup', 'launch_timeout') WHERE operation_id = ? AND launch_json = ? AND json_extract(launch_json, '$.fallback_attempt.id') = ? AND json_extract(launch_json, '$.fallback_attempt.cleanup') IS NULL AND fallback_started_at IS NOT NULL AND phase IN ('starting', 'awaiting_confirmation')")
-            .bind(self.operation_id).bind(&self.launch_json).bind(attempt.to_string()).execute(pool).await?;
+        let result = sqlx::query("UPDATE session_handovers SET launch_json = json_set(launch_json, '$.fallback_attempt.cleanup', 'recovery_timeout') WHERE operation_id = ? AND launch_json = ? AND json_extract(launch_json, '$.fallback_attempt.id') = ? AND json_extract(launch_json, '$.fallback_attempt.cleanup') IS NULL AND fallback_started_at IS NOT NULL AND fallback_pid IS ? AND fallback_start_time IS ? AND phase IN ('starting', 'awaiting_confirmation')")
+            .bind(self.operation_id).bind(&self.launch_json).bind(attempt.to_string()).bind(self.fallback_pid).bind(&self.fallback_start_time).execute(pool).await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn cancel_consumed_cleanup(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE session_handovers SET launch_json = json_remove(launch_json, '$.fallback_attempt.cleanup') WHERE operation_id = ? AND launch_json = ? AND json_extract(launch_json, '$.fallback_attempt.cleanup') = 'recovery_timeout' AND phase IN ('starting', 'awaiting_confirmation')")
+            .bind(self.operation_id).bind(&self.launch_json).execute(db).await?;
+        Ok(())
     }
 
     pub async fn pin_fallback_permit(

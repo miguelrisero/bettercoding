@@ -436,6 +436,17 @@ impl SessionQueuedMessage {
         Ok(result.rows_affected() > 0)
     }
 
+    pub async fn set_failure_reason_for_snapshot(
+        pool: &SqlitePool,
+        row: &Self,
+        reason: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE session_queued_messages SET failure_reason = ?, updated_at = datetime('now', 'subsec') WHERE id = ? AND state = 'queued' AND prompt = ? AND executor_config IS ? AND dispatch_context IS ?")
+            .bind(reason).bind(row.id).bind(&row.prompt).bind(&row.executor_config).bind(&row.dispatch_context)
+            .execute(pool).await?;
+        Ok(())
+    }
+
     pub async fn mark_consumed(
         pool: &SqlitePool,
         id: Uuid,

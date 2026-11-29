@@ -148,18 +148,11 @@ async fn clean_zombie_group_reaps_without_term_grace() {
     wait_for_zombie_leader(&child).await;
     let pid = child.id().unwrap() as i32;
     let mut reaped = None;
-    {
-        let mut cleanup = std::pin::pin!(reap_guarded_group(
-            &mut child,
-            &mut reaped,
-            true,
-            scan_group
-        ));
-        assert!(matches!(
-            futures::poll!(&mut cleanup),
-            std::task::Poll::Ready(Ok(()))
-        ));
-    }
+    assert!(
+        !reap_guarded_group(&mut child, &mut reaped, true, scan_group)
+            .await
+            .unwrap()
+    );
     assert_eq!(reaped, Some(pid));
 }
 
@@ -286,18 +279,11 @@ async fn cleanup_reads_mount_options_for_each_group() {
             .unwrap();
         wait_for_zombie_leader(&leader).await;
         let mut reaped = None;
-        let mut cleanup = std::pin::pin!(reap_guarded_group_with_mountinfo(
-            &mut leader,
-            &mut reaped,
-            read_mountinfo,
-        ));
-        let first = futures::poll!(&mut cleanup);
-        if restricted {
-            assert!(first.is_pending());
-            cleanup.await.unwrap();
-        } else {
-            assert!(matches!(first, std::task::Poll::Ready(Ok(()))));
-        }
+        let used_grace =
+            reap_guarded_group_with_mountinfo(&mut leader, &mut reaped, read_mountinfo)
+                .await
+                .unwrap();
+        assert_eq!(used_grace, restricted);
         options.set("rw,hidepid=2");
     }
 }
@@ -511,6 +497,7 @@ pub async fn reap_guarded_process_group(
         std::fs::read_to_string("/proc/self/mountinfo")
     })
     .await
+    .map(|_| ())
 }
 
 #[cfg(target_os = "linux")]
@@ -518,7 +505,7 @@ async fn reap_guarded_group_with_mountinfo(
     child: &mut AsyncGroupChild,
     reaped_group: &mut Option<i32>,
     mountinfo: impl FnOnce() -> std::io::Result<String>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let unrestricted = mountinfo().is_ok_and(|mountinfo| proc_mount_is_unrestricted(&mountinfo));
     reap_guarded_group(child, reaped_group, unrestricted, scan_group).await
 }
@@ -529,11 +516,12 @@ async fn reap_guarded_group(
     reaped_group: &mut Option<i32>,
     unrestricted_proc: bool,
     scan: impl Fn(i32) -> std::io::Result<GroupState>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     use command_group::{Signal, UnixChildExt};
     use nix::{errno::Errno, unistd::Pid};
 
     let mut reliable_scan = unrestricted_proc;
+    let mut used_grace = false;
     let deadline;
     let pid = if let Some(pid) = *reaped_group {
         deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -574,6 +562,7 @@ async fn reap_guarded_group(
             signal(Signal::SIGTERM)?;
             tokio::time::sleep(Duration::from_secs(2)).await;
             signal(Signal::SIGKILL)?;
+            used_grace = true;
         }
         deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         tokio::time::timeout_at(deadline, child.inner().wait())
@@ -593,7 +582,7 @@ async fn reap_guarded_group(
     tokio::time::timeout_at(deadline, async {
         loop {
             if probe_group_exit(group, &mut reliable_scan, &scan)? {
-                return Ok(());
+                return Ok::<_, std::io::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -604,7 +593,8 @@ async fn reap_guarded_group(
             std::io::ErrorKind::TimedOut,
             "process group still exists after leader reap",
         )
-    })?
+    })??;
+    Ok(used_grace)
 }
 
 #[cfg(target_os = "linux")]

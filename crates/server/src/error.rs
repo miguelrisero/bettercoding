@@ -607,6 +607,11 @@ impl IntoResponse for ApiError {
         let message = info
             .message
             .unwrap_or_else(|| format!("{}: {}", info.error_type, self));
+        if info.error_type == "ClaudeTranscriptRestore" {
+            let mut response = serde_json::json!(ApiResponse::<()>::error(&message));
+            response["error_data"] = serde_json::json!({ "type": info.error_type });
+            return (info.status, Json(response)).into_response();
+        }
         let response = ApiResponse::<()>::error(&message);
         (info.status, Json(response)).into_response()
     }

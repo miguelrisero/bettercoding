@@ -1169,10 +1169,22 @@ impl CliCollabService {
                 .await?;
                 if let Err(CliCollabError::ClaudeTranscriptRestore(_)) = &result
                     && let Some(row) = &existing
+                    && row.prompt == prompt
+                    && row
+                        .parsed_executor_config()
+                        .is_ok_and(|config| config.as_ref() == Some(executor_config))
+                    && row
+                        .dispatch_context
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .is_ok_and(|context: Option<RetryDispatchContext>| {
+                            context.as_ref() == guarded_retry
+                        })
                 {
-                    SessionQueuedMessage::set_failure_reason(
+                    SessionQueuedMessage::set_failure_reason_for_snapshot(
                         &self.db.pool,
-                        row.id,
+                        row,
                         RESTORE_QUEUE_HOLD,
                     )
                     .await?;
@@ -3991,6 +4003,47 @@ mod tests {
             )
             .await
             .unwrap();
+            let initial_calls = if let Some(context) = &context {
+                let before = SessionQueuedMessage::find_active(&db.pool, session.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut other_config = config.clone();
+                other_config.variant = Some("other".into());
+                let mut other_context = context.clone();
+                other_context.force_when_dirty = true;
+                for (prompt, config, context) in [
+                    ("replacement", config.clone(), context.clone()),
+                    ("held prompt", other_config, context.clone()),
+                    ("held prompt", config.clone(), other_context),
+                ] {
+                    assert!(matches!(
+                        service
+                            .dispatch_retry(
+                                &session,
+                                prompt.into(),
+                                config,
+                                QueuedMessageSource::Ui,
+                                true,
+                                context
+                            )
+                            .await,
+                        Err(CliCollabError::ClaudeTranscriptRestore(_))
+                    ));
+                    let after = SessionQueuedMessage::find_active(&db.pool, session.id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        serde_json::to_vec(&after).unwrap(),
+                        serde_json::to_vec(&before).unwrap()
+                    );
+                    assert_eq!(after.dispatch_context, before.dispatch_context);
+                }
+                3
+            } else {
+                0
+            };
             for _ in 0..3 {
                 service.drain_all().await;
             }
@@ -4002,7 +4055,7 @@ mod tests {
             assert_eq!(held.prompt, "held prompt");
             assert_eq!(held.dispatch_context, json);
             assert_eq!(held.failure_reason.as_deref(), Some(RESTORE_QUEUE_HOLD));
-            assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(dispatcher.calls.load(Ordering::SeqCst), initial_calls + 1);
             let count: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM execution_processes WHERE session_id = ?")
                     .bind(session.id)

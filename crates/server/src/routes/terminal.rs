@@ -917,8 +917,6 @@ pub(super) fn claude_resume_attempt(
     native_id: Option<&str>,
     reservation: &WorkspaceSpawnReservation,
 ) -> Result<Option<ClaudeResumeAttempt>, local_deployment::pty::PtyError> {
-    static DECODER: std::sync::LazyLock<Option<PathBuf>> =
-        std::sync::LazyLock::new(|| which::which("zstd").ok().filter(|path| path.is_absolute()));
     if !cfg!(target_os = "linux") || spec.program != "claude" || native_id.is_none() {
         return Ok(None);
     }
@@ -927,7 +925,7 @@ pub(super) fn claude_resume_attempt(
         spec,
         native_id,
         deployment.db().pool.connect_options().get_filename(),
-        DECODER.clone(),
+        None,
         reservation,
     )
 }

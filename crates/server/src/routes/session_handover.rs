@@ -78,6 +78,7 @@ struct FallbackAttempt {
 #[serde(rename_all = "snake_case")]
 enum FallbackCleanup {
     LaunchTimeout,
+    RecoveryTimeout,
     UnusedPermit,
 }
 
@@ -914,17 +915,9 @@ async fn fallback_process_identity(
         let pids =
             local_deployment::pty::claude_processes_in_exact_pane(op.workspace_id, &helper.pane)
                 .await?;
-        return pids.into_iter().find_map(|pid| {
-            let start = process_start_identity(pid)?;
-            (local_deployment::pty::handover_native_matches(
-                helper.pid,
-                &helper.start,
-                pid,
-                &op.fallback_session_id,
-                pinned,
-            ) && fallback_capability_matches(op, pid, &start))
-            .then_some((pid, start))
-        });
+        return pids
+            .into_iter()
+            .find_map(|pid| verified_fallback(op, helper, pid, pinned));
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (launch, pinned);
@@ -937,6 +930,86 @@ async fn fallback_process_identity(
             && fallback_capability_matches(op, process.pid, &start))
         .then_some((process.pid, start))
     })
+}
+
+#[cfg(target_os = "linux")]
+fn verified_fallback(
+    op: &SessionHandover,
+    helper: &HelperIdentity,
+    pid: u32,
+    pinned: bool,
+) -> Option<(u32, String)> {
+    let start = process_start_identity(pid)?;
+    (local_deployment::pty::handover_native_matches(
+        helper.pid,
+        &helper.start,
+        pid,
+        &op.fallback_session_id,
+        pinned,
+    ) && fallback_capability_matches(op, pid, &start))
+    .then_some((pid, start))
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_fallback_live(op: &SessionHandover) -> bool {
+    let Some(pid) = op.fallback_pid.and_then(|pid| u32::try_from(pid).ok()) else {
+        return false;
+    };
+    let Some(start) = &op.fallback_start_time else {
+        return false;
+    };
+    !matches!(
+        local_deployment::pty::handover_process_exited(pid, start),
+        Ok(true)
+    )
+}
+
+#[cfg(target_os = "linux")]
+async fn recovery_fallback_present(op: &SessionHandover, helper: &HelperIdentity) -> Option<bool> {
+    let pids = local_deployment::pty::claude_processes_in_exact_pane(op.workspace_id, &helper.pane)
+        .await?;
+    Some(
+        pids.into_iter()
+            .any(|pid| verified_fallback(op, helper, pid, false).is_some()),
+    )
+}
+
+#[cfg(target_os = "linux")]
+async fn reconcile_consumed_cleanup(
+    deployment: &DeploymentImpl,
+    op: &SessionHandover,
+    attempt: &FallbackAttempt,
+    helper: &HelperIdentity,
+    fd: &std::os::fd::OwnedFd,
+) -> Result<(), ApiError> {
+    let present = recovery_fallback_present(op, helper).await;
+    // Read the readiness receipt after the probe. A hook can write it while tmux replies.
+    let pool = &deployment.db().pool;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(current): Option<SessionHandover> =
+        sqlx::query_as("SELECT * FROM session_handovers WHERE operation_id = ?")
+            .bind(op.operation_id)
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
+        return Ok(());
+    };
+    let current_launch: Launch = serde_json::from_str(&current.launch_json).map_err(json_error)?;
+    if !matches!(current.phase.as_str(), "starting" | "awaiting_confirmation")
+        || !current_launch.fallback_attempt.as_ref().is_some_and(|a| {
+            a.id == attempt.id && matches!(a.cleanup, Some(FallbackCleanup::RecoveryTimeout))
+        })
+    {
+        return Ok(());
+    }
+    if recorded_fallback_live(&current) || present == Some(true) {
+        current.cancel_consumed_cleanup(&mut tx).await?;
+    } else if present == Some(false) {
+        // A readiness write cannot commit between the receipt read and this signal.
+        local_deployment::pty::stop_handover_helper(fd);
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 fn fallback_capability_matches(op: &SessionHandover, pid: u32, start: &str) -> bool {
@@ -1086,12 +1159,19 @@ pub async fn reconcile_with_windows(
                     &helper.start,
                     &helper.result,
                 ) {
-                    local_deployment::pty::stop_handover_helper(&fd);
+                    if matches!(cleanup, FallbackCleanup::RecoveryTimeout) {
+                        reconcile_consumed_cleanup(deployment, &op, attempt, helper, &fd).await?;
+                    } else if !recorded_fallback_live(&op) {
+                        local_deployment::pty::stop_handover_helper(&fd);
+                    }
                 }
                 continue;
             }
             WorkspaceSpawnReservation::release(pool, op.workspace_id, &attempt.fence).await?;
-            if matches!(cleanup, FallbackCleanup::LaunchTimeout) {
+            if matches!(
+                cleanup,
+                FallbackCleanup::LaunchTimeout | FallbackCleanup::RecoveryTimeout
+            ) {
                 op.set_phase(
                     pool,
                     "failed",
@@ -1116,6 +1196,16 @@ pub async fn reconcile_with_windows(
             continue;
         }
         if op.rollback_started {
+            #[cfg(target_os = "linux")]
+            if op.fallback_started_at.is_some() && recorded_fallback_live(&op) {
+                if fallback_process_identity(&op, &launch, true)
+                    .await
+                    .is_some()
+                {
+                    finish_fallback(deployment, &op, now).await?;
+                }
+                continue;
+            }
             if op.fallback_started_at.is_some()
                 && (fallback_process_identity(&op, &launch, true)
                     .await
@@ -1136,12 +1226,14 @@ pub async fn reconcile_with_windows(
                     )
                 {
                     if now >= attempt.recovery_deadline.unwrap_or(op.deadline_at) {
-                        let journaled = if op.fallback_started_at.is_some() {
-                            op.expire_consumed_permit(pool, attempt.id).await?
-                        } else {
-                            op.expire_unused_permit(pool, attempt.id).await?
-                        };
-                        if journaled {
+                        if op.fallback_started_at.is_some() {
+                            if recovery_fallback_present(&op, helper).await == Some(false)
+                                && op.expire_consumed_permit(pool, attempt.id).await?
+                            {
+                                reconcile_consumed_cleanup(deployment, &op, attempt, helper, &fd)
+                                    .await?;
+                            }
+                        } else if op.expire_unused_permit(pool, attempt.id).await? {
                             local_deployment::pty::stop_handover_helper(&fd);
                         }
                     }

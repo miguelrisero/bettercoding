@@ -310,6 +310,7 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
         "expired_restore",
         "stale_permit",
         "permit_replay",
+        "permit_wrong_echo",
         "permit_restart",
         "confirmation_cleanup",
         "cleanup_write_failure",
@@ -323,6 +324,10 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
             &tmux,
             r#"#!/bin/sh
 set -eu
+if [ "${3:-}" = display-message ] && [ "${6:-}" = "$(cat "${0%/*}/unreadable-pane" 2>/dev/null || :)" ]; then
+    printf '%s\n' 'fixture probe unavailable' >&2
+    exit 1
+fi
 if [ "${3:-}" = display-message ] && [ -p before-start.gate ]; then
     if [ -f helper-queried ]; then
         printf 'ready\n' > server-exit.ready
@@ -864,6 +869,7 @@ exec /usr/bin/tmux "$@"
                 | "expired_restore"
                 | "stale_permit"
                 | "permit_replay"
+                | "permit_wrong_echo"
                 | "permit_restart"
                 | "confirmation_cleanup"
                 | "cleanup_write_failure"
@@ -1304,6 +1310,61 @@ async fn exercise_permit(
         .map(|entry| entry.path().join("permit"))
         .find(|path| path.exists())
         .unwrap();
+    if scenario == "permit_wrong_echo" {
+        let task = task.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!permit.exists());
+        fs::create_dir(permit.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&permit).unwrap();
+        gate.write_all(b"go\n").await.unwrap();
+        let (mut stream, _) = tokio::time::timeout(Wait::from_secs(4), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = format!(
+            "{} {}\n",
+            attempt["id"].as_str().unwrap(),
+            pending.binding_id
+        );
+        let mut request = vec![0; expected.len()];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, expected.as_bytes());
+        let wrong = format!("{} {}\n", Uuid::new_v4(), pending.binding_id);
+        stream.write_all(wrong.as_bytes()).await.unwrap();
+        stream
+            .write_all(&Utc::now().timestamp_millis().to_be_bytes())
+            .await
+            .unwrap();
+        let exit = std::path::Path::new(attempt["exit"].as_str().unwrap());
+        bounded_until(scenario, "helper exit after wrong echo", || exit.exists()).await;
+        assert!(read().await.fallback_started_at.is_none());
+        assert_eq!(fs::read_to_string(cwd.join("agent-pid")).unwrap(), before);
+        let name = local_deployment::pty::cli_tmux_session_name(workspace_id);
+        let screen = Command::new("tmux")
+            .args([
+                "-L",
+                &std::env::var("BC_CLI_TMUX_SOCKET").unwrap(),
+                "capture-pane",
+                "-J",
+                "-p",
+                "-t",
+                &name,
+            ])
+            .output()
+            .unwrap();
+        assert!(screen.status.success());
+        assert!(
+            String::from_utf8_lossy(&screen.stdout)
+                .contains("handover launch permit names a different attempt or binding")
+        );
+        sqlx::query("UPDATE session_handovers SET phase = 'failed' WHERE operation_id = ?")
+            .bind(operation_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        return;
+    }
     if let Some(mut server) = server.take() {
         let before_gate = cwd.join("before-start.gate");
         let after_gate = cwd.join("after-start.gate");
@@ -1409,12 +1470,41 @@ async fn exercise_permit(
                 local_deployment::pty::handover_process_exited(pid, start).unwrap()
             };
             assert!(attempt["cleanup"].is_null());
+            let pane = helper["pane"].as_str().unwrap();
+            let running_pane = running_helper["pane"].as_str().unwrap();
+            assert!(
+                Command::new("tmux")
+                    .args([
+                        "-L",
+                        &std::env::var("BC_CLI_TMUX_SOCKET").unwrap(),
+                        "join-pane",
+                        "-d",
+                        "-s",
+                        running_pane,
+                        "-t",
+                        pane
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            // Keep the control pane in the same tmux session without opening a second operation.
+            running.set_phase(pool, "rolled_back", None).await.unwrap();
+            let unreadable = cwd.join("../../bin/unreadable-pane");
+            fs::write(&unreadable, pane).unwrap();
+            reconcile_with_windows(&restarted, deadline, windows)
+                .await
+                .unwrap();
+            assert_eq!(read().await.launch_json, consumed.launch_json);
+            assert!(!exited(pid, start));
+            still_holds_fence().await;
+            fs::remove_file(unreadable).unwrap();
             reconcile_with_windows(&restarted, deadline - Duration::milliseconds(1), windows)
                 .await
                 .unwrap();
             assert_eq!(read().await.launch_json, consumed.launch_json);
             still_holds_fence().await;
-            sqlx::query("CREATE TRIGGER reject_consumed_cleanup BEFORE UPDATE OF launch_json ON session_handovers WHEN json_extract(NEW.launch_json, '$.fallback_attempt.cleanup') = 'launch_timeout' BEGIN SELECT RAISE(ABORT, 'fixture rejects cleanup'); END")
+            sqlx::query("CREATE TRIGGER reject_consumed_cleanup BEFORE UPDATE OF launch_json ON session_handovers WHEN json_extract(NEW.launch_json, '$.fallback_attempt.cleanup') = 'recovery_timeout' BEGIN SELECT RAISE(ABORT, 'fixture rejects cleanup'); END")
                 .execute(pool).await.unwrap();
             assert!(
                 reconcile_with_windows(&restarted, deadline, windows)
@@ -1429,11 +1519,31 @@ async fn exercise_permit(
                 .execute(pool)
                 .await
                 .unwrap();
+            // Simulate the durable SessionStart write at the journal-to-signal boundary.
+            sqlx::query("CREATE TRIGGER fixture_ready_after_journal AFTER UPDATE OF launch_json ON session_handovers WHEN json_extract(NEW.launch_json, '$.fallback_attempt.cleanup') = 'recovery_timeout' BEGIN UPDATE session_handovers SET fallback_ready_at = datetime('now','subsec'), fallback_pid = (SELECT fallback_pid FROM session_handovers WHERE request_id = 'server_exit_after_claude'), fallback_start_time = (SELECT fallback_start_time FROM session_handovers WHERE request_id = 'server_exit_after_claude') WHERE operation_id = NEW.operation_id; END").execute(pool).await.unwrap();
+            sqlx::query("UPDATE session_handovers SET fallback_pid = ?, fallback_start_time = ? WHERE operation_id = ?")
+                .bind(i64::from(running_native)).bind(utils::process::process_start_time(running_native).unwrap()).bind(running.operation_id).execute(pool).await.unwrap();
+            reconcile_with_windows(&restarted, deadline, windows)
+                .await
+                .unwrap();
+            let ready = read().await;
+            assert_eq!(ready.fallback_pid, Some(i64::from(running_native)));
+            let journal: Value = serde_json::from_str(&ready.launch_json).unwrap();
+            assert!(journal["fallback_attempt"]["cleanup"].is_null());
+            assert!(!exited(pid, start));
+            assert!(!exited(launcher, &launcher_start));
+            still_holds_fence().await;
+            sqlx::query("DROP TRIGGER fixture_ready_after_journal")
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE session_handovers SET fallback_ready_at = NULL, fallback_pid = NULL, fallback_start_time = NULL WHERE operation_id = ?")
+                .bind(operation_id).execute(pool).await.unwrap();
             reconcile_with_windows(&restarted, deadline, windows)
                 .await
                 .unwrap();
             let journal: Value = serde_json::from_str(&read().await.launch_json).unwrap();
-            assert_eq!(journal["fallback_attempt"]["cleanup"], "launch_timeout");
+            assert_eq!(journal["fallback_attempt"]["cleanup"], "recovery_timeout");
             assert_eq!(journal["fallback_attempt"]["id"], attempt["id"]);
             writer.write_all(b"go\n").await.unwrap();
             bounded_until(scenario, "stalled helper and launcher exit", || {
