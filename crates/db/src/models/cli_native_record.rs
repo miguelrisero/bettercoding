@@ -1,7 +1,6 @@
 use chrono::{DateTime, Utc};
-use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
@@ -92,7 +91,8 @@ pub struct NativeImportContext {
     /// foreign writer. A Codex thread is imported in full when a pane first
     /// links it, and its earlier turns say nothing about who writes now.
     pub foreign_since: Option<DateTime<Utc>>,
-    /// Exclusive line sequence of the verified replay prefix in this batch.
+    /// Exclusive end of the verified prefix during a Claude replacement import.
+    /// `Some(0)` means the replacement has no verified records.
     pub replay_prefix_end: Option<i64>,
 }
 
@@ -381,7 +381,11 @@ impl CliNativeRecord {
         let mut result = ImportBatchResult::default();
 
         for record in records {
-            let linked_to_execution = if let Some(native_uuid) = record.uuid.as_deref() {
+            let linked_to_execution = if context
+                .replay_prefix_end
+                .is_none_or(|end| record.line_seq < end)
+                && let Some(native_uuid) = record.uuid.as_deref()
+            {
                 sqlx::query_scalar!(
                     r#"SELECT EXISTS(
                            SELECT 1 FROM execution_native_links
@@ -733,24 +737,15 @@ impl CliNativeRecord {
         .await
     }
 
-    /// Keep only the hashes of the contiguous records that start at line zero.
-    pub async fn replay_prefix_digests(
+    pub fn stream_replay_lines(
         pool: &SqlitePool,
         file_id: Uuid,
-    ) -> Result<Vec<[u8; 32]>, sqlx::Error> {
-        let mut rows = sqlx::query_as::<_, (i64, String)>(
+    ) -> BoxStream<'_, Result<(i64, String), sqlx::Error>> {
+        sqlx::query_as::<_, (i64, String)>(
             "SELECT line_seq, raw FROM cli_native_records WHERE file_id = ? ORDER BY line_seq",
         )
         .bind(file_id)
-        .fetch(pool);
-        let mut digests = Vec::new();
-        while let Some((line_seq, raw)) = rows.try_next().await? {
-            if usize::try_from(line_seq).ok() != Some(digests.len()) {
-                break;
-            }
-            digests.push(Sha256::digest(raw.as_bytes()).into());
-        }
-        Ok(digests)
+        .fetch(pool)
     }
 
     pub async fn count_for_file(pool: &SqlitePool, file_id: Uuid) -> Result<i64, sqlx::Error> {

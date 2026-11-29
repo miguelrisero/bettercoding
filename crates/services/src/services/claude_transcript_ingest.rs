@@ -49,13 +49,12 @@ use executors::executors::{
     },
 };
 pub use forks::{NativeForkBranch, NativeForkView};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 pub use projection::{
     NativeBranchMetadata, NativeFeedCursor, NativeFeedEntry, NativeFeedFork, NativeFeedOrigin,
     NativeFeedSnapshot, NativeFileImportHealth, NativeIngestHealth,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{
     sync::{Notify, RwLock, Semaphore, broadcast},
@@ -1237,7 +1236,7 @@ impl ClaudeTranscriptIngest {
         // user turn written while no app pane agent runs marks a foreign
         // writer for either agent. A Codex thread's history arrives in bulk
         // when a pane first links it, so only turns after the link count.
-        let import_context = if let Some(mutation) = &link {
+        let mut import_context = if let Some(mutation) = &link {
             let report = self
                 .writer_probe
                 .probe(
@@ -1279,21 +1278,6 @@ impl ClaudeTranscriptIngest {
             force_rescan,
         );
         let mut activate_replacement = reason.is_some();
-        // The first replacement batch removes the old generation. Keep only its hashes.
-        let mut replay_digests = if !is_codex
-            && import_context.app_pane_absent
-            && (native_file.dev, native_file.inode) != (dev, inode)
-        {
-            match CliNativeRecord::replay_prefix_digests(&self.db.pool, native_file.id).await {
-                Ok(digests) => digests,
-                Err(error) => {
-                    tracing::warn!(%error, path = %path.display(), "cannot verify native transcript replay prefix");
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
         let (mut cursor_offset, mut next_line_seq, mut last_line_offset, mut last_line_hash) =
             if activate_replacement {
                 (0, 0, 0, None)
@@ -1311,6 +1295,22 @@ impl ClaudeTranscriptIngest {
             file.seek(SeekFrom::Start(native_file.cursor_offset as u64))?;
         }
         let mut reader = BufReader::new(file);
+        let mut first_permit = if activate_replacement && !is_codex {
+            let permit = self
+                .import_permits
+                .acquire()
+                .await
+                .expect("the import semaphore is never closed");
+            // The first replacement commit removes the rows needed for verification.
+            import_context.replay_prefix_end = Some(
+                verify_replay_prefix(&self.db.pool, native_file.id, &mut reader, path, &metadata)
+                    .await,
+            );
+            reader.rewind()?;
+            Some(permit)
+        } else {
+            None
+        };
         let mut inserted = 0;
 
         loop {
@@ -1405,37 +1405,21 @@ impl ClaudeTranscriptIngest {
                 observed_size,
                 observed_mtime_ms,
             };
-            let permit = self
-                .import_permits
-                .acquire()
-                .await
-                .expect("the import semaphore is never closed");
-            let mut batch_context = import_context;
-            if !replay_digests.is_empty() {
-                if !reader
-                    .get_ref()
-                    .metadata()
-                    .is_ok_and(|current| same_file_stamp(&metadata, &current))
-                    || !fs::metadata(path).is_ok_and(|current| same_file_stamp(&metadata, &current))
-                {
-                    replay_digests.clear();
-                } else {
-                    for line in &tail.lines {
-                        let Some(expected) = usize::try_from(line.line_seq)
-                            .ok()
-                            .and_then(|index| replay_digests.get(index))
-                        else {
-                            replay_digests.clear();
-                            break;
-                        };
-                        let actual: [u8; 32] = Sha256::digest(line.raw.as_bytes()).into();
-                        if actual != *expected {
-                            replay_digests.clear();
-                            break;
-                        }
-                        batch_context.replay_prefix_end = Some(line.line_seq + 1);
-                    }
-                }
+            let permit = match first_permit.take() {
+                Some(permit) => permit,
+                None => self
+                    .import_permits
+                    .acquire()
+                    .await
+                    .expect("the import semaphore is never closed"),
+            };
+            if import_context
+                .replay_prefix_end
+                .is_some_and(|end| next_line_seq < end)
+                && !matches_replay_stamp(reader.get_ref(), path, &metadata)
+            {
+                // A fresh read after a file change cannot reuse the comparison evidence.
+                import_context.replay_prefix_end = Some(0);
             }
             let imported = if activate_replacement {
                 let replacement =
@@ -1444,7 +1428,7 @@ impl ClaudeTranscriptIngest {
                         &registration,
                         &records,
                         &cursor,
-                        batch_context,
+                        import_context,
                     )
                     .await?;
                 native_file = replacement.file;
@@ -1464,7 +1448,7 @@ impl ClaudeTranscriptIngest {
                     native_file.id,
                     &records,
                     &cursor,
-                    batch_context,
+                    import_context,
                 )
                 .await?
             };
@@ -2261,6 +2245,64 @@ fn codex_native_record(
 
 fn file_size(metadata: &Metadata) -> i64 {
     metadata.len().min(i64::MAX as u64) as i64
+}
+
+async fn verify_replay_prefix(
+    pool: &sqlx::SqlitePool,
+    file_id: Uuid,
+    reader: &mut BufReader<File>,
+    path: &Path,
+    metadata: &Metadata,
+) -> i64 {
+    if !matches_replay_stamp(reader.get_ref(), path, metadata) {
+        return 0;
+    }
+
+    let mut stored = CliNativeRecord::stream_replay_lines(pool, file_id);
+    let mut cursor_offset = 0;
+    let mut verified_end = 0;
+    loop {
+        let tail = match read_complete_line_batch(
+            reader,
+            cursor_offset,
+            verified_end,
+            IMPORT_BATCH_LINE_LIMIT,
+        ) {
+            Ok(tail) => tail,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "cannot read native transcript replay prefix");
+                break;
+            }
+        };
+        let mut matched_end = verified_end;
+        for line in &tail.lines {
+            match stored.try_next().await {
+                Ok(Some((seq, raw))) if seq == line.line_seq && raw == line.raw => {
+                    matched_end = seq + 1;
+                }
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "cannot verify native transcript replay prefix");
+                    break;
+                }
+            }
+        }
+        if !matches_replay_stamp(reader.get_ref(), path, metadata) {
+            break;
+        }
+        verified_end = matched_end;
+        if verified_end != tail.next_line_seq || tail.lines.len() < IMPORT_BATCH_LINE_LIMIT {
+            break;
+        }
+        cursor_offset = tail.cursor_offset;
+    }
+    verified_end
+}
+
+fn matches_replay_stamp(file: &File, path: &Path, metadata: &Metadata) -> bool {
+    file.metadata()
+        .is_ok_and(|current| same_file_stamp(metadata, &current))
+        && fs::metadata(path).is_ok_and(|current| same_file_stamp(metadata, &current))
 }
 
 fn same_file_stamp(before: &Metadata, after: &Metadata) -> bool {

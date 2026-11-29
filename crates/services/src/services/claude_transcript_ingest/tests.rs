@@ -2055,7 +2055,7 @@ struct RestoreIngestFixture {
 
 #[cfg(target_os = "linux")]
 impl RestoreIngestFixture {
-    async fn import_and_restore(replacement_prompt: &str) -> Self {
+    async fn import_and_restore(replacement_prompt: &str, link_original_user: bool) -> Self {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         use db::models::execution_process::ExecutionProcessStatus;
@@ -2094,7 +2094,17 @@ impl RestoreIngestFixture {
             .await
             .unwrap()
             .unwrap();
-        let process = create_coding_turn(&db, session.id, "unrelated running prompt").await;
+        let prompt = if link_original_user {
+            "pane prompt"
+        } else {
+            "unrelated running prompt"
+        };
+        let process = create_coding_turn(&db, session.id, prompt).await;
+        if link_original_user {
+            ExecutionNativeLink::insert(&db.pool, process, "original-user")
+                .await
+                .unwrap();
+        }
         let service = Arc::new(ClaudeTranscriptIngest::new_with_probe(
             db.clone(),
             projects,
@@ -2114,6 +2124,12 @@ impl RestoreIngestFixture {
         };
         assert_eq!(fixture.reconcile().await, 2);
         assert_eq!(fixture.foreign_writer_seen_at().await, None);
+        if link_original_user {
+            let rows = CliNativeRecord::list_for_session(&db.pool, session.id)
+                .await
+                .unwrap();
+            assert_eq!(rows[0].linked_execution_process_id, Some(process));
+        }
         ExecutionProcess::update_completion(
             &db.pool,
             process,
@@ -2203,7 +2219,7 @@ impl RestoreIngestFixture {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn identical_restore_preserves_ingest_records_and_foreign_writer_marker() {
-    let fixture = RestoreIngestFixture::import_and_restore("pane prompt").await;
+    let fixture = RestoreIngestFixture::import_and_restore("pane prompt", false).await;
     let pool = &fixture.service.db.pool;
     let session = fixture.session_id;
     let mut updates = fixture.service.subscribe();
@@ -2268,7 +2284,7 @@ async fn identical_restore_preserves_ingest_records_and_foreign_writer_marker() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_edited_user_record_in_a_restore_sets_the_ingest_marker() {
-    let fixture = RestoreIngestFixture::import_and_restore("pane edit!!").await;
+    let fixture = RestoreIngestFixture::import_and_restore("pane edit!!", false).await;
     assert_eq!(fixture.foreign_writer_seen_at().await, None);
     assert_eq!(fixture.reconcile().await, 2);
     assert!(fixture.foreign_writer_seen_at().await.is_some());
@@ -2284,10 +2300,26 @@ async fn an_edited_user_record_in_a_restore_sets_the_ingest_marker() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn an_edited_executor_user_record_with_the_same_uuid_sets_the_ingest_marker() {
+    let fixture = RestoreIngestFixture::import_and_restore("pane edit!!", true).await;
+    assert_eq!(fixture.foreign_writer_seen_at().await, None);
+    assert_eq!(fixture.reconcile().await, 2);
+    assert!(fixture.foreign_writer_seen_at().await.is_some());
+
+    let rows = CliNativeRecord::list_for_session(&fixture.service.db.pool, fixture.session_id)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].uuid.as_deref(), Some("original-user"));
+    let record: serde_json::Value = serde_json::from_str(&rows[0].raw).unwrap();
+    assert_eq!(record["message"]["content"], "pane edit!!");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn a_new_foreign_turn_after_restore_sets_the_ingest_marker() {
     use std::io::Write;
 
-    let fixture = RestoreIngestFixture::import_and_restore("pane prompt").await;
+    let fixture = RestoreIngestFixture::import_and_restore("pane prompt", false).await;
     assert_eq!(fixture.reconcile().await, 2);
     let before = fixture.foreign_writer_seen_at().await;
     let uuid = "new-foreign-user";
