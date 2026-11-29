@@ -2044,6 +2044,263 @@ async fn ordinary_outbox_constraint_failure_rolls_back_for_scan_retry() {
     );
 }
 
+#[cfg(target_os = "linux")]
+struct RestoreIngestFixture {
+    _root: TempDir,
+    service: Arc<ClaudeTranscriptIngest>,
+    session_id: Uuid,
+    sid: String,
+    transcript: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl RestoreIngestFixture {
+    async fn import_and_restore() -> Self {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        use db::models::execution_process::ExecutionProcessStatus;
+        use utils::claude_transcript_restore::ConversationLock;
+
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = tempfile::tempdir_in(scratch).unwrap();
+        let home = root.path().join("home");
+        let config = home.join(".claude");
+        let projects = config.join("projects");
+        let cwd = root.path().join("worktree").to_path_buf();
+        fs::create_dir(&cwd).unwrap();
+        let project = store_dir(&projects, &cwd);
+        fs::create_dir_all(&project).unwrap();
+        for dir in [&projects, &project] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let db = test_db().await;
+        let (_, session) = create_workspace_and_session(&db, &cwd).await;
+        let sid = Uuid::new_v4().to_string();
+        let transcript = project.join(format!("{sid}.jsonl"));
+        let user = native_user_record(&sid, "original-user", "pane prompt", "2026-07-20T20:00:00Z");
+        let assistant = serde_json::json!({
+            "type": "assistant",
+            "sessionId": sid,
+            "uuid": "original-assistant",
+            "parentUuid": "original-user",
+            "timestamp": "2026-07-20T20:00:01Z",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "done" }] }
+        });
+        let bytes = format!("{user}{assistant}\n");
+        fs::write(&transcript, &bytes).unwrap();
+        fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).unwrap();
+        ClaudeSessionLink::assign_manual(&db.pool, &sid, session.id, &cwd.to_string_lossy())
+            .await
+            .unwrap()
+            .unwrap();
+        let process = create_coding_turn(&db, session.id, "unrelated running prompt").await;
+        let service = Arc::new(ClaudeTranscriptIngest::new_with_probe(
+            db.clone(),
+            projects,
+            Arc::new(StaticWriterProbe(writer_report(
+                false,
+                Some(false),
+                SidEvidence::Unknown,
+                Some(false),
+            ))),
+        ));
+        let fixture = Self {
+            _root: root,
+            service,
+            session_id: session.id,
+            sid,
+            transcript,
+        };
+        assert_eq!(fixture.reconcile().await, 2);
+        assert_eq!(fixture.foreign_writer_seen_at().await, None);
+        ExecutionProcess::update_completion(
+            &db.pool,
+            process,
+            ExecutionProcessStatus::Completed,
+            Some(0),
+        )
+        .await
+        .unwrap();
+
+        let decoder = Path::new("/usr/bin/zstd");
+        let archive = fixture.transcript.with_extension("jsonl.zst");
+        let record = fixture.transcript.with_extension("jsonl.zst.meta");
+        let lock = ConversationLock::try_acquire_for_current_user(
+            &home,
+            Some(&config),
+            &cwd,
+            &fixture.sid,
+        )
+        .unwrap();
+        let output = std::process::Command::new(decoder)
+            .args(["-q", "-o"])
+            .arg(&archive)
+            .arg(&fixture.transcript)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Hold the old inode open until restore publishes the replacement.
+        let original = fs::File::open(&fixture.transcript).unwrap();
+        let info = original.metadata().unwrap();
+        let digest = super::hash_bytes(bytes.as_bytes());
+        let mtime_ns = i128::from(info.mtime()) * 1_000_000_000 + i128::from(info.mtime_nsec());
+        fs::write(&record, format!(
+            "version=1\nnative_id={}\nsha256={digest}\nbytes={}\nuid={}\ngid={}\nmode=0600\nmtime_ns={mtime_ns}\n",
+            fixture.sid, bytes.len(), info.uid(), info.gid(),
+        )).unwrap();
+        for path in [&archive, &record] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        fs::remove_file(&fixture.transcript).unwrap();
+        lock.prepare_before(
+            None,
+            decoder,
+            &CancellationToken::new(),
+            Some(std::time::Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert_ne!(fs::metadata(&fixture.transcript).unwrap().ino(), info.ino());
+        assert_eq!(fs::read(&fixture.transcript).unwrap(), bytes.as_bytes());
+        assert!(!archive.exists() && !record.exists());
+        fixture
+    }
+
+    async fn reconcile(&self) -> u64 {
+        let counts = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.service
+                .reconcile_registry(false, CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(counts.failed_files, 0);
+        counts.records
+    }
+
+    async fn foreign_writer_seen_at(&self) -> Option<chrono::DateTime<Utc>> {
+        ClaudeSessionLink::find(&self.service.db.pool, &self.sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .foreign_writer_seen_at
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn identical_restore_preserves_ingest_records_and_foreign_writer_marker() {
+    let fixture = RestoreIngestFixture::import_and_restore().await;
+    let pool = &fixture.service.db.pool;
+    let session = fixture.session_id;
+    let mut updates = fixture.service.subscribe();
+    let before = fixture.foreign_writer_seen_at().await;
+    let rows = CliNativeRecord::list_for_session(pool, session)
+        .await
+        .unwrap();
+    let logical = |rows: &[db::models::cli_native_record::SessionNativeRecord]| {
+        rows.iter()
+            .map(|row| (row.line_seq, row.uuid.clone(), row.raw.clone()))
+            .collect::<Vec<_>>()
+    };
+    let outbox = CliIngestOutbox::find_after(pool, session, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(outbox.len(), rows.len());
+    assert_eq!(fixture.reconcile().await, 2);
+    assert!(
+        matches!(updates.try_recv().unwrap(), NativeFeedUpdate::RevisionInvalidated { session_id, .. } if session_id == session)
+    );
+    fixture.service.prune_outbox_if_pending().await;
+
+    let restored = CliNativeRecord::list_for_session(pool, session)
+        .await
+        .unwrap();
+    assert_eq!(logical(&restored), logical(&rows));
+    let file = CliNativeFile::list_latest_by_sid(pool, &fixture.sid)
+        .await
+        .unwrap();
+    assert_eq!(file.len(), 1);
+    let file = &file[0];
+    assert_eq!(file.generation, rows[0].generation + 1);
+    assert_eq!(
+        CliNativeRecord::count_for_file(pool, file.id)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        CliNativeRecord::count_for_file(pool, rows[0].file_id)
+            .await
+            .unwrap(),
+        0
+    );
+    let restored_outbox = CliIngestOutbox::find_after(pool, session, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(restored_outbox.len(), outbox.len());
+    for (restored, prior) in restored_outbox.iter().zip(outbox) {
+        assert_eq!(restored.file_id, file.id);
+        assert_eq!(restored.line_seq, prior.line_seq);
+        assert!(restored.seq > prior.seq);
+    }
+    assert_eq!(
+        fixture.foreign_writer_seen_at().await,
+        before,
+        "identical restore marked a foreign writer"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_new_foreign_turn_after_restore_sets_the_ingest_marker() {
+    use std::io::Write;
+
+    let fixture = RestoreIngestFixture::import_and_restore().await;
+    assert_eq!(fixture.reconcile().await, 2);
+    let before = fixture.foreign_writer_seen_at().await;
+    let uuid = "new-foreign-user";
+    let turn = native_user_record(
+        &fixture.sid,
+        uuid,
+        "new foreign prompt",
+        &Utc::now().to_rfc3339(),
+    );
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.transcript)
+        .unwrap()
+        .write_all(turn.as_bytes())
+        .unwrap();
+    assert_eq!(fixture.reconcile().await, 1);
+    let seen = fixture.foreign_writer_seen_at().await;
+    assert!(
+        seen.is_some() && seen > before,
+        "new foreign turn must advance the marker"
+    );
+    let rows = CliNativeRecord::list_for_session(&fixture.service.db.pool, fixture.session_id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.last().unwrap().uuid.as_deref(), Some(uuid));
+    assert_eq!(
+        fixture
+            .service
+            .snapshot(fixture.session_id)
+            .await
+            .unwrap()
+            .health
+            .foreign_writer_seen_at,
+        seen.map(|time| time.to_rfc3339())
+    );
+}
+
 #[tokio::test]
 async fn staged_truncation_keeps_old_generation_until_replacement_batch_commits() {
     let temp = TempDir::new().unwrap();
