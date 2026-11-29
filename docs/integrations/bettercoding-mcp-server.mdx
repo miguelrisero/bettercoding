@@ -218,6 +218,15 @@ Keep them self-contained with inline scripts and styles, and embed images as `da
 Link other files in the same tab with their own `file_link` URLs.
 The sandbox blocks links that open new tabs.
 
+In an Input card, a link to a `file_link` URL opens the preview in a new tab.
+If the browser blocks the new tab, or the owner used the card controls in the last 5 seconds, the card shows an **Open linked page** link instead.
+
+Previews opened through the host relay (`/api/host/<host id>/…`) have two known limits:
+- The page cannot load relative assets, because the preview content policy allows only the direct preview path.
+- The relay tunnel returns 403 for file routes. Only the WebRTC relay path reaches the preview.
+
+Links on the instance's own origin have neither limit.
+
 The server uses the first valid HTTP origin in `BC_ALLOWED_ORIGINS` as the public link base.
 Set this origin to the address the owner opens in their browser.
 Without a valid configured origin, links use `http://` and the request's `Host` header.
