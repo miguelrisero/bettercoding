@@ -10,7 +10,6 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use db::models::workspace_spawn_reservation::WorkspaceSpawnReservation;
 use executors::executors::cli::{CliContinue, CliLaunchSpec, CliPromptArg, CliResume};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use thiserror::Error;
@@ -42,7 +41,6 @@ pub enum PtyCommand {
         /// mode joins the *exact* conversation the chat UI is showing, and
         /// follow-ups from either side share one transcript.
         resume_session_id: Option<String>,
-        claude_resume: Option<ClaudeResumeAttempt>,
         /// The matching headless executor still owns the conversation. A new
         /// pane shows a durable busy notice and waits for the server-owned
         /// resume-ready file instead of launching `--continue` or a fresh TUI.
@@ -91,7 +89,6 @@ pub enum PtyCommand {
 /// mode honors the same selection as the headless executor. Per-folder trust /
 /// onboarding dialogs the agent can't suppress are pre-accepted separately in
 /// [`maybe_seed_cli_trust`] before this bootstrap runs.
-#[cfg(test)]
 fn cli_bootstrap(
     spec: &CliLaunchSpec,
     resume_session_id: Option<&str>,
@@ -104,9 +101,8 @@ fn cli_bootstrap(
         resume_session_id,
         prompt_file,
         deferred_prompt_pending,
-        busy_resume_file.map(|path| (path, None, None)),
+        busy_resume_file,
         "",
-        None,
     )
 }
 
@@ -115,9 +111,8 @@ fn cli_bootstrap_with_exit(
     resume_session_id: Option<&str>,
     prompt_file: Option<&Path>,
     deferred_prompt_pending: bool,
-    busy_resume: Option<(&Path, Option<&str>, Option<Uuid>)>,
+    busy_resume_file: Option<&Path>,
     on_exit: &str,
-    claude_resume: Option<&ClaudeResumeAttempt>,
 ) -> String {
     // The program is a bare binary name from our own code; quote it anyway so
     // it can never be anything but a single command word.
@@ -149,55 +144,30 @@ fn cli_bootstrap_with_exit(
         CliContinue::Fresh => base.clone(),
     };
 
-    let queued_claude = busy_resume.is_some_and(|(_, helper, _)| helper.is_some());
-    let launch = if let Some((file, helper, waiter)) = busy_resume {
+    let launch = if let Some(file) = busy_resume_file {
         let qfile = shell_single_quote(&file.to_string_lossy());
         let resume = match &spec.resume {
-            CliResume::Flag(flag) => format!("exec {base} {flag} \"$bc_sid\""),
-            CliResume::Subcommand(sub) => format!("exec {head} {sub} \"$bc_sid\""),
-            CliResume::Unsupported => format!("exec {base}"),
+            CliResume::Flag(flag) => format!("{base} {flag} \"$bc_sid\""),
+            CliResume::Subcommand(sub) => format!("{head} {sub} \"$bc_sid\""),
+            CliResume::Unsupported => base.clone(),
         };
-        let resume = helper.map_or_else(
-            || format!("printf '\\n' > \"$bc_result_dir/confirmed\"; {resume}"),
-            str::to_owned,
-        );
-        let announce = waiter.map_or_else(String::new, |id| format!(
-            r#"(umask 077; printf '%s %s %s\n' '{id}' "${{TMUX_PANE:-}}" "$$" > {qfile}.waiter-{id});"#,
-        ));
-        let accept = waiter.map_or_else(String::new, |id| {
-            format!(r#" && [ "$bc_waiter" = '{id}' ]"#)
-        });
-        let consume = waiter.map_or_else(
-            || format!("rm -f -- {qfile}"),
-            |id| {
-                format!("mv -- {qfile}.waiter-{id} \"$bc_result_dir/consumer\" && mv -- {qfile} \"$bc_result_dir/consumed\"")
-            },
-        );
         format!(
-            "{announce} printf '\\nagent busy in UI — this pane will resume the conversation when it finishes\\n\\n'; \
+            "printf '\\nagent busy in UI — this pane will resume the conversation when it finishes\\n\\n'; \
              while :; do \
                if [ -f {qfile} ]; then \
-                 bc_ready=0; bc_sid=''; bc_attempt=''; bc_waiter=''; IFS=' ' read -r bc_ready bc_sid bc_attempt bc_waiter < {qfile} || true; \
+                 bc_ready=0; bc_sid=''; IFS=' ' read -r bc_ready bc_sid < {qfile} || true; \
                  bc_now=$(date +%s); \
                  case \"$bc_ready\" in ''|*[!0-9]*) bc_ready=0;; esac; \
-                 case \"$bc_attempt\" in ''|*[!0-9a-f-]*) bc_attempt='';; esac; \
                  if [ \"$bc_ready\" -gt 0 ] && [ \"$bc_now\" -ge \"$bc_ready\" ] \
-                    && [ -n \"$bc_sid\" ] && [ -n \"$bc_attempt\" ]{accept}; then \
-                   bc_result_dir={qfile}.\"$bc_attempt\"; \
-                   if [ $((bc_now-bc_ready)) -gt {RESUME_READY_TTL_SECS} ] || [ -f \"$bc_result_dir/expired\" ]; then \
-                     printf '%s\\n' 'CLI resume signal expired. Use Restart to retry.' >&2; break; \
-                   fi; \
-                   if {consume}; then \
-                     if [ ! -f \"$bc_result_dir/expired\" ]; then {resume}; fi; \
-                     break; \
-                   fi; \
+                    && [ $((bc_now-bc_ready)) -le {RESUME_READY_TTL_SECS} ] \
+                    && [ -n \"$bc_sid\" ]; then \
+                   rm -f -- {qfile}; exec {resume}; \
                  fi; \
+                 rm -f -- {qfile}; \
                fi; \
                sleep 1; \
              done"
         )
-    } else if let Some(attempt) = claude_resume {
-        attempt.command(spec)
     } else if let Some(id) = active_resume_id(resume_session_id) {
         match &spec.resume {
             // `<base> --resume <id>` — flags still apply (claude).
@@ -254,22 +224,9 @@ fn cli_bootstrap_with_exit(
         None => format!("printf '\\n  [!] %s is not installed or not on PATH.\\n\\n' {prog}"),
     };
 
-    let env = cli_bootstrap_environment(spec);
-    if queued_claude || claude_resume.is_some() && busy_resume.is_none() {
-        return format!(r#"{env}{launch}; exec "${{SHELL:-/bin/sh}}""#);
-    }
-
-    let exit = if on_exit.is_empty() {
-        String::new()
-    } else {
-        format!(" {on_exit}")
-    };
-    format!(
-        r#"{env}if command -v {prog} >/dev/null 2>&1; then {launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
-    )
-}
-
-fn cli_bootstrap_environment(spec: &CliLaunchSpec) -> String {
+    // Agent environment first, so it applies to every launch form below (and
+    // to the fallback shell the pane drops into). The parent session's values
+    // go before BetterCoding's own exports.
     let mut env = clear_parent_claude_session_env();
     env.extend(
         cli_launch_env(&spec.program)
@@ -284,1611 +241,15 @@ fn cli_bootstrap_environment(spec: &CliLaunchSpec) -> String {
     } else {
         env.push_str("unset BC_SHORT_TMP; ");
     }
-    env
-}
 
-const CLAUDE_RESUME_COMMAND: &str = "claude-resume";
-const CLAUDE_RESUME_BLOCKED: i32 = 125;
-#[cfg(target_os = "linux")]
-const CLAUDE_CONFIRMATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn queued_claude_resume_command(
-    executable: &Path,
-    decoder: &Path,
-    spec: &CliLaunchSpec,
-    workspace_id: Uuid,
-) -> String {
-    let exe = shell_single_quote(&executable.to_string_lossy());
-    let decoder = shell_single_quote(&decoder.to_string_lossy());
-    let database = shell_single_quote(
-        &utils::assets::asset_dir()
-            .join(utils::assets::DB_FILE_NAME)
-            .to_string_lossy(),
-    );
-    let socket = shell_single_quote(cli_tmux_socket());
-    let flags = spec
-        .session_args
-        .iter()
-        .chain(&spec.base_args)
-        .map(|arg| shell_single_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let exit = if on_exit.is_empty() {
+        String::new()
+    } else {
+        format!(" {on_exit}")
+    };
     format!(
-        r#"if [ -x {exe} ]; then
-        {exe} claude-resume {database} "$bc_sid" "$bc_result_dir/result" {decoder} {workspace_id} --queued {socket} "${{TMUX_PANE:-}}" {flags}
-        bc_status=$?
-        if [ ! -f "$bc_result_dir/confirmed" ] && [ ! -f "$bc_result_dir/blocked" ]; then
-            bc_error="Claude resume blocked: the helper exited with status $bc_status. Use Restart to retry."
-            printf '%s\n' "$bc_error" >&2
-            printf '%s\n' "$bc_error" > "$bc_result_dir/blocked"
-        fi
-    else
-        bc_error='Claude resume blocked: BetterCoding helper is unavailable. Use Restart to retry.'
-        printf '%s\n' "$bc_error" >&2
-        printf '%s\n' "$bc_error" > "$bc_result_dir/blocked"
-    fi"#
+        r#"{env}if command -v {prog} >/dev/null 2>&1; then {launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
     )
-}
-
-/// An attempt-private receipt pairs preflight with the exact helper and pane.
-#[derive(Debug, Clone)]
-pub struct ClaudeResumeAttempt(Arc<ClaudeResumeAttemptInner>);
-
-#[derive(Debug)]
-struct ClaudeResumeAttemptInner {
-    executable: PathBuf,
-    database: PathBuf,
-    decoder: PathBuf,
-    native_id: String,
-    directory: PathBuf,
-    workspace_id: Uuid,
-    fence: String,
-    pty_started: AtomicBool,
-}
-
-impl Drop for ClaudeResumeAttemptInner {
-    fn drop(&mut self) {
-        if !self.directory.join("issued").exists() {
-            remove_resume_receipts(&self.directory);
-        } else {
-            let _ = std::fs::File::create(self.directory.join("abandoned"));
-            if self.directory.join("finished").exists() {
-                remove_resume_receipts(&self.directory);
-            }
-        }
-    }
-}
-
-fn remove_resume_receipts(directory: &Path) {
-    for name in [
-        "gate",
-        "issued",
-        "result",
-        "blocked",
-        "confirmed",
-        "finished",
-        "abandoned",
-    ] {
-        let _ = std::fs::remove_file(directory.join(name));
-    }
-    let _ = std::fs::remove_dir(directory);
-}
-
-impl ClaudeResumeAttempt {
-    pub fn new(
-        pty: &PtyService,
-        spec: &CliLaunchSpec,
-        native_id: Option<&str>,
-        database: &Path,
-        decoder: Option<PathBuf>,
-        reservation: &WorkspaceSpawnReservation,
-    ) -> Result<Option<Self>, PtyError> {
-        if !cfg!(target_os = "linux") || spec.program != "claude" {
-            return Ok(None);
-        }
-        let Some(native_id) = native_id else {
-            return Ok(None);
-        };
-        Self::create(pty, native_id, database, decoder, reservation)
-            .map(Some)
-            .map_err(|error| {
-                PtyError::CreateFailed(format!(
-                    "Claude resume blocked: {error}. Use Restart to retry."
-                ))
-            })
-    }
-
-    fn create(
-        pty: &PtyService,
-        native_id: &str,
-        database: &Path,
-        decoder: Option<PathBuf>,
-        reservation: &WorkspaceSpawnReservation,
-    ) -> std::io::Result<Self> {
-        let executable = pty
-            .resume_executable
-            .get()
-            .cloned()
-            .map_or_else(std::env::current_exe, Ok)?;
-        let database = std::path::absolute(database)?;
-        let decoder = decoder.unwrap_or_default();
-        let directory = database.with_file_name(format!("claude-resume-{}", Uuid::new_v4()));
-        if [&executable, &database, &decoder, &directory]
-            .iter()
-            .any(|path| path.to_str().is_none())
-        {
-            return Err(std::io::Error::other("resume requires UTF-8 paths"));
-        }
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&directory)?;
-        let attempt = Self(Arc::new(ClaudeResumeAttemptInner {
-            executable,
-            database,
-            decoder,
-            native_id: native_id.into(),
-            directory,
-            workspace_id: reservation.workspace_id,
-            fence: reservation.fence.clone(),
-            pty_started: AtomicBool::new(false),
-        }));
-        std::fs::File::create_new(attempt.0.directory.join("gate"))?;
-        Ok(attempt)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn handover_bootstrap(
-        &self,
-        spec: &CliLaunchSpec,
-        exit: &Path,
-        socket: &Path,
-        attempt: Uuid,
-        binding: Uuid,
-        capability: &str,
-    ) -> String {
-        let permit = [
-            "--launch-permit-socket".to_owned(),
-            socket.to_string_lossy().into_owned(),
-            attempt.to_string(),
-            binding.to_string(),
-        ];
-        let env = cli_bootstrap_environment(spec);
-        let command = self.command_with_options(spec, &permit);
-        let cap = shell_single_quote(capability);
-        let exit = shell_single_quote(&exit.to_string_lossy());
-        format!(
-            "{env}export BC_HANDOVER_CAPABILITY={cap} BC_HANDOVER_OPERATION_ID=''; {command}; printf 'exited\\n' > {exit}; exec \"${{SHELL:-/bin/sh}}\""
-        )
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn handover_receipts(&self) -> &Path {
-        &self.0.directory
-    }
-
-    #[cfg(target_os = "linux")]
-    pub async fn handover_agent_running(&self, pane: &str, helper: u32) -> bool {
-        self.agent_running(
-            cli_tmux_socket(),
-            &cli_tmux_session_name(self.0.workspace_id),
-            pane,
-            helper,
-        )
-        .await
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn pin_handover_helper(
-        &self,
-        pid: u32,
-        start: &str,
-    ) -> std::io::Result<std::os::fd::OwnedFd> {
-        let fd = pin_handover_helper(pid, start, &self.0.directory.join("result"))?;
-        if !self.helper_matches(pid) {
-            return Err(std::io::Error::other("handover helper executable mismatch"));
-        }
-        Ok(fd)
-    }
-
-    pub fn pty_started(&self) -> bool {
-        self.0.pty_started.load(Ordering::Acquire)
-    }
-
-    pub fn discard_unlaunched(&self) {
-        remove_resume_receipts(&self.0.directory);
-    }
-
-    fn command(&self, spec: &CliLaunchSpec) -> String {
-        self.command_with_options(spec, &[])
-    }
-
-    fn command_with_options(&self, spec: &CliLaunchSpec, options: &[String]) -> String {
-        let inner = &self.0;
-        let result = inner.directory.join("result");
-        let exe = inner.executable.to_str().unwrap();
-        let workspace_id = inner.workspace_id.to_string();
-        let _ = std::fs::File::create_new(inner.directory.join("issued"));
-        let args = [
-            exe,
-            CLAUDE_RESUME_COMMAND,
-            inner.database.to_str().unwrap(),
-            &inner.native_id,
-            result.to_str().unwrap(),
-            inner.decoder.to_str().unwrap(),
-            workspace_id.as_str(),
-            &inner.fence,
-        ];
-        let command = args
-            .into_iter()
-            .chain([cli_tmux_socket()])
-            .map(shell_single_quote)
-            .chain([r#""${TMUX_PANE:-}""#.into()])
-            .chain(
-                options
-                    .iter()
-                    .chain(&spec.session_args)
-                    .chain(&spec.base_args)
-                    .map(|arg| shell_single_quote(arg)),
-            )
-            .collect::<Vec<_>>()
-            .join(" ");
-        let missing =
-            "Claude resume blocked: BetterCoding helper is unavailable. Use Restart to retry.";
-        let missing = shell_single_quote(missing);
-        let blocked = shell_single_quote(inner.directory.join("blocked").to_str().unwrap());
-        format!(
-            "if [ -x {} ]; then {command}; else printf '%s\\n' {missing} >&2; printf '%s\\n' {missing} > {blocked}; fi",
-            shell_single_quote(exe)
-        )
-    }
-
-    pub async fn wait(
-        &self,
-        workspace_id: Uuid,
-        pane_id: Option<String>,
-    ) -> Result<ConfirmedClaudePane, PtyError> {
-        #[cfg(target_os = "linux")]
-        let socket = cli_tmux_socket();
-        #[cfg(target_os = "linux")]
-        let session = cli_tmux_session_name(workspace_id);
-        #[cfg(target_os = "linux")]
-        let deadline = tokio::time::Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT;
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (workspace_id, pane_id);
-            Err(PtyError::CreateFailed(
-                "Claude resume requires Linux".into(),
-            ))
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let result = tokio::time::timeout_at(deadline, async {
-            let mut pane_id = pane_id;
-            loop {
-                let failure =
-                    std::fs::read_to_string(self.0.directory.join("blocked")).unwrap_or_default();
-                if let Some(reason) = failure.strip_suffix('\n') {
-                    return Err(PtyError::CreateFailed(reason.into()));
-                }
-                let receipt =
-                    std::fs::read_to_string(self.0.directory.join("confirmed")).unwrap_or_default();
-                if let Some(helper_pid) =
-                    receipt.strip_suffix('\n').and_then(|pid| pid.parse().ok())
-                {
-                    #[cfg(target_os = "linux")]
-                    if let Some(start) = process_start(helper_pid) {
-                        if pane_id.is_none() {
-                            pane_id = process_argv(helper_pid).and_then(|argv| argv.get(9).cloned());
-                        }
-                        if let Some(id) = &pane_id
-                            && self.agent_running(socket, &session, id, helper_pid).await
-                            && process_start(helper_pid).as_deref() == Some(&start)
-                        {
-                            return Ok(ConfirmedClaudePane {
-                                pane: id.clone(),
-                                helper_pid,
-                                start,
-                                native_id: self.0.native_id.clone(),
-                            });
-                        }
-                    }
-                    #[cfg(target_os = "linux")]
-                    if !Path::new(&format!("/proc/{helper_pid}/exe")).exists() {
-                        // The helper may have published a specific error just before exiting.
-                        let blocked = std::fs::read_to_string(self.0.directory.join("blocked"));
-                        let reason = blocked.ok().unwrap_or_else(|| {
-                            "Claude resume blocked: the helper exited before confirming Claude in the pane. Use Restart to retry.".into()
-                        });
-                        return Err(PtyError::CreateFailed(reason.trim_end().into()));
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await;
-            result.unwrap_or_else(|_| Err(PtyError::CreateFailed(
-            "Claude resume pending: the launch has yet to confirm. Reopen the terminal to check its status.".into(),
-        )))
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn helper_matches(&self, pid: u32) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        let result = self.0.directory.join("result");
-        process_argv(pid).is_some_and(|argv| {
-            argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
-                && argv.get(3) == Some(&self.0.native_id)
-                && argv.get(4).is_some_and(|arg| Path::new(arg) == result)
-                && argv.get(7) == Some(&self.0.fence)
-        }) && std::fs::metadata(&self.0.executable).is_ok_and(|exe| {
-            std::fs::metadata(format!("/proc/{pid}/exe"))
-                .is_ok_and(|info| (info.dev(), info.ino()) == (exe.dev(), exe.ino()))
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn agent_running(
-        &self,
-        socket: &str,
-        session: &str,
-        pane_id: &str,
-        helper_pid: u32,
-    ) -> bool {
-        let Ok(output) = run_cli_tmux(&[
-            "-L",
-            socket,
-            "display-message",
-            "-p",
-            "-t",
-            pane_id,
-            "#{session_name}\t#{pane_id}\t#{pane_pid}",
-        ])
-        .await
-        else {
-            return false;
-        };
-        let output = String::from_utf8_lossy(&output.stdout);
-        let mut fields = output.trim_end().split('\t');
-        if fields.next() != Some(session) || fields.next() != Some(pane_id) {
-            return false;
-        }
-        let Some(pane_pid) = fields.next().and_then(|pid| pid.parse().ok()) else {
-            return false;
-        };
-        let Some(listing) = process_listing().await else {
-            return false;
-        };
-        let live_parent = |pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|stat| parse_proc_stat(&stat))
-                .filter(|(_, comm)| !comm.ends_with(" <defunct>"))
-                .map(|(parent, _)| parent)
-        };
-        let ancestor = |descendant, ancestor| {
-            let mut visited = HashSet::new();
-            let mut next = Some(descendant);
-            while let Some(pid) = next.filter(|pid| *pid > 0 && visited.insert(*pid)) {
-                if pid == ancestor {
-                    return true;
-                }
-                next = live_parent(pid);
-            }
-            false
-        };
-        let Some(helper_session) = process_session(helper_pid) else {
-            return false;
-        };
-        if !ancestor(helper_pid, pane_pid) || !self.helper_matches(helper_pid) {
-            return false;
-        }
-        let pinned = helper_pinned_pids(helper_pid);
-        pane_subtree_program_pids(&listing, helper_pid, "claude")
-            .into_iter()
-            .any(|child| {
-                child != helper_pid
-                    && ancestor(child, helper_pid)
-                    && pinned.contains(&child)
-                    && process_session(child) == Some(helper_session)
-                    && is_native_claude(child, &self.0.native_id)
-            })
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn helper_pinned_pids(helper_pid: u32) -> HashSet<u32> {
-    std::fs::read_dir(format!("/proc/{helper_pid}/fdinfo"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            std::fs::read_to_string(entry.path())
-                .ok()?
-                .lines()
-                .find_map(|line| line.strip_prefix("Pid:\t")?.parse().ok())
-        })
-        .collect()
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct ConfirmedClaudePane {
-    pane: String,
-    helper_pid: u32,
-    start: String,
-    native_id: String,
-}
-
-#[derive(PartialEq, Eq)]
-pub enum ClaudePaneResume {
-    Unguarded,
-    Pending,
-    Confirmed,
-}
-
-/// Find the live helper in its own pane even when another pane has focus.
-/// An unreadable session cannot prove a fresh pane.
-pub async fn workspace_claude_resume(
-    target: &CliTmuxTarget,
-    native_id: Option<&str>,
-    pty: &PtyService,
-) -> Option<ClaudePaneResume> {
-    #[cfg(target_os = "linux")]
-    {
-        let output = run_cli_tmux(&[
-            "-L",
-            &target.socket,
-            "list-panes",
-            "-s",
-            "-t",
-            &target.session_name,
-            "-F",
-            "#{session_name}\t#{pane_id}\t#{pane_pid}",
-        ])
-        .await
-        .ok()?;
-        let output = String::from_utf8_lossy(&output.stdout);
-        let mut rows = output.lines().peekable();
-        rows.peek()?;
-        let mut state = ClaudePaneResume::Unguarded;
-        for row in rows {
-            let (pane_state, _) = read_claude_pane(target, row, native_id, pty)?;
-            if pane_state != ClaudePaneResume::Unguarded {
-                if state != ClaudePaneResume::Unguarded {
-                    return Some(ClaudePaneResume::Pending);
-                }
-                state = pane_state;
-            }
-        }
-        Some(state)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (target, native_id, pty);
-        Some(ClaudePaneResume::Unguarded)
-    }
-}
-
-/// Verify the pinned Claude in the pane that receives terminal input.
-pub async fn confirmed_claude_pane(
-    target: &CliTmuxTarget,
-    native_id: &str,
-    pty: &PtyService,
-) -> Option<String> {
-    selected_confirmed_claude_pane(target, native_id, pty)
-        .await
-        .map(|confirmed| confirmed.pane)
-}
-
-pub async fn selected_confirmed_claude_pane(
-    target: &CliTmuxTarget,
-    native_id: &str,
-    pty: &PtyService,
-) -> Option<ConfirmedClaudePane> {
-    #[cfg(target_os = "linux")]
-    {
-        let (pane, root) = selected_cli_pane(target).await?;
-        read_claude_pane(
-            target,
-            &format!("{}\t{pane}\t{root}", target.session_name),
-            Some(native_id),
-            pty,
-        )?
-        .1
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (target, native_id, pty);
-        None
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn read_claude_pane(
-    target: &CliTmuxTarget,
-    row: &str,
-    native_id: Option<&str>,
-    pty: &PtyService,
-) -> Option<(ClaudePaneResume, Option<ConfirmedClaudePane>)> {
-    use std::os::unix::fs::MetadataExt;
-    let mut fields = row.split('\t');
-    if fields.next()? != target.session_name {
-        return None;
-    }
-    let pane = fields.next()?;
-    pane.strip_prefix('%')?.parse::<u32>().ok()?;
-    let root = fields.next()?.parse().ok()?;
-    let executable = pty
-        .resume_executable
-        .get()
-        .cloned()
-        .map_or_else(std::env::current_exe, Ok)
-        .and_then(std::fs::metadata)
-        .ok()?;
-    let workspace_id = target.workspace_id.to_string();
-    let mut state = ClaudePaneResume::Unguarded;
-    let mut confirmed = None;
-    for pid in std::iter::once(root).chain(descendant_pids(root)) {
-        let Some(argv) = process_argv(pid) else {
-            continue;
-        };
-        if argv.get(1).is_none_or(|arg| arg != CLAUDE_RESUME_COMMAND) {
-            continue;
-        }
-        let info = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
-        let current_executable = (info.dev(), info.ino()) == (executable.dev(), executable.ino());
-        let matching_pane = argv.get(6) == Some(&workspace_id)
-            && argv.get(8) == Some(&target.socket)
-            && argv.get(9).is_some_and(|arg| arg == pane);
-        if !current_executable && !matching_pane {
-            continue;
-        }
-        // A helper that survives a binary swap still blocks unguarded delivery.
-        if !current_executable || !matching_pane || state != ClaudePaneResume::Unguarded {
-            return Some((ClaudePaneResume::Pending, None));
-        }
-        state = ClaudePaneResume::Pending;
-        if let Some(native_id) = native_id
-            && argv.get(3).is_some_and(|arg| arg == native_id)
-            && let Some(start) = process_start(pid)
-            && let Some(session) = process_session(pid)
-        {
-            let descendants = descendant_pids(pid);
-            if helper_pinned_pids(pid).into_iter().any(|child| {
-                descendants.contains(&child)
-                    && process_session(child) == Some(session)
-                    && is_native_claude(child, native_id)
-            }) {
-                state = ClaudePaneResume::Confirmed;
-                confirmed = Some(ConfirmedClaudePane {
-                    pane: pane.to_owned(),
-                    helper_pid: pid,
-                    start,
-                    native_id: native_id.to_owned(),
-                });
-            }
-        }
-    }
-    Some((state, confirmed))
-}
-
-impl crate::LocalDeployment {
-    /// Dispatch before initializing the server, Tauri, or a multithreaded runtime.
-    pub fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
-        dispatch_claude_resume(init_warnings);
-    }
-}
-
-fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new(CLAUDE_RESUME_COMMAND)) {
-        return;
-    }
-    init_warnings();
-    #[cfg(target_os = "linux")]
-    {
-        let args = args.collect::<Vec<_>>();
-        let result = args.get(2).map(Path::new);
-        match run_claude_resume(&args) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                let message = format!("Claude resume blocked: {error}. Use Restart to retry.");
-                eprintln!("{message}");
-                if let Some(result) =
-                    result.filter(|path| path.file_name().is_some_and(|name| name == "result"))
-                    && let Ok(mut file) = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(result.with_file_name("blocked"))
-                {
-                    let _ = writeln!(file, "{message}");
-                    if let Some(directory) = result.parent() {
-                        finish_resume_receipts(directory);
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    eprintln!("Claude resume blocked: the helper requires Linux. Use Restart to retry.");
-    std::process::exit(CLAUDE_RESUME_BLOCKED);
-}
-
-pub fn handover_permit_request(attempt: Uuid, binding: Uuid) -> String {
-    format!("{attempt} {binding}\n")
-}
-
-#[cfg(target_os = "linux")]
-fn wait_for_handover_permit(
-    path: &Path,
-    attempt: Uuid,
-    binding: Uuid,
-) -> anyhow::Result<(
-    std::os::unix::net::UnixStream,
-    chrono::DateTime<chrono::Utc>,
-)> {
-    use std::os::unix::net::UnixStream;
-
-    use anyhow::Context;
-
-    let exchange = || -> std::io::Result<_> {
-        let mut stream = UnixStream::connect(path)?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
-        let request = handover_permit_request(attempt, binding);
-        stream.write_all(request.as_bytes())?;
-        let mut reply = vec![0; request.len()];
-        stream.read_exact(&mut reply)?;
-        let mut timestamp = [0; 8];
-        stream.read_exact(&mut timestamp)?;
-        stream.set_nonblocking(true)?;
-        Ok((
-            stream,
-            reply == request.as_bytes(),
-            i64::from_be_bytes(timestamp),
-        ))
-    };
-    let (stream, matched, timestamp) =
-        exchange().context("handover launch permit closed or unavailable")?;
-    anyhow::ensure!(
-        matched,
-        "handover launch permit names a different attempt or binding"
-    );
-    let granted_at = chrono::DateTime::from_timestamp_millis(timestamp)
-        .ok_or_else(|| anyhow::anyhow!("invalid handover launch permit timestamp"))?;
-    Ok((stream, granted_at))
-}
-
-#[cfg(target_os = "linux")]
-fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
-    use std::os::unix::process::ExitStatusExt;
-
-    use utils::claude_transcript_restore::{ConversationLock, RestoreError};
-
-    let [
-        database,
-        native_id,
-        result,
-        decoder,
-        workspace_id,
-        fence,
-        socket,
-        pane,
-        flags @ ..,
-    ] = args
-    else {
-        anyhow::bail!("missing helper arguments, including the tmux socket or --diagnostic");
-    };
-    let (permit, flags) = match flags {
-        [option, path, attempt, binding, flags @ ..] if option == "--launch-permit-socket" => {
-            let uuid = |value: &std::ffi::OsString| {
-                value
-                    .to_str()
-                    .and_then(|value| Uuid::parse_str(value).ok())
-                    .ok_or_else(|| anyhow::anyhow!("invalid handover permit identity"))
-            };
-            (
-                Some((Path::new(path), uuid(attempt)?, uuid(binding)?)),
-                flags,
-            )
-        }
-        [option, ..] if option == "--launch-permit-socket" => {
-            anyhow::bail!("missing handover permit arguments");
-        }
-        _ => (None, flags),
-    };
-    let socket = socket
-        .to_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("missing tmux socket"))?;
-    let pane = pane
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("invalid tmux pane"))?;
-    let diagnostic = socket == "--diagnostic" && pane.is_empty();
-    anyhow::ensure!(
-        diagnostic
-            || (socket != "--diagnostic"
-                && pane
-                    .strip_prefix('%')
-                    .is_some_and(|id| id.parse::<u32>().is_ok())),
-        "missing exact tmux pane"
-    );
-    let native_id = native_id
-        .to_str()
-        .filter(|value| Uuid::parse_str(value).is_ok_and(|id| id.to_string() == *value))
-        .ok_or_else(|| anyhow::anyhow!("conversation ID must be a canonical lowercase UUID"))?;
-    let database = Path::new(database);
-    let workspace = workspace_id
-        .to_str()
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or_else(|| anyhow::anyhow!("invalid workspace reservation ID"))?;
-    let fence = fence
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("invalid workspace reservation fence"))?;
-    anyhow::ensure!(
-        permit.is_none() || (!diagnostic && fence != "--queued"),
-        "handover requires its own pane reservation"
-    );
-    let queued_attempt = if fence == "--queued" {
-        anyhow::ensure!(!diagnostic, "queued resume requires a pane");
-        helper_in_pane(socket, pane, workspace)?;
-        let attempt = Path::new(result)
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.rsplit_once('.'))
-            .and_then(|(_, id)| Uuid::parse_str(id).ok())
-            .ok_or_else(|| anyhow::anyhow!("missing queued resume attempt ID"))?;
-        let ready = database
-            .with_file_name("cli-resume-ready")
-            .join(queued_resume_ready_name(workspace));
-        let directory = queued_resume_directory(&ready, attempt);
-        anyhow::ensure!(
-            Path::new(result) == directory.join("result"),
-            "invalid queued resume receipt path"
-        );
-        let consumed = std::fs::read_to_string(directory.join("consumed"))?;
-        let receipt: Vec<_> = consumed.split_whitespace().collect();
-        anyhow::ensure!(
-            matches!(receipt.as_slice(), [_, id, binding, waiter]
-            if *id == native_id && Uuid::parse_str(binding).ok() == Some(attempt) && Uuid::parse_str(waiter).is_ok())
-                && !directory.join("expired").try_exists()?,
-            "queued resume signal expired or did not match this attempt"
-        );
-        let consumer = std::fs::read_to_string(directory.join("consumer"))?;
-        let mut fields = consumer.split_whitespace();
-        anyhow::ensure!(
-            fields.next() == receipt.get(3).copied() && fields.next() == Some(pane),
-            "queued resume signal names a different pane"
-        );
-        let helper = std::process::id();
-        let start = process_start(helper)
-            .ok_or_else(|| anyhow::anyhow!("could not identify the queued resume helper"))?;
-        write_private_file(
-            &directory.join("helper.tmp"),
-            format!("{helper} {start}\n").as_bytes(),
-        )?;
-        std::fs::rename(directory.join("helper.tmp"), directory.join("helper"))?;
-        Some(attempt)
-    } else {
-        None
-    };
-    let queued_reservation;
-    let fence = if let Some(attempt) = queued_attempt {
-        use db::models::{
-            cli_pane_binding::CliPaneBinding, execution_process::ExecutionProcess,
-            workspace_spawn_reservation::SpawnReservationHolder,
-        };
-
-        queued_reservation = read_resume_database(database, false, |pool| async move {
-            let reservation =
-                WorkspaceSpawnReservation::acquire(&pool, workspace, SpawnReservationHolder::Cli)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("another writer is starting"))?;
-            let check = async {
-                let binding = CliPaneBinding::find_active_for_workspace(&pool, workspace)
-                    .await?
-                    .filter(|binding| {
-                        binding.id == attempt
-                            && binding.claude_session_id.as_deref() == Some(native_id)
-                    })
-                    .ok_or_else(|| anyhow::anyhow!("queued resume binding is no longer active"))?;
-                anyhow::ensure!(
-                    !ExecutionProcess::has_running_coding_agent_for_session(
-                        &pool,
-                        binding.session_id
-                    )
-                    .await?,
-                    "an executor still owns the conversation"
-                );
-                Ok::<(), anyhow::Error>(())
-            }
-            .await;
-            if let Err(error) = check {
-                WorkspaceSpawnReservation::release(&pool, workspace, &reservation.fence).await?;
-                return Err(error);
-            }
-            Ok(reservation)
-        })?;
-        queued_reservation.fence.as_str()
-    } else {
-        fence
-    };
-    let release = || {
-        read_resume_database(database, false, |pool| async move {
-            let released = WorkspaceSpawnReservation::release_cli(&pool, workspace, fence).await?;
-            anyhow::ensure!(released, "CLI writer reservation expired or changed owner");
-            Ok(())
-        })
-    };
-    let done = &AtomicBool::new(false);
-    let lost = &AtomicBool::new(false);
-    let mut confirmed = false;
-    let run = thread::scope(|scope| {
-        let renew = scope.spawn(|| {
-            while !done.load(Ordering::Acquire) {
-                let result = read_resume_database(database, false, |pool| async move {
-                    let renewed =
-                        WorkspaceSpawnReservation::renew_cli(&pool, workspace, fence).await?;
-                    anyhow::ensure!(
-                        renewed.is_some(),
-                        "CLI writer reservation expired or changed owner"
-                    );
-                    Ok(())
-                });
-                if let Err(error) = result {
-                    if !done.load(Ordering::Acquire) {
-                        lost.store(true, Ordering::Release);
-                        tracing::warn!(%error, "Claude helper lost its writer reservation");
-                    }
-                    break;
-                }
-                thread::park_timeout(std::time::Duration::from_secs(5));
-            }
-        });
-        let launch = (|| {
-            let home = std::env::var_os("HOME")
-                .filter(|path| !path.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("HOME is missing"))?;
-            let config = std::env::var_os("CLAUDE_CONFIG_DIR");
-            let cwd = std::env::current_dir()?;
-            let attempt_dir = Path::new(result)
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("missing attempt directory"))?;
-            read_resume_database(database, true, |pool| async move {
-                let mut connection = pool.acquire().await?;
-                valid_resume_reservation(&mut connection, workspace, fence).await
-            })?;
-            if !diagnostic {
-                helper_in_pane(socket, pane, workspace)?;
-            }
-            let lock = ConversationLock::acquire(
-                Path::new(&home),
-                config.as_deref().map(Path::new),
-                &cwd,
-                native_id,
-                unsafe { libc::geteuid() },
-            );
-            let lock = match lock {
-                Ok(lock) => Some(lock),
-                Err(RestoreError::NoStore) => None,
-                Err(error) => return Err(error.into()),
-            };
-            let activity = (|| {
-                use std::{cell::RefCell, io::Read};
-
-                let grant = RefCell::new(None::<std::os::unix::net::UnixStream>);
-                let check_permit = |ready, spawned| -> anyhow::Result<bool> {
-                    let mut grant = grant.borrow_mut();
-                    let Some(stream) = grant.as_mut() else {
-                        return Ok(true);
-                    };
-                    let mut byte = 0;
-                    let result = match stream.read(std::slice::from_mut(&mut byte)) {
-                        // After durable consumption and spawn, a disconnected server leaves
-                        // the verified child for reconciliation. Only an explicit revocation kills it.
-                        Ok(0) if spawned => {
-                            grant.take();
-                            return Ok(ready);
-                        }
-                        Ok(1) if ready && byte == b'+' => true,
-                        Ok(1) => anyhow::bail!("handover launch permit revoked"),
-                        Ok(_) => {
-                            anyhow::bail!("handover launch permit closed before Claude started")
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
-                        Err(error) => return Err(error.into()),
-                    };
-                    if result {
-                        grant.take();
-                    }
-                    Ok(result)
-                };
-                let hint = read_resume_database(database, true, |pool| async move {
-                    let rows = db::models::cli_native_file::CliNativeFile::list_latest_by_sid(
-                        &pool, native_id,
-                    )
-                    .await?;
-                    match rows.as_slice() {
-                        [] => Ok(None),
-                        [row] => Ok(Some(Path::new(&row.dir_path).join(&row.file_name))),
-                        _ => anyhow::bail!("multiple inventory paths for the conversation"),
-                    }
-                })?;
-                // Adopt children that outlive a decoder or launcher, including detached children.
-                if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-                if let Some(lock) = &lock {
-                    lock.prepare_with_decoder(
-                        hint.as_deref(),
-                        || {
-                            if decoder.is_empty() {
-                                utils::shell::resolve_executable_path_blocking("zstd")
-                                    .unwrap_or_default()
-                            } else {
-                                PathBuf::from(decoder)
-                            }
-                        },
-                        &Default::default(),
-                        None,
-                    )?;
-                } else if hint.is_some() {
-                    anyhow::bail!("inventory conflicts with the absent Claude projects store");
-                }
-
-                supervise_claude_child(
-                    flags,
-                    native_id,
-                    !diagnostic,
-                    permit.is_some(),
-                    |command| {
-                        // The read-only check keeps the helper out of the writer queue for a lost fence.
-                        read_resume_database(database, true, |pool| async move {
-                            let mut connection = pool.acquire().await?;
-                            valid_resume_reservation(&mut connection, workspace, fence).await
-                        })?;
-                        let mut receipt = std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(result)?;
-                        writeln!(receipt, "{}", std::process::id())?;
-                        drop(receipt);
-                        let granted_at = if let Some((path, attempt, binding)) = permit {
-                            let (stream, granted_at) =
-                                wait_for_handover_permit(path, attempt, binding)?;
-                            grant.replace(Some(stream));
-                            check_permit(false, false)?;
-                            Some(granted_at)
-                        } else {
-                            None
-                        };
-                        let _gate = resume_start_gate(attempt_dir, 0)?;
-                        if !diagnostic {
-                            helper_in_pane(socket, pane, workspace)?;
-                        }
-                        read_resume_database(database, false, |pool| async move {
-                            // Release and takeover also write this database. Keep the writer lock
-                            // from the final check until the child has crossed exec.
-                            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-                            let expiry =
-                                valid_resume_reservation(&mut tx, workspace, fence).await?;
-                            if let (Some((_, attempt, binding)), Some(granted_at)) =
-                                (permit, granted_at)
-                            {
-                                let current = db::models::session_handover::SessionHandover::consume_fallback_permit(
-                                    &mut tx, workspace, attempt, binding, native_id, granted_at,
-                                ).await?;
-                                anyhow::ensure!(
-                                    current,
-                                    "handover launch permit no longer matches the binding"
-                                );
-                                check_permit(false, false)?;
-                            }
-                            if let Some(attempt) = queued_attempt {
-                                let current = sqlx::query_scalar::<_, bool>(
-                                    "SELECT EXISTS (SELECT 1 FROM cli_pane_bindings WHERE id = ? AND workspace_id = ? AND claude_session_id = ? AND released_at IS NULL)",
-                                )
-                                .bind(attempt).bind(workspace).bind(native_id)
-                                .fetch_one(&mut *tx).await?;
-                                anyhow::ensure!(
-                                    current,
-                                    "queued resume binding is no longer active"
-                                );
-                            }
-                            anyhow::ensure!(
-                                !lost.load(Ordering::Acquire),
-                                "CLI writer reservation expired or changed owner"
-                            );
-                            anyhow::ensure!(
-                                chrono::Utc::now() < expiry,
-                                "CLI writer reservation expired before Claude could start"
-                            );
-                            let child = command.spawn()?;
-                            if let Err(error) = tx.commit().await {
-                                if permit.is_some() {
-                                    return Err(error.into());
-                                }
-                                tracing::warn!(%error, "could not close the Claude spawn transaction cleanly");
-                            }
-                            Ok(child)
-                        })
-                    },
-                    |ready| {
-                        anyhow::ensure!(
-                            !lost.load(Ordering::Acquire),
-                            "CLI writer reservation expired or changed owner"
-                        );
-                        Ok(check_permit(ready, true)?
-                            && ready
-                            && !diagnostic
-                            && helper_in_pane(socket, pane, workspace)?)
-                    },
-                    || {
-                        done.store(true, Ordering::Release);
-                        renew.thread().unpark();
-                        if permit.is_none() {
-                            release()?;
-                        }
-                        writeln!(
-                            std::fs::File::create_new(attempt_dir.join("confirmed"))?,
-                            "{}",
-                            std::process::id()
-                        )?;
-                        confirmed = true;
-                        if permit.is_none() {
-                            finish_resume_receipts(attempt_dir);
-                        }
-                        Ok(())
-                    },
-                )
-            })();
-            if activity.is_err() || !confirmed {
-                reap_failed_resume();
-            }
-            drop(lock);
-            activity
-        })();
-        done.store(true, Ordering::Release);
-        renew.thread().unpark();
-        launch
-    });
-    if !confirmed && let Err(error) = release() {
-        tracing::warn!(%error, "could not release the Claude helper reservation");
-    }
-    let status = run?;
-    if confirmed && permit.is_some() {
-        let attempt_dir = Path::new(result)
-            .parent()
-            .expect("validated attempt directory");
-        finish_resume_receipts(attempt_dir);
-    }
-    anyhow::ensure!(
-        confirmed || diagnostic,
-        "the helper exited before confirming Claude in the pane"
-    );
-    Ok(status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
-}
-
-#[cfg(target_os = "linux")]
-fn helper_in_pane(socket: &str, pane: &str, workspace: Uuid) -> anyhow::Result<bool> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let output = runtime
-        .block_on(run_cli_tmux(&[
-            "-L",
-            socket,
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            "#{session_name}\t#{pane_id}\t#{pane_pid}",
-        ]))
-        .map_err(|_| anyhow::anyhow!("could not verify the Claude helper pane"))?;
-    let output = String::from_utf8_lossy(&output.stdout);
-    let mut fields = output.trim_end().split('\t');
-    let session = cli_tmux_session_name(workspace);
-    anyhow::ensure!(
-        fields.next() == Some(session.as_str()) && fields.next() == Some(pane),
-        "Claude helper is outside the attempt pane"
-    );
-    let root = fields
-        .next()
-        .and_then(|word| word.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("could not read the attempt pane process"))?;
-    let helper = std::process::id();
-    anyhow::ensure!(
-        root == helper || descendant_pids(root).contains(&helper),
-        "Claude helper is outside the attempt pane"
-    );
-    Ok(true)
-}
-
-#[cfg(target_os = "linux")]
-fn finish_resume_receipts(directory: &Path) {
-    let _ = std::fs::File::create(directory.join("finished"));
-    if directory.join("abandoned").exists() {
-        remove_resume_receipts(directory);
-    }
-}
-
-#[cfg(target_os = "linux")]
-async fn valid_resume_reservation(
-    connection: &mut sqlx::SqliteConnection,
-    workspace_id: Uuid,
-    fence: &str,
-) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-    WorkspaceSpawnReservation::valid_cli_expiry(connection, workspace_id, fence)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("CLI writer reservation expired or changed owner"))
-}
-
-#[cfg(target_os = "linux")]
-fn read_resume_database<T, F: std::future::Future<Output = anyhow::Result<T>>>(
-    database: &Path,
-    read_only: bool,
-    read: impl FnOnce(sqlx::SqlitePool) -> F,
-) -> anyhow::Result<T> {
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        anyhow::ensure!(
-            database.is_absolute(),
-            "inventory database path must be absolute"
-        );
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(database)
-                    .busy_timeout(std::time::Duration::from_secs(30))
-                    .read_only(read_only),
-            )
-            .await?;
-        let result = read(pool.clone()).await;
-        pool.close().await;
-        result
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn probe_confirmation_before(
-    deadline: Option<Instant>,
-    now: impl Fn() -> Instant,
-    probe: impl FnOnce() -> anyhow::Result<bool>,
-) -> anyhow::Result<bool> {
-    let check = || {
-        anyhow::ensure!(
-            deadline.is_none_or(|deadline| now() < deadline),
-            "Claude confirmation deadline expired"
-        );
-        Ok(())
-    };
-    check()?;
-    let ready = probe()?;
-    check()?;
-    Ok(ready)
-}
-
-#[cfg(target_os = "linux")]
-fn supervise_claude_child(
-    flags: &[std::ffi::OsString],
-    native_id: &str,
-    require_confirmation: bool,
-    handover: bool,
-    spawn: impl FnOnce(&mut std::process::Command) -> anyhow::Result<std::process::Child>,
-    mut probe_confirmation: impl FnMut(bool) -> anyhow::Result<bool>,
-    mut confirm: impl FnMut() -> anyhow::Result<()>,
-) -> anyhow::Result<std::process::ExitStatus> {
-    use std::{
-        io,
-        os::unix::process::{CommandExt, ExitStatusExt},
-        sync::atomic::AtomicU32,
-    };
-
-    use anyhow::Context;
-
-    static PENDING: AtomicU32 = AtomicU32::new(0);
-    extern "C" fn relay(signal: libc::c_int) {
-        if matches!(signal, libc::SIGHUP | libc::SIGTERM | libc::SIGUSR1) {
-            PENDING.fetch_or(1 << signal, Ordering::Relaxed);
-        }
-    }
-    fn check(result: libc::c_int) -> io::Result<()> {
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    // Block delivery across fork and registration. Caught dispositions reset at exec.
-    let mut mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-    let mut original = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-    check(unsafe { libc::sigemptyset(&mut mask) })?;
-    for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
-        check(unsafe { libc::sigaddset(&mut mask, signal) })?;
-    }
-    check(unsafe { libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut original) })?;
-    let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
-    action.sa_sigaction = relay as *const () as usize;
-    action.sa_flags = libc::SA_RESTART;
-    check(unsafe { libc::sigemptyset(&mut action.sa_mask) })?;
-    for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
-        check(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) })?;
-    }
-    if handover {
-        check(unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) })?;
-    }
-    let mut command = std::process::Command::new("claude");
-    command.args(flags).args(["--resume", native_id]);
-    unsafe {
-        command.pre_exec(move || {
-            check(libc::sigprocmask(
-                libc::SIG_SETMASK,
-                &original,
-                std::ptr::null_mut(),
-            ))
-        });
-    }
-    let mut child = spawn(&mut command)?;
-    let launcher_pid = child.id();
-    let confirmation_deadline = Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT;
-    let mut confirmed = false;
-    if let Err(error) =
-        check(unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) })
-    {
-        reap_failed_resume();
-        return Err(error.into());
-    }
-
-    let mut native = HashMap::new();
-    let mut native_status = None;
-    let result = (|| loop {
-        anyhow::ensure!(
-            PENDING.load(Ordering::Relaxed) & (1 << libc::SIGUSR1) == 0,
-            "handover launch permit revoked"
-        );
-        let launcher_status = child.try_wait()?;
-        for pid in descendant_pids(std::process::id())
-            .into_iter()
-            .filter(|pid| is_native_claude(*pid, native_id))
-        {
-            if let std::collections::hash_map::Entry::Vacant(entry) = native.entry(pid) {
-                let fd = match open_pidfd(pid) {
-                    Ok(fd) => fd,
-                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
-                    Err(error) => return Err(error).context("could not pin native Claude"),
-                };
-                if pidfd_exited(&fd) || !is_native_claude(pid, native_id) {
-                    continue;
-                }
-                anyhow::ensure!(
-                    process_session(pid) == process_session(std::process::id()),
-                    "native Claude left the helper session"
-                );
-                entry.insert(fd);
-            }
-        }
-        for signal in [libc::SIGHUP, libc::SIGTERM] {
-            if PENDING.fetch_and(!(1 << signal), Ordering::Relaxed) & (1 << signal) == 0 {
-                continue;
-            }
-            if launcher_status.is_none() && !native.contains_key(&child.id()) {
-                // The unreaped direct child pins this PID.
-                unsafe { libc::kill(child.id() as i32, signal) };
-            }
-            for fd in native.values() {
-                use std::os::fd::AsRawFd;
-                unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        fd.as_raw_fd(),
-                        signal,
-                        std::ptr::null::<libc::siginfo_t>(),
-                        0,
-                    )
-                };
-            }
-        }
-        let mut live_native = false;
-        native.retain(|pid, fd| {
-            if !pidfd_exited(fd) {
-                live_native = true;
-                return true;
-            }
-            if *pid == launcher_pid {
-                return launcher_status.is_none();
-            }
-            // POLLHUP on a pidfd means the original process has been reaped.
-            if pidfd_reaped(fd) {
-                return false;
-            }
-            use std::os::fd::AsRawFd;
-            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-            // ECHILD can mean the launcher still owns the zombie.
-            if unsafe {
-                libc::waitid(
-                    libc::P_PIDFD,
-                    fd.as_raw_fd() as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG,
-                )
-            } != 0
-            {
-                return true;
-            }
-            let status = match info.si_code {
-                libc::CLD_EXITED => (unsafe { info.si_status() }) << 8,
-                libc::CLD_KILLED => unsafe { info.si_status() },
-                libc::CLD_DUMPED => (unsafe { info.si_status() }) | 128,
-                _ => return true,
-            };
-            native_status = Some(std::process::ExitStatus::from_raw(status));
-            false
-        });
-        for pid in direct_children(std::process::id()) {
-            if pid != launcher_pid && !native.contains_key(&pid) {
-                // Only adopted children are ours to reap here.
-                unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
-            }
-        }
-        if !confirmed {
-            let ready = probe_confirmation_before(
-                require_confirmation.then_some(confirmation_deadline),
-                Instant::now,
-                || probe_confirmation(live_native),
-            )?;
-            if ready {
-                confirm()?;
-                confirmed = true;
-            }
-        }
-        if let Some(status) = launcher_status
-            && native.is_empty()
-        {
-            return Ok(native_status.unwrap_or(status));
-        }
-        // A signal during ppoll interrupts it. A signal just before ppoll waits at most one tick.
-        let interval = if confirmed { 1_000_000_000 } else { 25_000_000 };
-        let timeout = libc::timespec {
-            tv_sec: interval / 1_000_000_000,
-            tv_nsec: interval % 1_000_000_000,
-        };
-        unsafe { libc::ppoll(std::ptr::null_mut(), 0, &timeout, std::ptr::null()) };
-    })();
-    if result.is_err() {
-        reap_failed_resume();
-    }
-    result
-}
-
-#[cfg(target_os = "linux")]
-fn resume_start_gate(directory: &Path, flags: i32) -> std::io::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    let file = std::fs::File::open(directory.join("gate"))?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | flags) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(file)
-}
-
-#[cfg(target_os = "linux")]
-pub fn pin_handover_helper(
-    pid: u32,
-    start: &str,
-    result: &Path,
-) -> std::io::Result<std::os::fd::OwnedFd> {
-    let fd = open_pidfd(pid)?;
-    if !pidfd_exited(&fd)
-        && process_start(pid).as_deref() == Some(start)
-        && process_argv(pid).is_some_and(|argv| {
-            argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
-                && argv.get(4).is_some_and(|arg| Path::new(arg) == result)
-                && argv
-                    .get(10)
-                    .is_some_and(|arg| arg == "--launch-permit-socket")
-        })
-    {
-        Ok(fd)
-    } else {
-        Err(std::io::Error::other("handover helper identity mismatch"))
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn handover_native_matches(
-    helper: u32,
-    start: &str,
-    native: u32,
-    id: &str,
-    pinned: bool,
-) -> bool {
-    process_start(helper).as_deref() == Some(start)
-        && process_session(helper).is_some_and(|session| process_session(native) == Some(session))
-        && (!pinned || helper_pinned_pids(helper).contains(&native))
-        && descendant_pids(helper).contains(&native)
-        && is_native_claude(native, id)
-}
-
-#[cfg(target_os = "linux")]
-fn process_start(pid: u32) -> Option<String> {
-    utils::process::process_start_time(pid).ok()
-}
-
-#[cfg(target_os = "linux")]
-fn process_session(pid: u32) -> Option<i32> {
-    let session = unsafe { libc::getsid(pid as i32) };
-    (session > 0).then_some(session)
-}
-
-#[cfg(target_os = "linux")]
-fn descendant_pids(root: u32) -> Vec<u32> {
-    let mut pending = vec![root];
-    let mut visited = HashSet::new();
-    let mut result = Vec::new();
-    while let Some(pid) = pending.pop() {
-        if !visited.insert(pid) {
-            continue;
-        }
-        if pid != root {
-            result.push(pid);
-        }
-        pending.extend(direct_children(pid));
-    }
-    result
-}
-
-#[cfg(target_os = "linux")]
-fn direct_children(pid: u32) -> impl Iterator<Item = u32> {
-    std::fs::read_dir(format!("/proc/{pid}/task"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|task| std::fs::read_to_string(task.path().join("children")).ok())
-        .flat_map(|text| {
-            text.split_whitespace()
-                .filter_map(|pid| pid.parse().ok())
-                .collect::<Vec<_>>()
-        })
-}
-
-#[cfg(target_os = "linux")]
-fn is_native_claude(pid: u32, native_id: &str) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    parse_proc_stat(&stat).is_some_and(|(_, comm)| comm == "claude")
-        && process_argv(pid).is_some_and(|argv| {
-            argv.windows(2)
-                .last()
-                .is_some_and(|pair| pair == ["--resume", native_id])
-        })
-}
-
-#[cfg(target_os = "linux")]
-fn open_pidfd(pid: u32) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
-}
-
-#[cfg(target_os = "linux")]
-fn pidfd_signal(fd: &std::os::fd::OwnedFd, signal: i32) {
-    use std::os::fd::AsRawFd;
-    unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            fd.as_raw_fd(),
-            signal,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    };
-}
-
-#[cfg(target_os = "linux")]
-pub fn stop_handover_helper(fd: &std::os::fd::OwnedFd) {
-    pidfd_signal(fd, libc::SIGUSR1);
-    pidfd_signal(fd, libc::SIGCONT);
-}
-
-#[cfg(target_os = "linux")]
-pub fn handover_helper_exited(fd: &std::os::fd::OwnedFd) -> bool {
-    pidfd_exited(fd)
-}
-
-#[cfg(target_os = "linux")]
-pub fn handover_process_exited(pid: u32, start: &str) -> std::io::Result<bool> {
-    match open_pidfd(pid) {
-        Ok(fd) => Ok(pidfd_exited(&fd) || process_start(pid).is_some_and(|actual| actual != start)),
-        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn pidfd_exited(fd: &std::os::fd::OwnedFd) -> bool {
-    pidfd_events(fd) & libc::POLLIN != 0
-}
-
-#[cfg(target_os = "linux")]
-fn pidfd_reaped(fd: &std::os::fd::OwnedFd) -> bool {
-    use std::os::fd::AsRawFd;
-
-    pidfd_events(fd) & libc::POLLHUP != 0
-        || std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
-            .is_ok_and(|info| info.lines().any(|line| line == "Pid:\t-1"))
-}
-
-#[cfg(target_os = "linux")]
-fn pidfd_events(fd: &std::os::fd::OwnedFd) -> libc::c_short {
-    use std::os::fd::AsRawFd;
-    let mut poll = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    if unsafe { libc::poll(&mut poll, 1, 0) } > 0 {
-        poll.revents
-    } else {
-        0
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn signal_resume_descendants(root: u32, signal: i32) {
-    for pid in descendant_pids(root).into_iter().rev() {
-        let Some(start) = process_start(pid) else {
-            continue;
-        };
-        if let Ok(fd) = open_pidfd(pid)
-            && process_start(pid).as_deref() == Some(&start)
-            && descendant_pids(root).contains(&pid)
-        {
-            pidfd_signal(&fd, signal);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn reap_failed_resume() {
-    // Kill from the leaves up. The subreaper catches children that fork or detach.
-    let grace = Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        signal_resume_descendants(
-            std::process::id(),
-            if Instant::now() < grace {
-                libc::SIGTERM
-            } else {
-                libc::SIGKILL
-            },
-        );
-        loop {
-            let waited = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
-            if waited > 0 {
-                continue;
-            }
-            if waited < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-                return;
-            }
-            break;
-        }
-        thread::sleep(std::time::Duration::from_millis(25));
-    }
 }
 
 /// Shell prefix that unsets a parent Claude Code session's variables
@@ -2024,18 +385,14 @@ fn cli_prompt_file_path(workspace_id: Uuid) -> PathBuf {
         .join(format!("{}.txt", workspace_id.simple()))
 }
 
-pub(crate) const RESUME_READY_TTL_SECS: u64 = 60;
+const RESUME_READY_TTL_SECS: u64 = 60;
 
 /// A busy pane's resume hand-off file. It lives beside other backend-owned
 /// transient assets, never in the Claude native store.
 pub fn cli_resume_ready_file_path(workspace_id: Uuid) -> PathBuf {
     utils::assets::asset_dir()
         .join("cli-resume-ready")
-        .join(queued_resume_ready_name(workspace_id))
-}
-
-fn queued_resume_ready_name(workspace_id: Uuid) -> String {
-    format!("{}.resume-v2.ready", workspace_id.simple())
+        .join(format!("{}.ready", workspace_id.simple()))
 }
 
 fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
@@ -2070,191 +427,21 @@ fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn resume_waiter_path(path: &Path, waiter: Uuid) -> PathBuf {
-    path.with_extension(format!("ready.waiter-{waiter}"))
-}
-
-pub(crate) async fn ready_resume_waiter(target: &CliTmuxTarget) -> anyhow::Result<Option<Uuid>> {
-    let path = cli_resume_ready_file_path(target.workspace_id);
-    let Some(directory) = path.parent() else {
-        return Ok(None);
-    };
-    let files = match std::fs::read_dir(directory) {
-        Ok(files) => files,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let ready_name = queued_resume_ready_name(target.workspace_id);
-    let prefix = format!("{ready_name}.waiter-");
-    let mut waiter = None;
-    for file in files {
-        let file = file?;
-        let name = file.file_name();
-        let Some(id) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(&prefix))
-            .and_then(|id| Uuid::parse_str(id).ok())
-        else {
-            continue;
-        };
-        let Ok(record) = std::fs::read_to_string(file.path()) else {
-            continue;
-        };
-        let mut fields = record.split_whitespace();
-        if fields.next() != Some(id.to_string().as_str()) {
-            continue;
-        }
-        let (Some(pane), Some(pid)) = (
-            fields.next(),
-            fields.next().and_then(|pid| pid.parse::<u32>().ok()),
-        ) else {
-            continue;
-        };
-        if pane
-            .strip_prefix('%')
-            .is_none_or(|id| id.parse::<u32>().is_err())
-        {
-            continue;
-        }
-        let Ok(row) = run_cli_tmux(&[
-            "-L",
-            &target.socket,
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            "#{session_name}\t#{pane_id}\t#{pane_pid}",
-        ])
-        .await
-        else {
-            continue;
-        };
-        if String::from_utf8_lossy(&row.stdout).trim_end()
-            != format!("{}\t{pane}\t{pid}", target.session_name)
-        {
-            continue;
-        }
-        #[cfg(target_os = "linux")]
-        if !process_argv(pid).is_some_and(|args| {
-            args.iter()
-                .any(|arg| arg.contains(&ready_name) && arg.contains(&format!(".waiter-{id}")))
-        }) {
-            continue;
-        }
-        anyhow::ensure!(
-            waiter.replace(id).is_none(),
-            "multiple CLI resume waiters in the workspace"
-        );
-    }
-    Ok(waiter)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) async fn queued_resume_consumer_alive(
-    target: &CliTmuxTarget,
-    directory: &Path,
-) -> anyhow::Result<bool> {
-    let consumer = std::fs::read_to_string(directory.join("consumer"))?;
-    let mut fields = consumer.split_whitespace();
-    let waiter: Uuid = fields
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("missing resume consumer attempt"))?
-        .parse()?;
-    let pane = fields
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("missing resume consumer pane"))?;
-    let root: u32 = fields
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("missing resume consumer PID"))?
-        .parse()?;
-    let rows = run_cli_tmux(&[
-        "-L",
-        &target.socket,
-        "list-panes",
-        "-s",
-        "-t",
-        &target.session_name,
-        "-F",
-        "#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
-    ])
-    .await
-    .map_err(anyhow::Error::msg)?;
-    let expected = format!("{}\t{pane}\t{root}\t0", target.session_name);
-    if !String::from_utf8_lossy(&rows.stdout)
-        .lines()
-        .any(|row| row == expected)
-    {
-        return Ok(false);
-    }
-    let identity = match std::fs::read_to_string(directory.join("helper")) {
-        Ok(identity) => identity,
-        // Before the helper starts, the pane must still be the exact bootstrap.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(process_argv(root).is_some_and(|args| {
-                let marker = format!(".waiter-{waiter}");
-                args.iter().any(|arg| arg.contains(&marker))
-            }));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let (pid, start) = identity
-        .trim_end()
-        .split_once(' ')
-        .ok_or_else(|| anyhow::anyhow!("missing queued helper identity"))?;
-    let pid: u32 = pid.parse()?;
-    Ok(process_start(pid).as_deref() == Some(start) && descendant_pids(root).contains(&pid))
-}
-
-pub(crate) fn queued_resume_directory(path: &Path, attempt: Uuid) -> PathBuf {
-    let mut directory = path.as_os_str().to_owned();
-    directory.push(format!(".{attempt}"));
-    directory.into()
-}
-
-fn write_cli_resume_ready_file_at(
-    path: &Path,
-    sid: &str,
-    attempt: Uuid,
-    now: SystemTime,
-    waiter: Option<Uuid>,
-) -> std::io::Result<()> {
+fn write_cli_resume_ready_file_at(path: &Path, sid: &str, now: SystemTime) -> std::io::Result<()> {
     let _ = Uuid::parse_str(sid)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let timestamp = now
         .duration_since(UNIX_EPOCH)
         .map_err(std::io::Error::other)?
         .as_secs();
-    let directory = queued_resume_directory(path, attempt);
-    let gate = directory.join("gate");
-    if gate.try_exists()? {
-        return Ok(());
-    }
-    let staging = directory.join("signal");
-    let waiter = waiter.map(|id| format!(" {id}")).unwrap_or_default();
-    write_private_file(
-        &staging,
-        format!("{timestamp} {sid} {attempt}{waiter}\n").as_bytes(),
-    )?;
-    std::fs::File::create_new(&gate)?;
-    if let Err(error) = std::fs::rename(&staging, path) {
-        let _ = std::fs::remove_file(gate);
-        return Err(error);
-    }
-    Ok(())
+    write_private_file(path, format!("{timestamp} {sid}\n").as_bytes())
 }
 
-pub(crate) fn write_cli_resume_ready_file(
-    workspace_id: Uuid,
-    sid: &str,
-    attempt: Uuid,
-    waiter: Uuid,
-) -> std::io::Result<()> {
+pub fn write_cli_resume_ready_file(workspace_id: Uuid, sid: &str) -> std::io::Result<()> {
     write_cli_resume_ready_file_at(
         &cli_resume_ready_file_path(workspace_id),
         sid,
-        attempt,
         SystemTime::now(),
-        Some(waiter),
     )
 }
 
@@ -2351,12 +538,8 @@ impl Drop for CliPromptDelivery {
 /// sessions. Respawn breaks that premise, so a restart bootstrap that could
 /// carry a prompt would be able to re-deliver or double-deliver a parked one.
 /// Keeping the prompt out by construction is what makes respawn safe here.
-pub fn cli_restart_bootstrap(
-    spec: &CliLaunchSpec,
-    resume_session_id: Option<&str>,
-    attempt: Option<&ClaudeResumeAttempt>,
-) -> String {
-    cli_bootstrap_with_exit(spec, resume_session_id, None, false, None, "", attempt)
+pub fn cli_restart_bootstrap(spec: &CliLaunchSpec, resume_session_id: Option<&str>) -> String {
+    cli_bootstrap(spec, resume_session_id, None, false, None)
 }
 
 /// Uses the CLI prompt transport and records process exit across server restarts.
@@ -2404,8 +587,7 @@ pub fn cli_handover_bootstrap(
             prompt_file.as_deref(),
             false,
             None,
-            &on_exit,
-            None,
+            &on_exit
         )
     ))
 }
@@ -2470,7 +652,7 @@ pub async fn respawn_cli_tmux_pane(
     program: &str,
     working_dir: &Path,
     bootstrap: &str,
-) -> Result<String, PtyError> {
+) -> Result<(), PtyError> {
     if !tmux_available() {
         tracing::warn!(%workspace_id, caller = "restart_agent", success = false, error = "tmux unavailable", "CLI pane respawn failed");
         return Err(PtyError::CreateFailed("tmux is not available".to_string()));
@@ -2483,32 +665,6 @@ pub async fn respawn_cli_tmux_pane(
     respawn_cli_tmux_pane_on(cli_tmux_socket(), &session_name, working_dir, bootstrap).await
 }
 
-#[cfg(target_os = "linux")]
-pub async fn respawn_checked_claude_pane(
-    workspace_id: Uuid,
-    _claim: &CliRespawnClaim,
-    pane: &str,
-    working_dir: &Path,
-    bootstrap: &str,
-) -> Result<String, PtyError> {
-    let socket = cli_tmux_socket();
-    let session = cli_tmux_session_name(workspace_id);
-    maybe_seed_cli_trust("claude", working_dir);
-    let root = exact_cli_pane_pid(socket, &session, pane).await;
-    let absent = match root {
-        Some(root) => probe_restart_pane(root)
-            .await
-            .map_err(|error| PtyError::CliRespawnRejected(error.to_string()))?,
-        None => None,
-    };
-    if absent != Some(false) {
-        return Err(PtyError::CliRespawnRejected(
-            "The checked restart pane changed or has a live Claude process".into(),
-        ));
-    }
-    respawn_exact_pane(socket, &session, pane.to_owned(), working_dir, bootstrap).await
-}
-
 /// [`respawn_cli_tmux_pane`] against an explicit socket and session, so the
 /// whole resolve-then-respawn sequence can be driven against a scratch tmux
 /// server in tests. The original defect lived in exactly this wiring — what
@@ -2518,7 +674,7 @@ async fn respawn_cli_tmux_pane_on(
     session_name: &str,
     working_dir: &Path,
     bootstrap: &str,
-) -> Result<String, PtyError> {
+) -> Result<(), PtyError> {
     let workspace_id = workspace_id_from_cli_session_name(session_name);
     tracing::info!(
         ?workspace_id,
@@ -2532,36 +688,14 @@ async fn respawn_cli_tmux_pane_on(
         tracing::warn!(?workspace_id, session_name, socket, caller = "restart_agent", success = false, %error, "CLI pane resolution failed");
         error
     })?;
-    respawn_exact_pane(socket, session_name, pane_id, working_dir, bootstrap).await
-}
-
-async fn respawn_exact_pane(
-    socket: &str,
-    session_name: &str,
-    pane_id: String,
-    working_dir: &Path,
-    bootstrap: &str,
-) -> Result<String, PtyError> {
-    let workspace_id = workspace_id_from_cli_session_name(session_name);
     let args = cli_respawn_argv_on(socket, &pane_id, working_dir, bootstrap);
-    let client = tokio::process::Command::new("tmux")
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+
+    let output = run_cli_tmux_output_os(&args)
+        .await
         .map_err(|error| {
             tracing::warn!(?workspace_id, session_name, socket, caller = "restart_agent", success = false, %error, "CLI pane respawn command failed");
-            PtyError::CliRespawnRejected(format!("Could not start tmux: {error}"))
+            PtyError::CreateFailed(error)
         })?;
-    let output = tokio::time::timeout(CLI_TMUX_COMMAND_TIMEOUT, client.wait_with_output())
-        .await
-        .map_err(|_| {
-            PtyError::CreateFailed(format!(
-                "tmux command timed out after {CLI_TMUX_COMMAND_TIMEOUT:?}"
-            ))
-        })?
-        .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
     tracing::info!(
         ?workspace_id,
         session_name,
@@ -2573,79 +707,12 @@ async fn respawn_exact_pane(
         "respawned CLI agent pane"
     );
     if output.status.success() {
-        return Ok(pane_id);
+        return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let detail = format!(
-        "tmux respawn-pane failed for {session_name} (pane {pane_id}): {}: {stderr}",
-        output.status
-    );
-    if output.status.code() == Some(1) {
-        Err(PtyError::CliRespawnRejected(detail))
-    } else {
-        Err(PtyError::CreateFailed(detail))
-    }
-}
-
-#[cfg(target_os = "linux")]
-async fn probe_restart_pane(root: u32) -> Result<Option<bool>, PtyError> {
-    tokio::task::spawn_blocking(move || crate::cli_activity::probe_live_pane_agent(root, "claude"))
-        .await
-        .map_err(|error| PtyError::CreateFailed(error.to_string()))
-}
-
-/// Inspect the exact pane that Restart will replace, then wait for its old helper.
-#[cfg(target_os = "linux")]
-pub async fn wait_for_claude_restart_holder(
-    workspace_id: Uuid,
-    native_id: &str,
-) -> Result<Option<String>, PtyError> {
-    let socket = cli_tmux_socket();
-    let session = cli_tmux_session_name(workspace_id);
-    let pane = resolve_cli_pane_id_on(socket, &session).await?;
-    let root = exact_cli_pane_pid(socket, &session, &pane)
-        .await
-        .ok_or_else(|| PtyError::CreateFailed("Could not verify the restart pane".into()))?;
-    match probe_restart_pane(root).await? {
-        Some(true) => return Ok(None),
-        Some(false) => (),
-        None => {
-            return Err(PtyError::CreateFailed(
-                "Could not read restart pane processes".into(),
-            ));
-        }
-    }
-    let workspace = workspace_id.to_string();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    for pid in std::iter::once(root).chain(descendant_pids(root)) {
-        let Some(start) = process_start(pid) else {
-            continue;
-        };
-        if !process_argv(pid).is_some_and(|argv| {
-            argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
-                && argv.get(3).is_some_and(|arg| arg == native_id)
-                && argv.get(6) == Some(&workspace)
-                && argv.get(8).is_some_and(|arg| arg == socket)
-                && argv.get(9) == Some(&pane)
-        }) {
-            continue;
-        }
-        let fd = match open_pidfd(pid) {
-            Ok(fd) => fd,
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
-            Err(error) => return Err(PtyError::CreateFailed(error.to_string())),
-        };
-        if process_start(pid).as_deref() != Some(&start) || pidfd_exited(&fd) {
-            continue;
-        }
-        let fd = tokio::io::unix::AsyncFd::new(fd)
-            .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
-        // Claude can exit before its parent reaps it and drops the conversation lock.
-        let _ = tokio::time::timeout_at(deadline, fd.readable()).await
-            .map_err(|_| PtyError::CreateFailed(format!("Claude resume blocked: conversation lock is busy (holder PIDs: {pid}). Use Restart to retry.")))?
-            .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
-    }
-    Ok(Some(pane))
+    Err(PtyError::CreateFailed(format!(
+        "tmux respawn-pane failed for {session_name} (pane {pane_id}): {stderr}"
+    )))
 }
 
 /// Read the exact pane identity without changing the terminal.
@@ -3608,86 +1675,6 @@ fn first_program_in_pane_subtree<'a>(
     None
 }
 
-async fn selected_cli_pane(target: &CliTmuxTarget) -> Option<(String, u32)> {
-    let output = run_cli_tmux(&[
-        "-L",
-        &target.socket,
-        "display-message",
-        "-p",
-        "-t",
-        &target.session_name,
-        "#{session_name}\t#{pane_id}\t#{pane_pid}",
-    ])
-    .await
-    .ok()?;
-    let row = std::str::from_utf8(&output.stdout).ok()?;
-    let mut fields = row.trim_end().split('\t');
-    if fields.next()? != target.session_name {
-        return None;
-    }
-    let pane = fields.next()?;
-    pane.strip_prefix('%')?.parse::<u32>().ok()?;
-    Some((pane.to_owned(), fields.next()?.parse().ok()?))
-}
-
-#[cfg(target_os = "linux")]
-async fn exact_cli_pane_pid(socket: &str, session: &str, pane: &str) -> Option<u32> {
-    probe_exact_cli_pane_pid(socket, session, pane)
-        .await
-        .flatten()
-}
-
-#[cfg(target_os = "linux")]
-async fn probe_exact_cli_pane_pid(socket: &str, session: &str, pane: &str) -> Option<Option<u32>> {
-    let output = run_cli_tmux_output(&[
-        "-L",
-        socket,
-        "display-message",
-        "-p",
-        "-t",
-        pane,
-        "#{session_name}\t#{pane_id}\t#{pane_pid}",
-    ])
-    .await
-    .ok()?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        return (output.status.code() == Some(1)
-            && (error.trim() == format!("can't find pane: {pane}")
-                || cli_tmux_list_exit_is_definitively_empty(&error)))
-        .then_some(None);
-    }
-    let row = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim_end_matches('\n');
-    if row.is_empty() {
-        return Some(None);
-    }
-    let mut fields = row.split('\t');
-    let (found_session, found_pane, pid) =
-        (fields.next()?, fields.next()?, fields.next()?.parse().ok()?);
-    Some((found_session == session && found_pane == pane).then_some(pid))
-}
-
-#[cfg(target_os = "linux")]
-pub async fn claude_processes_in_exact_pane(workspace_id: Uuid, pane: &str) -> Option<Vec<u32>> {
-    let Some(root) = probe_exact_cli_pane_pid(
-        cli_tmux_socket(),
-        &cli_tmux_session_name(workspace_id),
-        pane,
-    )
-    .await?
-    else {
-        return Some(Vec::new());
-    };
-    let listing = process_listing().await?;
-    // A partial /proc snapshot cannot establish absence if it missed the pane root.
-    let (processes, _) = parse_ps_tree(&listing);
-    processes
-        .contains_key(&root)
-        .then(|| pane_subtree_program_pids(&listing, root, "claude"))
-}
-
 async fn pane_process_listing(target: &CliTmuxTarget) -> Option<(u32, String)> {
     let output = run_cli_tmux(&[
         "-L",
@@ -4084,107 +2071,6 @@ pub async fn send_cli_keys_to_live_agent(
     send_detached(target, Some(programs), text).await
 }
 
-/// Check the conversation under the send lock and address the verified pane by ID.
-pub async fn send_cli_keys_to_confirmed_claude(
-    target: &CliTmuxTarget,
-    confirmed: &ConfirmedClaudePane,
-    pty: &PtyService,
-    text: &str,
-) -> CliSendResult {
-    #[cfg(target_os = "linux")]
-    {
-        let _guard = cli_send_lock(target.workspace_id).lock_owned().await;
-        if !confirmed_claude_still_in_pane(target, confirmed, pty).await {
-            return CliSendResult::NotDelivered;
-        }
-        send_cli_keys_locked(target, &confirmed.pane, "claude", text).await
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (target, confirmed, pty, text);
-        CliSendResult::NotDelivered
-    }
-}
-
-pub async fn confirmed_claude_still_in_pane(
-    target: &CliTmuxTarget,
-    confirmed: &ConfirmedClaudePane,
-    pty: &PtyService,
-) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let pane = &confirmed.pane;
-        let Some(root) = exact_cli_pane_pid(&target.socket, &target.session_name, pane).await
-        else {
-            return false;
-        };
-        let row = format!("{}\t{pane}\t{root}", target.session_name);
-        read_claude_pane(target, &row, Some(&confirmed.native_id), pty)
-            .and_then(|(_, observed)| observed)
-            .as_ref()
-            == Some(confirmed)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (target, confirmed, pty);
-        false
-    }
-}
-
-pub(crate) async fn send_collaboration_keys(
-    target: &CliTmuxTarget,
-    pty: &PtyService,
-    program: &str,
-    native_id: Option<&str>,
-    guarded_pane: Option<&str>,
-    text: &str,
-) -> bool {
-    let (target, pty, program, native_id, guarded_pane, text) = (
-        target.clone(),
-        pty.clone(),
-        program.to_owned(),
-        native_id.map(str::to_owned),
-        guarded_pane.map(str::to_owned),
-        text.to_owned(),
-    );
-    tokio::spawn(async move {
-        let _guard = cli_send_lock(target.workspace_id).lock_owned().await;
-        let pane = match workspace_claude_resume(&target, native_id.as_deref(), &pty).await {
-            Some(ClaudePaneResume::Confirmed) if program == "claude" => {
-                let Some(native_id) = native_id.as_deref() else {
-                    return false;
-                };
-                let Some(pane) = confirmed_claude_pane(&target, native_id, &pty).await else {
-                    return false;
-                };
-                if guarded_pane.as_ref() != Some(&pane) {
-                    return false;
-                }
-                pane
-            }
-            Some(ClaudePaneResume::Unguarded) if guarded_pane.is_none() => {
-                // Pin even an unguarded destination before testing its owner.
-                let Some((pane, pid)) = selected_cli_pane(&target).await else {
-                    return false;
-                };
-                let Some(listing) = process_listing().await else {
-                    return false;
-                };
-                if owner_among(&listing, pid, &[program.as_str()]).is_none() {
-                    return false;
-                }
-                pane
-            }
-            _ => return false,
-        };
-        send_cli_keys_locked(&target, &pane, &program, &text)
-            .await
-            .delivered()
-    })
-    .await
-    .unwrap_or(false)
-}
-
 /// Run lock, optional ownership probe, paste and Enter as one spawned task. A
 /// caller whose future is dropped (an HTTP client disconnecting) then cannot
 /// release the lock between paste and Enter, which would let the next sender
@@ -4208,7 +2094,7 @@ async fn send_detached(
             }
             None => String::new(),
         };
-        Some(send_cli_keys_locked(&target, &target.session_name, &program, &text).await)
+        Some(send_cli_keys_locked(&target, &program, &text).await)
     })
     .await
     .unwrap_or_else(|error| {
@@ -4268,12 +2154,7 @@ fn claude_paste_stream(text: &str) -> String {
 
 /// `program` is the agent the ownership probe found in the pane (empty when
 /// the caller skipped the probe).
-async fn send_cli_keys_locked(
-    target: &CliTmuxTarget,
-    pane: &str,
-    program: &str,
-    text: &str,
-) -> CliSendResult {
+async fn send_cli_keys_locked(target: &CliTmuxTarget, program: &str, text: &str) -> CliSendResult {
     if text.contains(BRACKETED_PASTE_END) {
         tracing::warn!(
             "CLI send to workspace {} refused: text holds the bracketed-paste end marker",
@@ -4288,9 +2169,9 @@ async fn send_cli_keys_locked(
         // Claude always enables bracketed paste at its prompt, so the stream
         // carries its own markers and goes out verbatim (`-r` keeps each LF a
         // Ctrl+J instead of tmux's default CR, which would submit the line).
-        paste_via_tmux_buffer(target, pane, &claude_paste_stream(text), "-r").await
+        paste_via_tmux_buffer(target, &claude_paste_stream(text), "-r").await
     } else {
-        paste_via_tmux_buffer(target, pane, text, "-p").await
+        paste_via_tmux_buffer(target, text, "-p").await
     };
     if !delivered {
         return CliSendResult::NotDelivered;
@@ -4301,9 +2182,16 @@ async fn send_cli_keys_locked(
     // (a doubled prompt). Retry the Enter once, then report it delivered but
     // unsubmitted (the user can press Enter themselves).
     for _ in 0..2 {
-        if run_cli_tmux(&["-L", &target.socket, "send-keys", "-t", pane, "Enter"])
-            .await
-            .is_ok()
+        if run_cli_tmux(&[
+            "-L",
+            &target.socket,
+            "send-keys",
+            "-t",
+            &target.session_name,
+            "Enter",
+        ])
+        .await
+        .is_ok()
         {
             return CliSendResult::Submitted;
         }
@@ -4359,7 +2247,7 @@ async fn load_cli_tmux_buffer(target: &CliTmuxTarget, buffer: &str, text: &str) 
 
 /// `mode` is `-p` (tmux adds the bracketed-paste markers) or `-r` (payload
 /// sent verbatim, LF kept as LF).
-async fn paste_via_tmux_buffer(target: &CliTmuxTarget, pane: &str, text: &str, mode: &str) -> bool {
+async fn paste_via_tmux_buffer(target: &CliTmuxTarget, text: &str, mode: &str) -> bool {
     // Per-send sequence number on top of the workspace namespace: two
     // concurrent sends to the SAME workspace (e.g. a loop wake-up racing a
     // deferred initial-prompt delivery) must not overwrite each other's buffer
@@ -4382,7 +2270,7 @@ async fn paste_via_tmux_buffer(target: &CliTmuxTarget, pane: &str, text: &str, m
         "-b",
         &buffer,
         "-t",
-        pane,
+        &target.session_name,
     ])
     .await
     .is_ok();
@@ -4804,8 +2692,6 @@ pub const CLI_PROMPT_PARKED_NOTICE: &str = "Failed to start the agent session �
 pub enum PtyError {
     #[error("Failed to create PTY: {0}")]
     CreateFailed(String),
-    #[error("{0}")]
-    CliRespawnRejected(String),
     #[error(
         "Could not determine whether the agent session for workspace {0} is already running; no session was created. Please retry"
     )]
@@ -4974,24 +2860,13 @@ impl Drop for PtySession {
 #[derive(Clone)]
 pub struct PtyService {
     sessions: Arc<Mutex<HashMap<Uuid, PtySession>>>,
-    resume_executable: Arc<OnceLock<PathBuf>>,
 }
 
 impl PtyService {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            resume_executable: Arc::new(OnceLock::new()),
         }
-    }
-
-    /// An embedded server harness can supply the executable that implements the helper.
-    #[doc(hidden)]
-    pub fn set_resume_executable(&self, executable: PathBuf) -> Result<(), PathBuf> {
-        if !executable.is_absolute() {
-            return Err(executable);
-        }
-        self.resume_executable.set(executable)
     }
 
     pub async fn create_session(
@@ -5032,46 +2907,18 @@ impl PtyService {
         tmux_probe_result: Option<Result<bool, PtyError>>,
     ) -> Result<(Uuid, mpsc::Receiver<Vec<u8>>), PtyError> {
         // An unreadable tmux state fails closed before any client is spawned.
-        let present_at_create = tmux_probe_result.transpose()?.unwrap_or(false);
-        if present_at_create
-            && matches!(
-                &command,
-                PtyCommand::TmuxCli {
-                    claude_resume: Some(_),
-                    ..
-                }
-            )
-        {
-            // An attach would discard this guarded bootstrap. Leave delivery to a new attach.
-            return Err(PtyError::CreateFailed(
-                "A CLI session appeared before the guarded launch; reopen the terminal".into(),
-            ));
-        }
-        let attach_only = present_at_create
-            || matches!(
-                &command,
-                PtyCommand::TmuxCli {
-                    attach_only: true,
-                    ..
-                }
-            );
-        if cfg!(target_os = "linux")
-            && !attach_only
-            && tmux_available()
-            && matches!(&command, PtyCommand::TmuxCli {
-                resume_session_id: Some(_), claude_resume: None, busy_wait_for_resume: false, spec, ..
-            } if spec.program == "claude")
-        {
-            return Err(PtyError::CreateFailed(
-                "Claude resume blocked: the pane has no guarded attempt. Use Restart to retry."
-                    .into(),
-            ));
-        }
+        tmux_probe_result.transpose()?;
+        let attach_only = matches!(
+            &command,
+            PtyCommand::TmuxCli {
+                attach_only: true,
+                ..
+            }
+        );
         let session_id = Uuid::new_v4();
         let (output_tx, output_rx) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
         let shell = get_interactive_shell().await;
 
-        let resume_executable = self.resume_executable.clone();
         let result = tokio::task::spawn_blocking(move || {
             let pty_system = NativePtySystem::default();
 
@@ -5185,32 +3032,14 @@ impl PtyService {
                     )?),
                     None => None,
                 };
-                let claude_resume = match &command {
-                    PtyCommand::TmuxCli { claude_resume, .. } => claude_resume.as_ref(),
-                    PtyCommand::Shell => None,
-                };
-                let ready = tmux_busy_wait.then(|| cli_resume_ready_file_path(workspace_id));
-                let waiter = if !attach_only && let Some(path) = &ready {
-                    let id = Uuid::new_v4();
-                    // Keep the readiness record private before the pane can write it.
-                    write_private_file(&resume_waiter_path(path, id), b"")
-                        .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
-                    Some(id)
-                } else {
-                    None
-                };
-                let queued_helper = ready.as_ref().filter(|_| cfg!(target_os = "linux") && spec.program == "claude").map(|_| {
-                    let exe = resume_executable.get().cloned().map_or_else(std::env::current_exe, Ok).unwrap_or_default();
-                    queued_claude_resume_command(&exe, Path::new(""), spec, workspace_id)
-                });
-                let bootstrap = cli_bootstrap_with_exit(
+                let bootstrap = cli_bootstrap(
                     spec,
                     tmux_resume_id.as_deref(),
                     prompt_file.as_deref(),
                     tmux_deferred,
-                    ready.as_deref().map(|path| (path, queued_helper.as_deref(), waiter)),
-                    "",
-                    claude_resume,
+                    tmux_busy_wait
+                        .then(|| cli_resume_ready_file_path(workspace_id))
+                        .as_deref(),
                 );
 
                 let argv = cli_tmux_argv_on(CliTmuxArgv {
@@ -5274,11 +3103,6 @@ impl PtyService {
                 .slave
                 .spawn_command(cmd)
                 .map_err(|e| PtyError::CreateFailed(e.to_string()))?;
-            if tmux_workspace.is_some()
-                && let PtyCommand::TmuxCli { claude_resume: Some(attempt), .. } = &command
-            {
-                attempt.0.pty_started.store(true, Ordering::Release);
-            }
 
             // `Child` moves into the reader/reaper thread below, so capture its
             // tmux client PID now. Shell-mode PIDs must never enter the presence
@@ -5554,10 +3378,6 @@ impl PtyService {
     }
 
     pub async fn close_session(&self, session_id: Uuid) -> Result<(), PtyError> {
-        self.close_session_now(session_id)
-    }
-
-    pub fn close_session_now(&self, session_id: Uuid) -> Result<(), PtyError> {
         // Dropping the removed session runs the full teardown — VEOF disarm
         // then child kill — in `Drop for PtySession`. Bound OUTSIDE the lock
         // scope so the teardown syscalls never run under the global registry
@@ -5650,6 +3470,23 @@ pub(crate) async fn run_cli_tmux_output(args: &[&str]) -> Result<std::process::O
     .map_err(|e| e.to_string())
 }
 
+/// [`run_cli_tmux_output`] for argv that cannot be `&str`: a bootstrap or a
+/// working directory may be non-UTF-8, and both are passed through verbatim.
+pub(crate) async fn run_cli_tmux_output_os(
+    args: &[std::ffi::OsString],
+) -> Result<std::process::Output, String> {
+    tokio::time::timeout(
+        CLI_TMUX_COMMAND_TIMEOUT,
+        tokio::process::Command::new("tmux")
+            .args(args)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("tmux command timed out after {CLI_TMUX_COMMAND_TIMEOUT:?}"))?
+    .map_err(|e| e.to_string())
+}
+
 pub(crate) async fn run_cli_tmux(args: &[&str]) -> Result<std::process::Output, String> {
     let output = run_cli_tmux_output(args).await?;
 
@@ -5674,75 +3511,7 @@ impl Default for PtyService {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn handover_helper_waits_for_exact_permit() {
-        use std::{
-            io::{Read, Write},
-            os::unix::net::UnixListener,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let attempt = uuid::Uuid::new_v4();
-        let binding = uuid::Uuid::new_v4();
-        let path = dir.path().join("permit");
-        let request = format!("{attempt} {binding}\n");
-        assert!(super::wait_for_handover_permit(&path, attempt, binding).is_err());
-        for response in [
-            None,
-            Some(format!("{} {binding}\n", uuid::Uuid::new_v4())),
-            Some(format!("{attempt} {}\n", uuid::Uuid::new_v4())),
-            Some(request.clone()),
-        ] {
-            let listener = UnixListener::bind(&path).unwrap();
-            let expected = request.clone();
-            let granted = response.as_ref() == Some(&request);
-            let wrong_echo = response.is_some() && !granted;
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                    .unwrap();
-                let mut actual = vec![0; expected.len()];
-                stream.read_exact(&mut actual).unwrap();
-                assert_eq!(actual, expected.as_bytes());
-                if let Some(response) = response {
-                    stream.write_all(response.as_bytes()).unwrap();
-                    stream.write_all(&0_i64.to_be_bytes()).unwrap();
-                }
-            });
-            let result = super::wait_for_handover_permit(&path, attempt, binding);
-            assert_eq!(result.is_ok(), granted);
-            if wrong_echo {
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    "handover launch permit names a different attempt or binding"
-                );
-            }
-            server.join().unwrap();
-            std::fs::remove_file(&path).unwrap();
-        }
-    }
-
     use super::*;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn confirmation_probe_crossing_deadline_refuses_ready_result() {
-        let start = Instant::now();
-        let deadline = start + std::time::Duration::from_secs(1);
-        let now = std::cell::Cell::new(start);
-        let error = probe_confirmation_before(
-            Some(deadline),
-            || now.get(),
-            || {
-                now.set(deadline);
-                Ok(true)
-            },
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), "Claude confirmation deadline expired");
-    }
 
     #[test]
     fn proc_stat_comm_keeps_spaces_and_parentheses() {
@@ -5832,12 +3601,10 @@ mod tests {
     #[test]
     fn cli_bootstrap_without_short_tmp_suppresses_inherited_values() {
         let spec = codex_spec(&[]);
-        assert!(
-            cli_restart_bootstrap(&spec, None, None).starts_with(&format!(
-                "{}unset BC_SHORT_TMP; ",
-                clear_parent_claude_session_env()
-            ))
-        );
+        assert!(cli_restart_bootstrap(&spec, None).starts_with(&format!(
+            "{}unset BC_SHORT_TMP; ",
+            clear_parent_claude_session_env()
+        )));
     }
 
     #[test]
@@ -5849,7 +3616,7 @@ mod tests {
             cli_bootstrap(&spec, None, None, false, None),
             cli_bootstrap(&spec, Some(resume), None, false, None),
             cli_bootstrap(&spec, None, Some(Path::new("/fixture/prompt")), false, None),
-            cli_restart_bootstrap(&spec, Some(resume), None),
+            cli_restart_bootstrap(&spec, Some(resume)),
             cli_handover_bootstrap(
                 Uuid::nil(),
                 &spec,
@@ -6104,7 +3871,7 @@ mod tests {
     /// bootstraps now run against EXISTING sessions.
     #[test]
     fn restart_bootstrap_never_carries_a_prompt() {
-        let bootstrap = cli_restart_bootstrap(&claude_spec(&[]), None, None);
+        let bootstrap = cli_restart_bootstrap(&claude_spec(&[]), None);
 
         assert!(!bootstrap.contains("bc_p"), "no prompt-file read stage");
         assert!(!bootstrap.contains("cat "), "no prompt file is consumed");
@@ -6117,7 +3884,7 @@ mod tests {
     #[test]
     fn restart_bootstrap_resumes_a_known_session() {
         let id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
-        let bootstrap = cli_restart_bootstrap(&claude_spec(&[]), Some(id), None);
+        let bootstrap = cli_restart_bootstrap(&claude_spec(&[]), Some(id));
 
         assert!(bootstrap.contains(&format!("--resume {id}")));
         assert!(!bootstrap.contains("bc_p"));
@@ -6365,16 +4132,6 @@ mod tests {
         assert!(b.contains(&format!("--resume {id}")));
     }
 
-    #[test]
-    fn queued_resume_signal_uses_only_the_versioned_path() {
-        let workspace = Uuid::new_v4().simple().to_string();
-        let path = cli_resume_ready_file_path(Uuid::parse_str(&workspace).unwrap());
-        assert_eq!(
-            path.file_name().unwrap(),
-            format!("{workspace}.resume-v2.ready").as_str()
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn busy_notice_resume_ready_file_lifecycle() {
@@ -6393,13 +4150,7 @@ mod tests {
 
         let ready = temp.path().join("resume.ready");
         let sid = "28b98f08-5f5f-4b1e-8c4e-41ae87c0c706";
-        let attempt = Uuid::new_v4();
-        write_cli_resume_ready_file_at(&ready, sid, attempt, SystemTime::now(), None).unwrap();
-        let signal = std::fs::read_to_string(&ready).unwrap();
-        assert_eq!(
-            signal.split_whitespace().skip(1).collect::<Vec<_>>(),
-            [sid, &attempt.to_string()]
-        );
+        write_cli_resume_ready_file_at(&ready, sid, SystemTime::now()).unwrap();
         assert_eq!(
             std::fs::metadata(&ready).unwrap().permissions().mode() & 0o777,
             0o600
@@ -6430,37 +4181,6 @@ mod tests {
             format!("--resume {sid}")
         );
         assert!(!ready.exists(), "ready file must be consumed before exec");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn queued_codex_keeps_session_args_and_omits_base_args() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir().unwrap();
-        let codex = temp.path().join("codex");
-        std::fs::write(&codex, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let signal = temp.path().join("resume-v2.ready");
-        let sid = "28b98f08-5f5f-4b1e-8c4e-41ae87c0c706";
-        write_cli_resume_ready_file_at(&signal, sid, Uuid::new_v4(), SystemTime::now(), None)
-            .unwrap();
-        let mut spec = CliLaunchSpec::new(codex.to_string_lossy(), vec!["--base-only".into()]);
-        spec.session_args = vec!["-c".into(), "fixture=value with spaces".into()];
-        spec.resume = CliResume::Subcommand("resume".into());
-        let result = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                &cli_bootstrap(&spec, None, None, false, Some(&signal)),
-            ])
-            .output()
-            .unwrap();
-        assert!(result.status.success());
-        let stdout = String::from_utf8(result.stdout).unwrap();
-        assert!(
-            stdout.ends_with(&format!("\n-c\nfixture=value with spaces\nresume\n{sid}\n")),
-            "{stdout}"
-        );
     }
 
     #[test]
@@ -6799,7 +4519,7 @@ mod tests {
 
         let text = "line one\n\tline two\n\nlast 🚀";
         assert_eq!(
-            send_cli_keys_locked(&target, &target.session_name, "claude", text).await,
+            send_cli_keys_locked(&target, "claude", text).await,
             CliSendResult::Submitted
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -7266,87 +4986,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn queued_resume_consumer_probe_reports_live_then_killed_pane() {
-        if !tmux_available() {
-            return;
-        }
-        let scratch = tempfile::tempdir().unwrap();
-        let server = ScratchTmuxServer {
-            socket: format!("bc-consumer-{}", Uuid::new_v4().simple()),
-        };
-        let target = owned_cli_tmux_target_on(Uuid::new_v4(), &server.socket);
-        let waiter = Uuid::new_v4();
-        let marker = format!(".waiter-{waiter}");
-        let pane = std::process::Command::new("tmux")
-            .args([
-                "-L",
-                &target.socket,
-                "-f",
-                "/dev/null",
-                "new-session",
-                "-d",
-                "-P",
-                "-F",
-                "#{pane_id} #{pane_pid}",
-                "-s",
-                &target.session_name,
-                "/bin/sh",
-                "-c",
-                r#"tmux -L "$1" wait-for -S "$0"; read -r line"#,
-                &marker,
-                &target.socket,
-            ])
-            .env("HOME", scratch.path())
-            .env("CLAUDE_CONFIG_DIR", scratch.path().join("claude"))
-            .env("BC_DATA_DIR", scratch.path().join("data"))
-            .env("DISABLE_CLI_TRANSCRIPT_INGEST", "1")
-            .env("DISABLE_CLI_SESSION_REAP", "1")
-            .output()
-            .unwrap();
-        assert!(
-            pane.status.success(),
-            "{}",
-            String::from_utf8_lossy(&pane.stderr)
-        );
-        let pane_row = String::from_utf8(pane.stdout).unwrap();
-        let (pane, pid) = pane_row.trim_end().split_once(' ').unwrap();
-        std::fs::write(
-            scratch.path().join("consumer"),
-            format!("{waiter} {pane} {pid}\n"),
-        )
-        .unwrap();
-
-        run_cli_tmux(&["-L", &target.socket, "wait-for", &marker])
-            .await
-            .unwrap();
-        run_cli_tmux(&[
-            "-L",
-            &target.socket,
-            "new-window",
-            "-d",
-            "-t",
-            &target.session_name,
-            "/bin/sh",
-        ])
-        .await
-        .unwrap();
-        assert!(
-            queued_resume_consumer_alive(&target, scratch.path())
-                .await
-                .unwrap()
-        );
-        run_cli_tmux(&["-L", &target.socket, "kill-pane", "-t", pane])
-            .await
-            .unwrap();
-        assert!(
-            !queued_resume_consumer_alive(&target, scratch.path())
-                .await
-                .unwrap()
-        );
-    }
-
     #[tokio::test]
     async fn locator_finds_session_and_pins_its_target_on_scratch_socket() {
         if !tmux_available() {
@@ -7386,7 +5025,6 @@ mod tests {
             workspace_id,
             attach_only: false,
             resume_session_id: None,
-            claude_resume: None,
             busy_wait_for_resume: false,
             initial_prompt: None,
             deferred_prompt_pending: false,
