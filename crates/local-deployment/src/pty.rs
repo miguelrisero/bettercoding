@@ -1503,11 +1503,7 @@ fn supervise_claude_child(
     mut probe_confirmation: impl FnMut(bool) -> anyhow::Result<bool>,
     mut confirm: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<std::process::ExitStatus> {
-    use std::{
-        io,
-        os::unix::process::{CommandExt, ExitStatusExt},
-        sync::atomic::AtomicU32,
-    };
+    use std::{io, os::unix::process::CommandExt, sync::atomic::AtomicU32};
 
     use anyhow::Context;
 
