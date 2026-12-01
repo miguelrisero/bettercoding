@@ -55,12 +55,26 @@ fn validate_metadata(metadata: &std::fs::Metadata, owner: u32) -> io::Result<()>
 
 #[cfg(unix)]
 fn ensure_in(root: &Path, workspace_id: Uuid) -> io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    use nix::libc;
 
     let path = path_in(root, workspace_id);
     match std::fs::DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // A /tmp sweep plus `mkdir -p` under umask 002 leaves an owned 0775 directory.
+            let directory = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)?;
+            let metadata = directory.metadata()?;
+            if metadata.uid() == nix::unistd::geteuid().as_raw()
+                && metadata.mode() & 0o7777 != 0o700
+            {
+                directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
         Err(error) => return Err(error),
     }
     validate_in(root, workspace_id)
@@ -252,10 +266,33 @@ mod tests {
         for mode in [0o755, 0o770, 0o1700] {
             std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(mode)).unwrap();
             assert!(validate_in(root.path(), id).is_err());
-            assert!(ensure_in(root.path(), id).is_err());
             assert!(remove_in(root.path(), id).is_err());
             assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, mode);
         }
+    }
+
+    #[test]
+    fn ensure_repairs_the_mode_of_an_owned_directory() {
+        let root = TempDir::new().unwrap();
+        let id = Uuid::new_v4();
+        let owned = path_in(root.path(), id);
+        std::fs::create_dir(&owned).unwrap();
+        std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(ensure_in(root.path(), id).unwrap(), owned);
+        assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, 0o700);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_refuses_a_symlink_and_keeps_the_target_mode() {
+        let root = TempDir::new().unwrap();
+        let id = Uuid::new_v4();
+        let external = root.path().join("external");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::set_permissions(&external, std::fs::Permissions::from_mode(0o775)).unwrap();
+        symlink(&external, path_in(root.path(), id)).unwrap();
+        assert!(ensure_in(root.path(), id).is_err());
+        assert_eq!(std::fs::metadata(&external).unwrap().mode() & 0o7777, 0o775);
     }
 
     #[cfg(target_os = "linux")]
