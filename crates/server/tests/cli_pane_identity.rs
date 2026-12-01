@@ -387,7 +387,7 @@ fi
         &headless,
         r#"#!/bin/sh
 set -eu
-printf '%s\n' "$$" "$HOME" "$CLAUDE_CONFIG_DIR" "$@" > .headless-args
+printf '%s\n' "$$" "$HOME" "${CLAUDE_CONFIG_DIR-(unset)}" "$@" > .headless-args
 if [ -f .with-descendant ]; then
     /bin/sh -c 'trap "" TERM; IFS= read -r stat < /proc/$$/stat; printf "%s\n" "$stat" > .headless-descendant; exec /bin/sleep 60' &
 elif [ -f .headless-descendant ]; then
@@ -433,6 +433,10 @@ IFS= read -r release < .headless-gate
                         profile_arg(&headless),
                     ),
                     "env": {"CLAUDE_CONFIG_DIR": root.join("ignored profile config")},
+                }},
+                "FIXTURE_RETRY_LINK": {"CLAUDE_CODE": {
+                    "base_command_override": headless,
+                    "env": {"CLAUDE_CONFIG_DIR": retry_home.join(".claude")},
                 }},
                 "FIXTURE_RETRY_CONTINUE": {"CLAUDE_CODE": {
                     "base_command_override": headless,
@@ -1056,6 +1060,8 @@ IFS= read -r release < .headless-gate
             "missing-profile",
             "store-route",
             "pinned-store",
+            "linked-store",
+            "removed-worktree",
             "fresh-continue",
             "serialized-reset",
             "claim-error",
@@ -1861,6 +1867,7 @@ async fn retry_preflight_preserves_reset_order(
         "missing-profile" => "MISSING_RETRY_FIXTURE",
         "fresh-continue" => "FIXTURE_RETRY_CONTINUE",
         "pinned-store" => "FIXTURE_RETRY_PIN",
+        "linked-store" => "FIXTURE_RETRY_LINK",
         "store-route" => {
             let outside = root.join("retry mutable config");
             fs::create_dir(&outside).unwrap();
@@ -1902,6 +1909,12 @@ async fn retry_preflight_preserves_reset_order(
     let mut reset = std::pin::pin!(reset);
     let session_lock = deployment.cli_collab().session_lock(session_id).await;
     let mut lock_after_reset = std::pin::pin!(session_lock.lock());
+    if mode == "removed-worktree" {
+        fs::remove_dir_all(&worktree).unwrap();
+        Workspace::mark_worktree_deleted(pool, workspace_id)
+            .await
+            .unwrap();
+    }
     let request = Request::post(format!("/api/sessions/{session_id}/follow-up"))
         .header("content-type", "application/json")
         .body(Body::from(serde_json::json!({
@@ -1985,7 +1998,12 @@ async fn retry_preflight_preserves_reset_order(
     assert_eq!(fs::read(dropped_archive).unwrap(), b"bad archive");
     if matches!(
         mode,
-        "valid" | "fresh" | "pinned-store" | "serialized-reset"
+        "valid"
+            | "fresh"
+            | "pinned-store"
+            | "linked-store"
+            | "removed-worktree"
+            | "serialized-reset"
     ) {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["outcome"], "started");
@@ -2008,11 +2026,22 @@ async fn retry_preflight_preserves_reset_order(
                     "{probes}"
                 );
             }
+            // The retry leaves CLAUDE_CONFIG_DIR as given: unset stays unset, a symlink path stays.
             if mode == "pinned-store" {
                 assert_eq!(args[1], root.join("retry home").to_str().unwrap());
-                assert_eq!(
-                    args[2],
-                    config_dir.canonicalize().unwrap().to_str().unwrap()
+                assert_eq!(args[2], "(unset)");
+            }
+            if mode == "linked-store" {
+                assert_eq!(args[2], root.join("retry home/.claude").to_str().unwrap());
+            }
+            // The worktree came back before the preflight; the reset below checks its HEAD.
+            if mode == "removed-worktree" {
+                assert!(
+                    !Workspace::find_by_id(pool, workspace_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .worktree_deleted
                 );
             }
             if mode == "serialized-reset" {

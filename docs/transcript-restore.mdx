@@ -9,6 +9,20 @@ Resolve the Claude child's effective `CLAUDE_CONFIG_DIR` or use `$HOME/.claude`.
 Resolve a relative `CLAUDE_CONFIG_DIR` from the child's working directory.
 Canonicalise `projects` so config aliases use the same lock.
 An absent store has no transcript to restore.
+A retry passes `CLAUDE_CONFIG_DIR` to Claude unchanged, or leaves it unset. It refuses the launch if the store no longer resolves to the restored store.
+
+Require the `projects` directory, the project directory, and the transcript to have the transcript owner's UID.
+Refuse world write on them.
+Refuse the setuid, setgid, and sticky bits on the transcript, and on a directory that allows group write.
+Allow group write only when the group is the owner's private group.
+A private group is the owner's primary group, lists no member other than the owner, and is no other account's primary group.
+Refuse group write when the account lookup fails.
+Refuse group write unless `/etc/nsswitch.conf` lists only `files` and `systemd` for both `passwd` and `group`.
+
+<Note>
+  The private-group exception applies only when the account sources are local files or systemd.
+  LDAP, SSSD, NIS, and other sources can return a partial account list, so they cannot prove that a group is private.
+</Note>
 
 Use `<canonical-projects>/.bettercoding-locks/<uuid>.lock` with a canonical lowercase UUID.
 Require the lock directory to have the transcript owner's UID and mode `0700`.
@@ -22,6 +36,8 @@ Keep the lock file in place after you release it.
 Take the same conversation lock before any pruning of a Claude transcript.
 A pruner that skips the lock can leave a lone recovery record. Resume then refuses until you resolve the record.
 A busy lock error lists the holder PIDs from `/proc/locks` by device and inode, when available.
+The server maps a refused executor restore to `409` `ClaudeTranscriptRestore` at `crates/server/src/error.rs:512–516` and `:615–622`.
+The server maps a busy conversation lock to `409` `ClaudeTranscriptBusy` at `crates/server/src/error.rs:517–520`.
 
 Under the lock, use the inventory path as a hint, then try the working directory's Claude project name.
 Scan the immediate project directories for the exact UUID, even when the hint matches.
@@ -200,7 +216,7 @@ Both shared endpoint values take precedence over their compiled-in values.
 Leave `SENTRY_DSN` unset in the test server environment to keep the runtime fallback empty.
 Backend startup checks Sentry separately from analytics (`crates/server/src/main.rs:57–71`).
 Restart returns a gateway error when the restore fails (`crates/server/src/routes/cli_agent.rs:400–405`).
-The server logs that response as an error (`crates/server/src/error.rs:597–604`).
+The server logs that response as an error (`crates/server/src/error.rs:602–609`).
 Sentry treats error logs as events (`crates/utils/src/sentry.rs:99–102`).
 
 Place a complete, valid `v8` configuration at `$BC_DATA_DIR/config.json` before the first server start.
@@ -232,6 +248,8 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Keep ASCII letters, digits, and hyphens in the encoded directory name.
     Replace each other character with a hyphen.
     Place the copy at `$HOME/.claude/projects/<encoded cwd>/<uuid>.jsonl` under the private home.
+    Set `projects` to mode `0770` and the project directory to mode `0775`, both in the owner's private group.
+    Record both modes and their group with `stat -c '%a %U %G'` in the release evidence.
     Confirm that the copy has no existing session link.
     Wait for the copy to appear in the unassigned view.
     Assign the copy through that view to a session with no prior pane conversation or executor turn.
@@ -300,6 +318,6 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Verify that the archive's SHA-256 digest matches the recorded digest.
     Verify that the preserved copy keeps its exact bytes, UID, GID, mode, and nanosecond modification time.
 
-    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1153–1161`.
+    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1300–1308`.
   </Step>
 </Steps>
