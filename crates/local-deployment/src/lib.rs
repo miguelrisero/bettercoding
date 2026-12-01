@@ -295,7 +295,7 @@ impl Deployment for LocalDeployment {
         let cli_collab = CliCollabService::spawn(
             db.clone(),
             writer_probe,
-            Arc::new(LocalCliPasteTransport(pty.clone())),
+            Arc::new(LocalCliPasteTransport),
             Arc::new(container.clone()),
             claude_transcript_ingest.clone(),
             shutdown.child_token(),
