@@ -69,8 +69,14 @@ fn ensure_in(root: &Path, workspace_id: Uuid) -> io::Result<PathBuf> {
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&path)?;
             let metadata = directory.metadata()?;
-            if metadata.uid() == nix::unistd::geteuid().as_raw()
-                && metadata.mode() & 0o7777 != 0o700
+            let mode = metadata.mode();
+            // Only the user's own group is trusted; another group's members could plant content.
+            let group_safe = mode & 0o020 == 0 || metadata.gid() == nix::unistd::getegid().as_raw();
+            if metadata.is_dir()
+                && metadata.uid() == nix::unistd::geteuid().as_raw()
+                && mode & 0o002 == 0
+                && group_safe
+                && mode & 0o7777 != 0o700
             {
                 directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
             }
@@ -278,8 +284,44 @@ mod tests {
         let owned = path_in(root.path(), id);
         std::fs::create_dir(&owned).unwrap();
         std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let egid = nix::unistd::getegid().as_raw();
+        assert_eq!(std::fs::metadata(&owned).unwrap().gid(), egid);
         assert_eq!(ensure_in(root.path(), id).unwrap(), owned);
         assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, 0o700);
+    }
+
+    #[test]
+    fn ensure_refuses_an_other_writable_directory() {
+        let root = TempDir::new().unwrap();
+        for mode in [0o777, 0o757] {
+            let id = Uuid::new_v4();
+            let owned = path_in(root.path(), id);
+            std::fs::create_dir(&owned).unwrap();
+            std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(ensure_in(root.path(), id).is_err());
+            assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, mode);
+        }
+    }
+
+    #[test]
+    fn ensure_refuses_a_directory_writable_by_a_shared_group() {
+        let egid = nix::unistd::getegid();
+        let Some(shared) = nix::unistd::getgroups()
+            .unwrap()
+            .into_iter()
+            .find(|gid| *gid != egid)
+        else {
+            eprintln!("skipped: the user has no supplementary group other than the effective gid");
+            return;
+        };
+        let root = TempDir::new().unwrap();
+        let id = Uuid::new_v4();
+        let owned = path_in(root.path(), id);
+        std::fs::create_dir(&owned).unwrap();
+        nix::unistd::chown(&owned, None, Some(shared)).unwrap();
+        std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(ensure_in(root.path(), id).is_err());
+        assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, 0o770);
     }
 
     #[cfg(target_os = "linux")]
