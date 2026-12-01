@@ -44,6 +44,9 @@ Repeated confirmation returns the same timestamp.
 The server preserves transcripts.
 The server records the recovery operation and successor binding before replacing the pane process.
 A successor exit or expired confirmation deadline triggers fallback recovery.
+Before the fallback launch, the server renews the workspace writer reservation.
+If the reservation expired, the server acquires a new one and checks again for a headless writer.
+If another writer holds the workspace, the operation records a named failure.
 The journal records the predecessor UUID, working directory, Claude flags, settings path, and MCP policy arguments.
 The Claude resume helper restores the transcript and holds the conversation lock while Claude runs.
 After restore, the helper requests a launch permit through a private Unix socket for that attempt.

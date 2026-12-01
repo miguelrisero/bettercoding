@@ -162,7 +162,7 @@ async fn begin(
             receipt(&op).map_err(json_error)?,
         )));
     }
-    let reservation =
+    let mut reservation =
         WorkspaceSpawnReservation::acquire(pool, request.workspace_id, SpawnReservationHolder::Cli)
             .await?
             .ok_or_else(|| {
@@ -335,7 +335,7 @@ async fn begin(
                     &deployment,
                     &op,
                     &format!("Successor launch failed: {error}"),
-                    &reservation,
+                    &mut reservation,
                     HandoverWindows::default(),
                 )
                 .await?
@@ -406,11 +406,25 @@ pub struct HandoverWindows {
     pub restore_started: Option<&'static std::sync::OnceLock<tokio::time::Instant>>,
 }
 
+const HEADLESS_WRITER_REFUSAL: &str = "Fallback refused: a headless writer owns a handover session";
+
+async fn headless_writer_running(
+    pool: &sqlx::SqlitePool,
+    op: &SessionHandover,
+) -> Result<bool, ApiError> {
+    for session_id in [op.predecessor_session_id, op.successor_session_id] {
+        if ExecutionProcess::has_running_coding_agent_for_session(pool, session_id).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn rollback(
     deployment: &DeploymentImpl,
     op: &SessionHandover,
     reason: &str,
-    reservation: &WorkspaceSpawnReservation,
+    reservation: &mut WorkspaceSpawnReservation,
     windows: HandoverWindows,
 ) -> Result<bool, ApiError> {
     let pool = &deployment.db().pool;
@@ -427,16 +441,10 @@ async fn rollback(
         .await?;
         return Ok(false);
     }
-    for session_id in [op.predecessor_session_id, op.successor_session_id] {
-        if ExecutionProcess::has_running_coding_agent_for_session(pool, session_id).await? {
-            op.set_phase(
-                pool,
-                "failed",
-                Some("Fallback refused: a headless writer owns a handover session"),
-            )
+    if headless_writer_running(pool, op).await? {
+        op.set_phase(pool, "failed", Some(HEADLESS_WRITER_REFUSAL))
             .await?;
-            return Ok(false);
-        }
+        return Ok(false);
     }
     #[cfg(not(target_os = "linux"))]
     let result: Result<bool, ApiError> = {
@@ -597,7 +605,7 @@ async fn launch_fallback(
     deployment: &DeploymentImpl,
     op: &SessionHandover,
     reason: &str,
-    reservation: &WorkspaceSpawnReservation,
+    reservation: &mut WorkspaceSpawnReservation,
     windows: HandoverWindows,
 ) -> Result<bool, ApiError> {
     use tokio::{
@@ -659,6 +667,25 @@ async fn launch_fallback(
     let socket = permit_dir.path().join("permit");
     let listener = UnixListener::bind(&socket)?;
     let attempt_id = Uuid::new_v4();
+    // The successor wait can outlast the fence. The caller holds the lifecycle lock.
+    if WorkspaceSpawnReservation::renew_cli(pool, op.workspace_id, &reservation.fence)
+        .await?
+        .is_none()
+    {
+        *reservation =
+            WorkspaceSpawnReservation::acquire(pool, op.workspace_id, SpawnReservationHolder::Cli)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::Conflict(
+                        "the writer reservation expired and another writer holds the workspace"
+                            .into(),
+                    )
+                })?;
+        // A writer may have started while the old fence was expired.
+        if headless_writer_running(pool, op).await? {
+            return Err(ApiError::Conflict(HEADLESS_WRITER_REFUSAL.into()));
+        }
+    }
     let attempt = terminal::claude_resume_attempt(
         deployment,
         &spec,
@@ -1295,7 +1322,7 @@ pub async fn reconcile_with_windows(
             || launch.successor_exit.exists()
             || dead
         {
-            let Some(reservation) = WorkspaceSpawnReservation::acquire(
+            let Some(mut reservation) = WorkspaceSpawnReservation::acquire(
                 &deployment.db().pool,
                 op.workspace_id,
                 SpawnReservationHolder::Cli,
@@ -1308,7 +1335,7 @@ pub async fn reconcile_with_windows(
                 deployment,
                 &op,
                 "Successor exited, launch was interrupted, or confirmation deadline passed",
-                &reservation,
+                &mut reservation,
                 windows,
             )
             .await;

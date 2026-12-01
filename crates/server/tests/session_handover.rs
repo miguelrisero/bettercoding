@@ -378,6 +378,7 @@ exec /usr/bin/tmux "$@"
         "late_fallback_receipt",
         "delayed_fallback_failure",
         "fallback_failure",
+        "expired_successor_fence",
     ];
     for scenario in if guarded {
         legacy_and_permit.as_slice()
@@ -523,6 +524,67 @@ exec /usr/bin/tmux "$@"
         );
         let payload = json!({ "workspace_id": workspace.id, "expected_binding_id": binding.id, "successor_session_id": sessions[1].id,
             "fallback_session_id": native, "initial_prompt": "/goal Read context.txt", "request_id": scenario, "confirm_deadline_secs": 900 });
+        if scenario == "expired_successor_fence" {
+            // The successor stays out of the pane's Claude list until the test lets it exit.
+            let stall = "#!/bin/sh\ncase \" $* \" in *\" --session-id \"*) : > \"$PWD/successor-stalled\"; exec /bin/sh -c 'while [ ! -f successor-exit ]; do /bin/sleep 0.05; done; exit 23';; esac\n";
+            fs::write(
+                &fake,
+                [stall.as_bytes(), &original_fake[b"#!/bin/sh\n".len()..]].concat(),
+            )
+            .unwrap();
+            let handover = tokio::spawn({
+                let (app, payload) = (app.clone(), payload.clone());
+                async move { request(&app, "POST", "/api/handovers", payload, None).await }
+            });
+            let wait_for = |path: std::path::PathBuf| async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !path.exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            };
+            wait_for(cwd.join("successor-stalled")).await;
+            // The original fence expires while the request waits for the successor.
+            sqlx::query("UPDATE workspace_spawn_reservations SET expires_at = datetime('now', '-1 seconds') WHERE workspace_id = ?")
+                .bind(workspace.id)
+                .execute(pool)
+                .await
+                .unwrap();
+            fs::write(cwd.join("successor-exit"), "").unwrap();
+            let (status, response) = handover.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{response}");
+            let operation_id =
+                Uuid::parse_str(response["data"]["operation_id"].as_str().unwrap()).unwrap();
+            wait_for(cwd.join("agent-pid")).await;
+            let token = fs::read_to_string(cwd.join("token")).unwrap();
+            let (status, _) = request(
+                &app,
+                "POST",
+                &format!("/api/workspaces/{}/cli-activity", workspace.id),
+                json!({"hook_event_name":"SessionStart","session_id":native}),
+                Some(&token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            server::routes::session_handover::reconcile(&deployment, Utc::now())
+                .await
+                .unwrap();
+            let saved = db::models::session_handover::SessionHandover::find(pool, operation_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.phase, "rolled_back", "{:?}", saved.failure);
+            let args = fs::read_to_string(cwd.join("args")).unwrap();
+            assert!(args.contains(&format!("--resume\n{native}\n")), "{args}");
+            let active = CliPaneBinding::find_active_for_workspace(pool, workspace.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(active.session_id, sessions[0].id);
+            continue;
+        }
         let mut stale = payload.clone();
         stale["expected_binding_id"] = json!(Uuid::new_v4());
         let (status, _) = request(&app, "POST", "/api/handovers", stale, None).await;
