@@ -73,7 +73,7 @@ impl CommandParts {
             EnvPrefix::Chdir(None) | EnvPrefix::Unset(None) => {
                 error = Some("missing env option value for Claude resume".into());
             }
-            EnvPrefix::End(_) => {
+            EnvPrefix::End => {
                 if let Some(dir) = chdir.take() {
                     cwd.push(dir);
                 }
@@ -84,28 +84,6 @@ impl CommandParts {
         }
         parsed.map_err(|error| ExecutorError::ClaudeTranscriptRestore(error.to_string()))?;
         Ok((cwd, home, config))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn pin_claude_config(self, config: &std::path::Path) -> Result<Self, ExecutorError> {
-        let config = config.to_str().ok_or_else(|| {
-            ExecutorError::ClaudeTranscriptRestore("Claude config path must be UTF-8".into())
-        })?;
-        let mut parts: Vec<_> = std::iter::once(self.program).chain(self.args).collect();
-        let mut last_env_end = None;
-        profile_executable(&parts, |prefix| {
-            if let EnvPrefix::End(remaining) = prefix {
-                last_env_end = Some(parts.len() - remaining);
-            }
-        })?;
-        if let Some(end) = last_env_end {
-            parts.insert(end, format!("CLAUDE_CONFIG_DIR={config}"));
-        }
-        let mut parts = parts.into_iter();
-        Ok(Self::new(
-            parts.next().expect("command has a program"),
-            parts.collect(),
-        ))
     }
 
     pub async fn into_resolved(self) -> Result<(PathBuf, Vec<String>), ExecutorError> {
@@ -291,7 +269,7 @@ enum EnvPrefix<'a> {
     Unset(Option<&'a str>),
     Assign(&'a str),
     Unsupported(&'a str),
-    End(usize),
+    End,
 }
 
 fn profile_executable<'a>(
@@ -376,7 +354,7 @@ fn profile_executable<'a>(
         for assignment in &args[..assignments] {
             visit(EnvPrefix::Assign(assignment));
         }
-        visit(EnvPrefix::End(args.len() - assignments));
+        visit(EnvPrefix::End);
         parts = &args[assignments..];
     }
     Err(CommandBuildError::EmptyCommand)

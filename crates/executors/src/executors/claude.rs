@@ -1088,10 +1088,10 @@ mod cli_launch_tests {
             .join(format!("{native}.lock"));
         for worktree in [None, Some(worktree)] {
             let retry = worktree.is_some();
-            let (lock, pinned) = prepare_claude_resume(&cwd, native, &env, &command, worktree)
+            let (lock, store) = prepare_claude_resume(&cwd, native, &env, &command, worktree)
                 .await
                 .unwrap();
-            assert_eq!(pinned.as_deref(), retry.then_some(config.as_path()));
+            assert_eq!(store, retry.then(|| (config.clone(), config.clone())));
             assert!(lock.is_some());
             assert!(lock_path.is_file());
             assert!(matches!(
@@ -1814,7 +1814,7 @@ async fn prepare_claude_resume(
 ) -> Result<
     (
         Option<workspace_utils::claude_transcript_restore::ConversationLock>,
-        Option<PathBuf>,
+        Option<(PathBuf, PathBuf)>, // a retry's configured store and its resolved path
     ),
     ExecutorError,
 > {
@@ -1864,13 +1864,16 @@ async fn prepare_claude_resume(
             }
             let pinned = resolve_retry_store(&configured, &worktree, &mut 0)?;
             resolve_retry_store(&pinned.join("projects"), &worktree, &mut 0)?;
-            Some(pinned)
+            Some((configured, pinned))
         } else {
             None
         };
         let lock = match ConversationLock::acquire(
             home,
-            pinned_config.as_deref().or(config),
+            pinned_config
+                .as_ref()
+                .map(|(_, pinned)| pinned.as_path())
+                .or(config),
             &cwd,
             &native_id,
             unsafe { nix::libc::geteuid() },
@@ -2029,6 +2032,7 @@ impl ClaudeCode {
         env.start_cancel = Some(cancel);
         env.check_start_cancel()?;
         let builder = self.build_command_builder()?;
+        let mut store_check = None;
         let (command, lock) = if let Some((native_id, message_id)) = resume {
             let mut args = vec!["--resume".to_owned(), native_id.clone()];
             if let Some(message_id) = message_id {
@@ -2036,24 +2040,20 @@ impl ClaudeCode {
             }
             let command = builder.build_follow_up(&args)?;
             env.claude_inventory_hint = inventory_hint;
-            let (lock, pinned) =
+            let (lock, store) =
                 prepare_claude_resume(&cwd, &native_id, &env, &command, Some(current_dir)).await?;
-            let (Some(lock), Some(pinned)) = (lock, pinned) else {
+            let (Some(lock), Some(store)) = (lock, store) else {
                 return Err(ExecutorError::ClaudeTranscriptRestore(
                     "Claude projects directory is missing".into(),
                 ));
             };
-            let command = command.pin_claude_config(&pinned)?;
-            env.insert(
-                "CLAUDE_CONFIG_DIR",
-                pinned.to_str().expect("config pin checked UTF-8"),
-            );
+            store_check = Some(store);
             env.claude_resume_budget = Some(RETRY_LAUNCH_TIMEOUT);
             (command, Some(lock))
         } else {
             (builder.build_initial()?, None)
         };
-        // The launch environment already contains the profile and the verified config pin.
+        // The launch environment already contains the profile; CLAUDE_CONFIG_DIR stays as given.
         self.cmd.env = None;
         Ok(
             move |approvals,
@@ -2067,6 +2067,14 @@ impl ClaudeCode {
                     env.set_spawn_notice(id, notice);
                 }
                 Box::pin(async move {
+                    // Claude resolves the store again at launch; refuse if it moved after the restore.
+                    if let Some((configured, pinned)) = store_check
+                        && tokio::fs::canonicalize(&configured).await.ok() != Some(pinned)
+                    {
+                        return Err(ExecutorError::ClaudeTranscriptRestore(
+                            "the Claude store moved after the transcript restore".into(),
+                        ));
+                    }
                     let resume = lock.is_some();
                     let launch =
                         self.spawn_internal(&cwd, &prompt, command, &env, lock, Some(expires_at));

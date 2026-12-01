@@ -9,6 +9,7 @@ Resolve the Claude child's effective `CLAUDE_CONFIG_DIR` or use `$HOME/.claude`.
 Resolve a relative `CLAUDE_CONFIG_DIR` from the child's working directory.
 Canonicalise `projects` so config aliases use the same lock.
 An absent store has no transcript to restore.
+A retry passes `CLAUDE_CONFIG_DIR` to Claude unchanged, or leaves it unset. It refuses the launch if the store no longer resolves to the restored store.
 
 Use `<canonical-projects>/.bettercoding-locks/<uuid>.lock` with a canonical lowercase UUID.
 Require the lock directory to have the transcript owner's UID and mode `0700`.
@@ -286,7 +287,7 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Verify that the resumed conversation uses the same native UUID as the copy.
     Verify that the transcript contains exactly two new turns, one from chat and one from the pane.
 
-    The executor restores the transcript before Claude starts at `crates/executors/src/executors/claude.rs:1808–1901`.
+    The executor restores the transcript before Claude starts at `crates/executors/src/executors/claude.rs:1808–1904`.
     Terminal launch reads the resume ID at `crates/server/src/routes/terminal.rs:920–940`.
     Restart reads the resume ID at `crates/server/src/routes/cli_agent.rs:167–190`.
     The resume selector reads the assigned link at `crates/db/src/models/cli_pane_binding.rs:184–196`.
@@ -327,7 +328,7 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Verify that the preserved copy keeps its exact bytes, UID, GID, mode, and nanosecond modification time.
 
     The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1153–1161`.
-    The executor reports a refused restore as `ClaudeTranscriptRestore` at `crates/executors/src/executors/claude.rs:1895–1900`.
+    The executor reports a refused restore as `ClaudeTranscriptRestore` at `crates/executors/src/executors/claude.rs:1898–1903`.
     A refused restore holds the queued prompt at `crates/services/src/services/cli_collab.rs:1014–1034`.
   </Step>
 </Steps>
