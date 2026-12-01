@@ -2566,7 +2566,15 @@ pub async fn respawn_checked_claude_pane(
             "The checked restart pane changed or has a live Claude process".into(),
         ));
     }
-    respawn_exact_pane(socket, &session, pane.to_owned(), working_dir, bootstrap).await
+    respawn_exact_pane(
+        socket,
+        &session,
+        pane.to_owned(),
+        root,
+        working_dir,
+        bootstrap,
+    )
+    .await
 }
 
 /// [`respawn_cli_tmux_pane`] against an explicit socket and session, so the
@@ -2588,22 +2596,23 @@ async fn respawn_cli_tmux_pane_on(
         reason = "agent_absent",
         "respawning CLI agent pane"
     );
-    let pane_id = resolve_cli_pane_id_on(socket, session_name).await.map_err(|error| {
+    let (pane_id, root) = resolve_cli_pane_id_on(socket, session_name).await.map_err(|error| {
         tracing::warn!(?workspace_id, session_name, socket, caller = "restart_agent", success = false, %error, "CLI pane resolution failed");
         error
     })?;
-    respawn_exact_pane(socket, session_name, pane_id, working_dir, bootstrap).await
+    respawn_exact_pane(socket, session_name, pane_id, root, working_dir, bootstrap).await
 }
 
+/// `before` is the pane root PID the caller read before the respawn.
 async fn respawn_exact_pane(
     socket: &str,
     session_name: &str,
     pane_id: String,
+    before: Option<u32>,
     working_dir: &Path,
     bootstrap: &str,
 ) -> Result<String, PtyError> {
     let workspace_id = workspace_id_from_cli_session_name(session_name);
-    let before = probe_exact_cli_pane_pid(socket, session_name, &pane_id).await;
     let args = cli_respawn_argv_on(socket, &pane_id, working_dir, bootstrap);
     let client = tokio::process::Command::new("tmux")
         .args(args)
@@ -2644,7 +2653,7 @@ async fn respawn_exact_pane(
     if output.status.code() == Some(1) {
         // tmux also exits 1 when the client fails after the respawn ran.
         let after = probe_exact_cli_pane_pid(socket, session_name, &pane_id).await;
-        let unchanged = matches!((before, after), (Some(Some(old)), Some(Some(new))) if old == new);
+        let unchanged = matches!((before, after), (Some(old), Some(Some(new))) if old == new);
         if after == Some(None) || unchanged {
             return Err(PtyError::CliRespawnRejected(detail));
         }
@@ -2667,7 +2676,7 @@ pub async fn wait_for_claude_restart_holder(
 ) -> Result<Option<String>, PtyError> {
     let socket = cli_tmux_socket();
     let session = cli_tmux_session_name(workspace_id);
-    let pane = resolve_cli_pane_id_on(socket, &session).await?;
+    let (pane, _) = resolve_cli_pane_id_on(socket, &session).await?;
     let root = exact_cli_pane_pid(socket, &session, &pane)
         .await
         .ok_or_else(|| PtyError::CreateFailed("Could not verify the restart pane".into()))?;
@@ -2715,7 +2724,9 @@ pub async fn wait_for_claude_restart_holder(
 
 /// Read the exact pane identity without changing the terminal.
 pub async fn cli_workspace_pane_id(workspace_id: Uuid) -> Result<String, PtyError> {
-    resolve_cli_pane_id_on(cli_tmux_socket(), &cli_tmux_session_name(workspace_id)).await
+    resolve_cli_pane_id_on(cli_tmux_socket(), &cli_tmux_session_name(workspace_id))
+        .await
+        .map(|(pane, _)| pane)
 }
 
 /// Resolve the pane to respawn for an EXACT session name.
@@ -2735,15 +2746,19 @@ pub async fn cli_workspace_pane_id(workspace_id: Uuid) -> Result<String, PtyErro
 /// to workspaces, rather than trusting tmux target matching.
 ///
 /// The FIRST pane of the session is chosen: that is where the bootstrap ran,
-/// so a pane a user split off themselves is never the one replaced.
-async fn resolve_cli_pane_id_on(socket: &str, session_name: &str) -> Result<String, PtyError> {
+/// so a pane a user split off themselves is never the one replaced. The pane
+/// root PID comes from the same listing.
+async fn resolve_cli_pane_id_on(
+    socket: &str,
+    session_name: &str,
+) -> Result<(String, Option<u32>), PtyError> {
     let output = run_cli_tmux_output(&[
         "-L",
         socket,
         "list-panes",
         "-a",
         "-F",
-        "#{session_name}\t#{pane_id}",
+        "#{session_name}\t#{pane_id}\t#{pane_pid}",
     ])
     .await
     .map_err(PtyError::CreateFailed)?;
@@ -2762,10 +2777,17 @@ async fn resolve_cli_pane_id_on(socket: &str, session_name: &str) -> Result<Stri
 
 /// Pick the first pane id belonging to `session_name`, matching the name in
 /// full. Pure over the listing so the exactness guarantee is unit testable.
-fn first_pane_id_for_session(listing: &str, session_name: &str) -> Option<String> {
+fn first_pane_id_for_session(listing: &str, session_name: &str) -> Option<(String, Option<u32>)> {
     listing.lines().find_map(|line| {
-        let (name, pane_id) = line.split_once('\t')?;
-        (name == session_name).then(|| pane_id.trim().to_string())
+        let mut fields = line.split('\t');
+        if fields.next()? != session_name {
+            return None;
+        }
+        let pane_id = fields.next()?.trim().to_string();
+        Some((
+            pane_id,
+            fields.next().and_then(|pid| pid.trim().parse().ok()),
+        ))
     })
 }
 
@@ -6066,16 +6088,16 @@ mod tests {
 
     #[test]
     fn pane_id_lookup_matches_the_session_name_exactly() {
-        let listing = "bc_aaaa1111\t%3\nbc_aaaa\t%7\nbc_bbbb2222\t%9\n";
+        let listing = "bc_aaaa1111\t%3\t31\nbc_aaaa\t%7\t71\nbc_bbbb2222\t%9\t91\n";
 
         assert_eq!(
             first_pane_id_for_session(listing, "bc_aaaa"),
-            Some("%7".to_string()),
+            Some(("%7".to_string(), Some(71))),
             "a longer session sharing the prefix must not win"
         );
         assert_eq!(
             first_pane_id_for_session(listing, "bc_aaaa1111"),
-            Some("%3".to_string())
+            Some(("%3".to_string(), Some(31)))
         );
         assert_eq!(first_pane_id_for_session(listing, "bc_cccc"), None);
     }
@@ -6086,7 +6108,7 @@ mod tests {
 
         assert_eq!(
             first_pane_id_for_session(listing, "bc_aaaa"),
-            Some("%4".to_string()),
+            Some(("%4".to_string(), None)),
             "the bootstrap runs in the session's first pane; a user's split must not be respawned"
         );
     }
