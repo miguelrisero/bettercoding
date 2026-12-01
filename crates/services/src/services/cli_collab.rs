@@ -12,7 +12,7 @@ use db::{
     DBService,
     models::{
         claude_session_link::ClaudeSessionLink,
-        cli_pane_binding::CliPaneBinding,
+        cli_pane_binding::{CliPaneBinding, is_codex_thread_id},
         coding_agent_turn::CodingAgentTurn,
         execution_process::{ExecutionProcess, ExecutionProcessRunReason, ExecutionProcessStatus},
         session::Session,
@@ -551,9 +551,14 @@ impl CliCollabService {
             Some(GuardedPane::Unguarded) => None,
             Some(GuardedPane::Confirmed(pane)) => Some(pane),
         };
+        // The Claude helper confirms after it verifies Claude. A Codex pane confirms before exec.
+        let claude_binding = binding
+            .as_ref()
+            .and_then(|binding| binding.claude_session_id.as_deref())
+            .is_some_and(|sid| !is_codex_thread_id(sid));
         match report.agent_running {
             None => return WriterLease::Busy,
-            Some(false) if resume_state == Some(QueuedResumeState::Confirmed) => {
+            Some(false) if claude_binding && resume_state == Some(QueuedResumeState::Confirmed) => {
                 return WriterLease::Free;
             }
             Some(false) => {
@@ -3841,6 +3846,42 @@ mod tests {
             ..codex_report(Some(true), SidEvidence::ConfirmedResume(thread.to_string()))
         };
         assert_eq!(service.derive_lease(&session).await, WriterLease::Busy);
+        *probe.0.lock().unwrap() =
+            codex_report(Some(true), SidEvidence::ConfirmedResume(thread.to_string()));
+        assert_eq!(
+            service.derive_lease(&session).await,
+            WriterLease::Cli {
+                claude_session_id: Some(thread.to_string()),
+                program: "codex".to_string(),
+                guarded_pane: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_codex_resume_keeps_the_handoff_guard_until_codex_runs() {
+        let (db, workspace, session) = fixture().await;
+        let thread = "019e6f10-4f27-7d02-9a4b-4f3c2d1e0a55";
+        let binding = bind_confirmed_cli(&db, &workspace, &session, thread).await;
+        let (service, probe) = service_with_components(
+            db.clone(),
+            codex_report(Some(false), SidEvidence::Unknown),
+            Arc::new(BlockedResumeTransport(
+                binding.id,
+                QueuedResumeState::Confirmed,
+            )),
+            Arc::new(NeverDispatcher),
+        );
+        // The pane wrote its receipt and has yet to exec Codex.
+        service
+            .resume_signaled_bindings
+            .lock()
+            .await
+            .insert(binding.id);
+        assert_eq!(
+            service.derive_lease(&session).await,
+            WriterLease::CliAmbiguous
+        );
         *probe.0.lock().unwrap() =
             codex_report(Some(true), SidEvidence::ConfirmedResume(thread.to_string()));
         assert_eq!(
