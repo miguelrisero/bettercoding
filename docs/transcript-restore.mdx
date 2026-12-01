@@ -12,7 +12,8 @@ An absent store has no transcript to restore.
 A retry passes `CLAUDE_CONFIG_DIR` to Claude unchanged, or leaves it unset. It refuses the launch if the store no longer resolves to the restored store.
 
 Require the `projects` directory, the project directory, and the transcript to have the transcript owner's UID.
-Refuse world write and the setuid, setgid, and sticky bits on them.
+Refuse world write on them.
+Refuse the setuid, setgid, and sticky bits on the transcript, and on a directory that allows group write.
 Allow group write only when the group is the owner's private group.
 A private group is the owner's primary group, lists no member other than the owner, and is no other account's primary group.
 Refuse group write when the account lookup fails.
