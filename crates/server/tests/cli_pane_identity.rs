@@ -224,6 +224,7 @@ exec /usr/bin/tmux "$@"
 set -eu
 trap 'printf "%s\n" int > "$0.int"' INT
 trap 'printf "%s\n" term > "$0.term"; exit 42' TERM
+printf '%s\n' "$$" >> "$0.starts"
 printf '%s\n' "$@" > "$0.args.tmp"
 mv "$0.args.tmp" "$0.args"
 if [ -f .read-parked-prompt ]; then
@@ -832,6 +833,7 @@ IFS= read -r release < .headless-gate
     )
     .await;
     rename_preserves_transcript_and_pane_delivery(&app, pool, root, &dirs, &socket.0).await;
+    archived_pane_resume_refuses_and_keeps_files(&app, pool, root, &dirs, &socket.0).await;
     #[cfg(debug_assertions)]
     {
         headless_finish_dispatches_same_conversation(&deployment, root, &dirs).await;
@@ -2439,6 +2441,111 @@ async fn rename_preserves_transcript_and_pane_delivery(
     }
     fs::remove_file(idle).unwrap();
     fs::remove_file(observe).unwrap();
+}
+
+async fn archived_pane_resume_refuses_and_keeps_files(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+    socket: &str,
+) {
+    async fn assert_restore_refusal(response: axum::response::Response) {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(
+            body["error_data"]["type"], "ClaudeTranscriptRestore",
+            "{body}"
+        );
+    }
+
+    let (workspace, cwd, native) = resume_workspace(pool, root, "archived-pane", dirs).await;
+    let session = CliPaneBinding::find_active_for_workspace(pool, workspace)
+        .await
+        .unwrap()
+        .unwrap()
+        .session_id;
+    let bin = root.join("bin");
+    let project = root.join("claude config/projects/archived-pane");
+    fs::create_dir_all(&project).unwrap();
+    let transcript = project.join(format!("{native}.jsonl"));
+    let archive = transcript.with_extension("jsonl.zst");
+    let record = transcript.with_extension("jsonl.zst.meta");
+    fs::write(&archive, b"archive").unwrap();
+    fs::write(&record, b"record").unwrap();
+    let prompt = "parked behind an archived transcript";
+    Session::set_pending_cli_prompt(pool, session, prompt)
+        .await
+        .unwrap();
+    let starts =
+        || fs::read_to_string(bin.join("claude.starts")).map_or(0, |text| text.lines().count());
+    let before = starts();
+    for archived in [true, false] {
+        if !archived {
+            fs::remove_file(&archive).unwrap();
+        }
+        assert_restore_refusal(launch_request(app, workspace).await.unwrap()).await;
+        assert!(
+            !local_deployment::pty::cli_tmux_session_exists_checked(workspace)
+                .await
+                .unwrap()
+        );
+        assert_eq!(starts(), before);
+        if archived {
+            assert_eq!(fs::read(&archive).unwrap(), b"archive");
+        }
+        assert_eq!(fs::read(&record).unwrap(), b"record");
+        assert!(!transcript.exists());
+        assert_eq!(
+            Session::peek_pending_cli_prompt(pool, session)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(prompt)
+        );
+    }
+
+    // A plain shell pane reads as a dead agent, so only the refusal keeps restart from respawning it.
+    let pane = local_deployment::pty::cli_tmux_session_name(workspace);
+    assert!(
+        Command::new("/usr/bin/tmux")
+            .args(["-L", socket, "new-session", "-d", "-s", &pane, "-c"])
+            .arg(&cwd)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let pid = fixture_pane_pid(workspace);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/workspaces/{workspace}/cli/restart"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_restore_refusal(response).await;
+    assert_eq!(fixture_pane_pid(workspace), pid);
+    assert_eq!(starts(), before);
+    assert_eq!(fs::read(&record).unwrap(), b"record");
+    local_deployment::pty::kill_cli_tmux_session(workspace, "test:archived_restart_cleanup").await;
+
+    fs::remove_file(&record).unwrap();
+    fs::write(&transcript, b"plain transcript\n").unwrap();
+    assert!(
+        Session::clear_pending_cli_prompt(pool, session, prompt)
+            .await
+            .unwrap()
+    );
+    let _ = fs::remove_file(bin.join("claude.args"));
+    let response = launch_request(app, workspace).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    wait_for_file(&bin.join("claude.args")).await;
+    let args = fs::read_to_string(bin.join("claude.args")).unwrap();
+    assert!(args.ends_with(&format!("--resume\n{native}\n")), "{args}");
+    local_deployment::pty::kill_cli_tmux_session(workspace, "test:archived_control_cleanup").await;
 }
 
 fn launch_request(

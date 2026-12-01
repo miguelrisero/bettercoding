@@ -280,6 +280,11 @@ async fn restart_agent(
             ));
         }
     }
+    if context.program == "claude"
+        && let Some(native_id) = context.resume_session_id.as_deref()
+    {
+        terminal::refuse_archived_claude_resume(&context.working_dir, native_id).await?;
+    }
 
     // Two tabs showing the same dead pane will both POST this. Without the
     // claim the second respawn would kill the agent the first just started.

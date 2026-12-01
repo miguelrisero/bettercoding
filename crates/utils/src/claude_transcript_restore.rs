@@ -624,6 +624,51 @@ fn canonical_uuid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|id| id.hyphenated().to_string() == value)
 }
 
+/// Whether any immediate project directory holds an archive or recovery record for `native_id`.
+pub fn recovery_files_present(
+    home: &Path,
+    config_dir: Option<&Path>,
+    cwd: &Path,
+    native_id: &str,
+) -> Result<bool> {
+    if !canonical_uuid(native_id) {
+        return Err(RestoreError::Refused(
+            "conversation ID must be a canonical lowercase UUID",
+        ));
+    }
+    let projects = match claude_config_dir(home, config_dir, cwd)
+        .join("projects")
+        .canonicalize()
+    {
+        Ok(projects) => projects,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).at("resolve Claude projects directory"),
+    };
+    let names = [
+        format!("{native_id}.jsonl.zst"),
+        format!("{native_id}.jsonl.zst.meta"),
+    ];
+    for dirent in fs::read_dir(projects).at("scan Claude projects directory")? {
+        let dirent = dirent.at("read Claude project directory entry")?;
+        if dirent.file_name() == LOCK_DIR
+            || !dirent
+                .file_type()
+                .at("inspect Claude project directory entry")?
+                .is_dir()
+        {
+            continue;
+        }
+        for name in &names {
+            match dirent.path().join(name).symlink_metadata() {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error).at("inspect Claude recovery file"),
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn proc_fd(file: &File) -> PathBuf {
     format!("/proc/self/fd/{}", file.as_raw_fd()).into()
 }
@@ -2105,5 +2150,72 @@ mod tests {
             Ok(group)
         );
         fd
+    }
+
+    #[test]
+    fn recovery_files_present_scans_every_project_without_changes() {
+        fn tree(path: &Path, out: &mut Vec<(PathBuf, u64, i64, i64)>) {
+            let info = fs::symlink_metadata(path).unwrap();
+            out.push((path.into(), info.len(), info.mtime(), info.mtime_nsec()));
+            if info.is_dir() {
+                let mut entries: Vec<_> = fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                entries.sort();
+                for entry in entries {
+                    tree(&entry, out);
+                }
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .find(|path| path.file_name() == Some(".scratch".as_ref()))
+            .map_or_else(tempfile::tempdir, tempdir_in)
+            .unwrap();
+        let home = root.path();
+        let cwd = Path::new(CWD);
+        let present = || super::recovery_files_present(home, None, cwd, SID).unwrap();
+        assert!(
+            !present(),
+            "an absent projects directory holds no recovery file"
+        );
+
+        let projects = home.join(".claude/projects");
+        let other = projects.join("-another-project");
+        let locks = projects.join(super::LOCK_DIR);
+        for dir in [&projects.join(SLUG), &other, &locks] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(other.join(format!("{SID}.jsonl")), SOURCE).unwrap();
+        fs::write(locks.join(format!("{SID}.jsonl.zst")), b"lock-dir name").unwrap();
+        fs::write(
+            locks.join(format!("{SID}.jsonl.zst.meta")),
+            b"lock-dir name",
+        )
+        .unwrap();
+        assert!(
+            !present(),
+            "a transcript alone or the lock directory is no recovery file"
+        );
+
+        let record = other.join(format!("{SID}.jsonl.zst.meta"));
+        fs::write(&record, b"record").unwrap();
+        assert!(present(), "a recovery record alone counts");
+        fs::remove_file(&record).unwrap();
+
+        fs::write(other.join(format!("{SID}.jsonl.zst")), b"archive").unwrap();
+        let mut before = Vec::new();
+        tree(home, &mut before);
+        assert!(present(), "an archive in any project directory counts");
+        let mut after = Vec::new();
+        tree(home, &mut after);
+        assert_eq!(before, after);
+
+        assert!(matches!(
+            super::recovery_files_present(home, None, cwd, &SID.to_uppercase()),
+            Err(RestoreError::Refused(_))
+        ));
     }
 }
