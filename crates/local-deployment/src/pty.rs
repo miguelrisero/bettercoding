@@ -2731,7 +2731,7 @@ async fn probe_restart_pane(root: u32) -> Result<Option<bool>, PtyError> {
         .map_err(|error| PtyError::CreateFailed(error.to_string()))
 }
 
-/// Inspect the exact pane that Restart will replace, then wait for its old helper.
+/// Inspect every pane of the session for a live Claude, then wait for the replaced pane's old helper.
 #[cfg(target_os = "linux")]
 pub async fn wait_for_claude_restart_holder(
     workspace_id: Uuid,
@@ -2743,13 +2743,36 @@ pub async fn wait_for_claude_restart_holder(
     let root = exact_cli_pane_pid(socket, &session, &pane)
         .await
         .ok_or_else(|| PtyError::CreateFailed("Could not verify the restart pane".into()))?;
+    let unreadable = || PtyError::CreateFailed("Could not read restart pane processes".into());
     match probe_restart_pane(root).await? {
         Some(true) => return Ok(None),
         Some(false) => (),
-        None => {
-            return Err(PtyError::CreateFailed(
-                "Could not read restart pane processes".into(),
-            ));
+        None => return Err(unreadable()),
+    }
+    // Restart replaces one pane, so a live Claude in another pane still owns the session.
+    let listing = run_cli_tmux(&[
+        "-L",
+        socket,
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}\t#{pane_id}\t#{pane_pid}",
+    ])
+    .await
+    .map_err(PtyError::CreateFailed)?;
+    for row in String::from_utf8_lossy(&listing.stdout).lines() {
+        let mut fields = row.split('\t');
+        if fields.next() != Some(session.as_str()) || fields.next() == Some(pane.as_str()) {
+            continue;
+        }
+        let other = fields
+            .next()
+            .and_then(|pid| pid.trim().parse().ok())
+            .ok_or_else(unreadable)?;
+        match probe_restart_pane(other).await? {
+            Some(false) => (),
+            Some(true) => return Ok(None),
+            None => return Err(unreadable()),
         }
     }
     let workspace = workspace_id.to_string();

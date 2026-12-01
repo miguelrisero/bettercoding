@@ -121,6 +121,7 @@ A refused restore keeps every file and blocks the pane with a `Claude resume blo
 Other platforms resume without the helper.
 
 The server counts a helper confirmation only when the check completes before the wait deadline.
+**Restart** returns a conflict when a live Claude runs in any pane of the workspace session.
 **Restart** treats tmux exit status 1 as a refused respawn only when the pane is gone or keeps its old process.
 In any other failed respawn, the helper keeps the reservation and the attempt files.
 A queued resume waiter counts as absent only when tmux shows that its pane or process is gone.
@@ -134,7 +135,7 @@ Otherwise the pane stays blocked, and a queued message shows this reason:
 "The CLI pane runs a Claude resume from an earlier BetterCoding build. Exit Claude in the pane, then use Restart."
 
 The pane bootstrap selects the helper at `crates/local-deployment/src/pty.rs:199–200`.
-A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5376–5378`.
+A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5399–5401`.
 Terminal launch creates the helper attempt at `crates/server/src/routes/terminal.rs:1360–1368`.
 **Restart** creates the helper attempt at `crates/server/src/routes/cli_agent.rs:342–352`.
 The handover fallback creates the helper attempt at `crates/server/src/routes/session_handover.rs:689–696`.
@@ -214,7 +215,7 @@ Use a clean environment that includes these values.
 | `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:408–414`; `crates/executors/src/executors/claude.rs:1823–1832` |
 | `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/local-deployment/src/pty.rs:1244` |
 | `BC_WORKTREE_BASE` | Private worktree directory | `crates/utils/src/path.rs:141–145` |
-| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3427–3435` |
+| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3450–3458` |
 | `DISABLE_CLI_SESSION_REAP` | `1` | `crates/local-deployment/src/container.rs:578–580` |
 | `DISABLE_WORKTREE_CLEANUP` | `1` | `crates/local-deployment/src/container.rs:499–504` |
 | `TMPDIR` | Private directory for `$TMPDIR/bettercoding/bettercoding.port` | `crates/utils/src/port_file.rs:28–29` |

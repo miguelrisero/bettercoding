@@ -735,6 +735,7 @@ IFS= read -r release < .headless-gate
     adopted_native_exit_sets_helper_status(pool, root, &dirs).await;
     guarded_restore_rejects_wrong_processes(&app, pool, root, &dirs).await;
     rejected_restart_releases_fence_and_receipts(&app, pool, root, &dirs, &socket.0).await;
+    restart_refuses_claude_in_another_pane(&app, pool, root, &dirs, &socket.0).await;
     guarded_parked_prompt_uses_confirmed_pane(&app, pool, root, &dirs, &socket.0).await;
     corrupt_resume_keeps_prompt(&app, pool, &socket.0, root, &dirs).await;
     fence_loss_and_renewal_cleanup(&app, pool, &socket.0, root, &dirs).await;
@@ -4614,6 +4615,93 @@ async fn rejected_restart_releases_fence_and_receipts(
         Some(prompt)
     );
     local_deployment::pty::kill_cli_tmux_session(workspace, "test:reject_restart").await;
+}
+
+async fn restart_refuses_claude_in_another_pane(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+    socket: &str,
+) {
+    use local_deployment::pty::cli_tmux_session_name;
+
+    let (workspace, cwd, _) = resume_workspace(pool, root, "other-pane-restart", dirs).await;
+    let name = cli_tmux_session_name(workspace);
+    // The replaced pane holds no Claude. A second pane runs a process named claude.
+    assert!(
+        Command::new("/usr/bin/tmux")
+            .args([
+                "-L",
+                socket,
+                "new-session",
+                "-d",
+                "-s",
+                &name,
+                "/bin/sleep 60"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let claude = cwd.join("claude");
+    std::os::unix::fs::symlink("/bin/sleep", &claude).unwrap();
+    let split = Command::new("/usr/bin/tmux")
+        .args([
+            "-L",
+            socket,
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_pid}",
+            "-t",
+            &name,
+        ])
+        .arg(format!("exec '{}' 60", claude.display()))
+        .output()
+        .unwrap();
+    assert!(
+        split.status.success(),
+        "{}",
+        String::from_utf8_lossy(&split.stderr)
+    );
+    let other: u32 = String::from_utf8(split.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while fs::read_to_string(format!("/proc/{other}/comm"))
+            .ok()
+            .as_deref()
+            != Some("claude\n")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the second pane must run claude");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/workspaces/{workspace}/cli/restart"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), 16384).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("already running"));
+    assert!(fs::read_to_string(format!("/proc/{other}/comm")).is_ok_and(|comm| comm == "claude\n"));
+    assert!(
+        WorkspaceSpawnReservation::find(pool, workspace)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    local_deployment::pty::kill_cli_tmux_session(workspace, "test:other_pane_restart").await;
 }
 
 async fn guarded_restore_rejects_wrong_processes(
