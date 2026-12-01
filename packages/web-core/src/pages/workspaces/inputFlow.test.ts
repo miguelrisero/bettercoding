@@ -10,6 +10,7 @@ import {
   readInputDraft,
   splitRecommended,
   inputNavigationIsCurrent,
+  inputStatusLabel,
   inputSwipeStep,
 } from './inputFlow';
 
@@ -28,6 +29,22 @@ describe('Input flow', () => {
     item('c', 'open'),
     item('d', 'open'),
   ];
+  it('labels an expired Input for its readable Done detail', () => {
+    expect(inputStatusLabel.expired).toBe('Expired');
+  });
+  it('skips expired Inputs while advancing and wrapping', () => {
+    const inputs = [
+      item('a', 'open'),
+      item('b', 'expired'),
+      item('c', 'open'),
+      item('d', 'expired'),
+    ];
+    expect(nextOpenInput(inputs, item('a', 'expired'), 'priority')).toBe('c');
+    expect(nextOpenInput(inputs, item('c', 'expired'), 'priority')).toBe('a');
+    expect(
+      nextOpenInput([item('b', 'expired')], item('a', 'expired'), 'priority')
+    ).toBeNull();
+  });
   it('guards a late schedule or answer against closing, moving, or reopening', () => {
     expect(inputNavigationIsCurrent(3, 3, 'a', 'a')).toBe(true);
     expect(inputNavigationIsCurrent(3, 4, 'a', 'a')).toBe(false);

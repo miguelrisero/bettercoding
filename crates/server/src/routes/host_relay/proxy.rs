@@ -2,7 +2,7 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     extract::{
-        Path, Request, State,
+        OriginalUri, Path, Request, State,
         ws::{WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
     http::{StatusCode, Uri},
@@ -24,12 +24,13 @@ pub(super) fn router() -> Router<DeploymentImpl> {
 
 async fn proxy_host_request(
     State(deployment): State<DeploymentImpl>,
-    Path((host_id, tail)): Path<(Uuid, String)>,
+    Path((host_id, _)): Path<(Uuid, String)>,
+    OriginalUri(original_uri): OriginalUri,
     ws_upgrade: MaybeWsUpgrade,
     mut request: Request,
 ) -> Result<Response, ApiError> {
-    let query = request.uri().query().map(str::to_owned);
-    let upstream_uri = upstream_api_uri(&tail, query.as_deref())?;
+    // The nested request URI has already lost its /api prefix.
+    let upstream_uri = upstream_api_uri(&original_uri)?;
     *request.uri_mut() = upstream_uri;
 
     match ws_upgrade {
@@ -104,17 +105,31 @@ async fn forward_ws(
 }
 
 #[allow(clippy::result_large_err)]
-fn upstream_api_uri(tail: &str, query: Option<&str>) -> Result<Uri, ApiError> {
-    let mut uri = String::from("/api/");
-    uri.push_str(tail);
+fn upstream_api_uri(original_uri: &Uri) -> Result<Uri, ApiError> {
+    let bad_request = || ApiError::BadRequest("Invalid rewritten relay path".to_string());
+    let path = original_uri.path();
+    let (_, tail) = path
+        .strip_prefix("/api/host/")
+        .and_then(|path| path.split_once('/'))
+        .ok_or_else(bad_request)?;
+    // The upstream HTTP client normalizes backslashes and dot segments.
+    if path.contains('\\')
+        || tail.split('/').any(|segment| {
+            [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
+                .iter()
+                .any(|dot| segment.eq_ignore_ascii_case(dot))
+        })
+    {
+        return Err(bad_request());
+    }
+    let mut uri = format!("/api/{tail}");
 
-    if let Some(query) = query {
+    if let Some(query) = original_uri.query() {
         uri.push('?');
         uri.push_str(query);
     }
 
-    uri.parse()
-        .map_err(|_| ApiError::BadRequest("Invalid rewritten relay path".to_string()))
+    uri.parse().map_err(|_| bad_request())
 }
 
 fn relay_http_response(response: ProxiedResponse) -> Response {
@@ -134,4 +149,45 @@ fn relay_http_response(response: ProxiedResponse) -> Response {
             )
                 .into_response()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApiError, upstream_api_uri};
+
+    const HOST_ROUTE: &str = "/api/host/00000000-0000-4000-8000-000000000001";
+    const WORKSPACE_ROUTE: &str = "/workspaces/00000000-0000-4000-8000-000000000002";
+
+    #[test]
+    fn upstream_uri_preserves_encoded_file_names_and_query() {
+        for file in [
+            "a%20report.html",
+            "Q1%23draft.html",
+            "a%2eb.html",
+            "a%5Cb.html",
+            "%252e",
+        ] {
+            let tail = format!("{WORKSPACE_ROUTE}/files/preview/{file}?view=a%23b&other=%2e");
+            let uri = format!("{HOST_ROUTE}{tail}").parse().unwrap();
+            assert_eq!(
+                upstream_api_uri(&uri).unwrap().to_string(),
+                format!("/api{tail}")
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_uri_rejects_literal_and_encoded_dot_segments_and_raw_backslashes() {
+        for segment in [
+            ".", "..", "%2e%2e", ".%2E", "%2e", "%2E%2e", "%2e.", r"x\..\y", r"..\y",
+        ] {
+            let uri = format!("{HOST_ROUTE}{WORKSPACE_ROUTE}/{segment}/files/preview/report.html")
+                .parse()
+                .unwrap();
+            assert!(
+                matches!(upstream_api_uri(&uri), Err(ApiError::BadRequest(_))),
+                "expected BadRequest for {segment}"
+            );
+        }
+    }
 }

@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT MAX(rowid) AS \"max_rowid?: i64\" FROM cli_ingest_outbox",
+  "describe": {
+    "columns": [
+      {
+        "name": "max_rowid?: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "f98516af9a0224ff65be5144d4dbf0c37257f3fa4b601d9f1890952ec70a6903"
+}
