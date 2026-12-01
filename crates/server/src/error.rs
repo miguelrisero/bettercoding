@@ -514,6 +514,10 @@ impl IntoResponse for ApiError {
             | ApiError::Container(ContainerError::ExecutorError(
                 ExecutorError::ClaudeTranscriptRestore(_),
             )) => ErrorInfo::conflict("ClaudeTranscriptRestore", self.to_string()),
+            ApiError::Executor(ExecutorError::ClaudeTranscriptBusy(_))
+            | ApiError::Container(ContainerError::ExecutorError(
+                ExecutorError::ClaudeTranscriptBusy(_),
+            )) => ErrorInfo::conflict("ClaudeTranscriptBusy", self.to_string()),
             ApiError::CliCollab(_) => ErrorInfo::internal("CliCollabError"),
 
             ApiError::EditorOpen(EditorOpenError::LaunchFailed { .. }) => {
@@ -608,7 +612,10 @@ impl IntoResponse for ApiError {
         let message = info
             .message
             .unwrap_or_else(|| format!("{}: {}", info.error_type, self));
-        if info.error_type == "ClaudeTranscriptRestore" {
+        if matches!(
+            info.error_type,
+            "ClaudeTranscriptRestore" | "ClaudeTranscriptBusy"
+        ) {
             let mut response = serde_json::json!(ApiResponse::<()>::error(&message));
             response["error_data"] = serde_json::json!({ "type": info.error_type });
             return (info.status, Json(response)).into_response();
@@ -745,6 +752,21 @@ mod tests {
             assert_eq!(
                 status_and_type(error).await,
                 (StatusCode::CONFLICT, "ClaudeTranscriptRestore".into())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_conversation_lock_is_a_conflict() {
+        let busy = || ExecutorError::ClaudeTranscriptBusy("lock held".into());
+        for error in [
+            ApiError::Executor(busy()),
+            ApiError::from(ContainerError::ExecutorError(busy())),
+            ApiError::Container(ContainerError::ExecutorError(busy())),
+        ] {
+            assert_eq!(
+                status_and_type(error).await,
+                (StatusCode::CONFLICT, "ClaudeTranscriptBusy".into())
             );
         }
     }
