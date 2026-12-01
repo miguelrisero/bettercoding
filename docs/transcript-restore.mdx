@@ -126,6 +126,7 @@ The store resolution is at `crates/utils/src/claude_transcript_restore.rs:678–
 The scan is at `crates/utils/src/claude_transcript_restore.rs:633–676`.
 Pane launch calls the check at `crates/server/src/routes/terminal.rs:953–958`.
 **Restart** calls the check at `crates/server/src/routes/cli_agent.rs:283–287`.
+A conversation switch calls the check before it closes the live pane, at `crates/server/src/routes/cli_agent.rs:375–388`.
 The handover fallback calls the check at `crates/server/src/routes/session_handover.rs:392–403`.
 The busy pane signal checks the store at `crates/services/src/services/cli_collab.rs:1391–1424`.
 The server maps the refusal to `409` at `crates/server/src/error.rs:512–516` and `:615–622`.
@@ -314,6 +315,7 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Open the assigned session's Claude pane and verify that the terminal shows the restore refusal.
     Send `POST /api/workspaces/{workspace_id}/cli/launch` and verify `409` with `error_data.type` `ClaudeTranscriptRestore`.
     Use **Restart** on a pane without a running agent and verify the same `409`.
+    Switch the live pane to the assigned session, verify the same `409`, and verify that the pane keeps its process.
     Verify that the launch record shows zero wrapper entries.
     Verify that the archive and the recovery record keep their recorded digests.
     Verify that the destination `.jsonl` remains absent.

@@ -372,6 +372,20 @@ async fn switch_agent_session(
             ));
         }
         let native_id = CliPaneBinding::resume_session_id(pool, session.id).await?;
+        // Refuse an archived Claude conversation before the live pane closes.
+        if let Some(native_id) = native_id.as_deref()
+            && let Some(dir) = Workspace::find_by_id(pool, workspace_id)
+                .await?
+                .and_then(|workspace| workspace.container_ref)
+                .map(std::path::PathBuf::from)
+        {
+            let (model_id, reasoning_id) =
+                terminal::resolve_cli_model_effort(pool, Some(&session)).await?;
+            let spec = terminal::resolve_cli_agent_spec(Some(&session), model_id, reasoning_id, &dir);
+            if spec.program == "claude" {
+                terminal::refuse_archived_claude_resume(&dir, native_id).await?;
+            }
+        }
         if cli_tmux_session_exists_checked(workspace_id).await? {
             kill_cli_tmux_session(workspace_id, "switch_agent_session:explicit_handover").await;
             if cli_tmux_session_exists_checked(workspace_id).await? {

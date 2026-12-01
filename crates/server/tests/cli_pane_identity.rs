@@ -2605,6 +2605,29 @@ async fn archived_pane_resume_refuses_and_keeps_files(
         .unwrap();
     assert_restore_refusal(response).await;
     assert_eq!(fixture_pane_pid(workspace), pid);
+    // A conversation switch refuses the archived conversation before it closes the live pane.
+    let binding = CliPaneBinding::find_active_for_workspace(pool, workspace)
+        .await
+        .unwrap()
+        .map(|binding| binding.id);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/workspaces/{workspace}/cli/session/{session}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "acknowledge_agent_shutdown": true,
+                        "expected_binding_id": binding,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_restore_refusal(response).await;
+    assert_eq!(fixture_pane_pid(workspace), pid);
     assert_eq!(starts(), before);
     assert_eq!(fs::read(&record).unwrap(), b"record");
     local_deployment::pty::kill_cli_tmux_session(workspace, "test:archived_restart_cleanup").await;
