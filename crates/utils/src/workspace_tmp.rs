@@ -69,21 +69,58 @@ fn ensure_in(root: &Path, workspace_id: Uuid) -> io::Result<PathBuf> {
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&path)?;
             let metadata = directory.metadata()?;
-            let mode = metadata.mode();
-            // Only the user's own group is trusted; another group's members could plant content.
-            let group_safe = mode & 0o020 == 0 || metadata.gid() == nix::unistd::getegid().as_raw();
-            if metadata.is_dir()
-                && metadata.uid() == nix::unistd::geteuid().as_raw()
-                && mode & 0o002 == 0
-                && group_safe
-                && mode & 0o7777 != 0o700
-            {
+            let (euid, egid) = (nix::unistd::geteuid(), nix::unistd::getegid());
+            let group = nix::unistd::Group::from_gid(egid).ok().flatten();
+            let user = nix::unistd::User::from_uid(euid).ok().flatten();
+            let facts = RepairFacts {
+                is_dir: metadata.is_dir(),
+                uid: metadata.uid(),
+                euid: euid.as_raw(),
+                mode: metadata.mode(),
+                gid: metadata.gid(),
+                egid: egid.as_raw(),
+                group: group
+                    .as_ref()
+                    .map(|group| (group.mem.as_slice(), group.name.as_str())),
+                user_name: user.as_ref().map(|user| user.name.as_str()),
+            };
+            if may_repair(&facts) {
                 directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
             }
         }
         Err(error) => return Err(error),
     }
     validate_in(root, workspace_id)
+}
+
+/// Facts for the mode repair. `group` is the effective group's members and name;
+/// `group` and `user_name` are `None` when their lookup failed.
+#[cfg(unix)]
+struct RepairFacts<'a> {
+    is_dir: bool,
+    uid: u32,
+    euid: u32,
+    mode: u32,
+    gid: u32,
+    egid: u32,
+    group: Option<(&'a [String], &'a str)>,
+    user_name: Option<&'a str>,
+}
+
+#[cfg(unix)]
+fn may_repair(facts: &RepairFacts) -> bool {
+    // Only the user's own private group is trusted; any other member could plant content.
+    let group_safe = facts.mode & 0o020 == 0
+        || (facts.gid == facts.egid
+            && matches!(
+                (facts.group, facts.user_name),
+                (Some((members, name)), Some(user)) if members.is_empty() && name == user
+            ));
+    facts.is_dir
+        && facts.uid == facts.euid
+        && facts.mode & 0o002 == 0
+        && group_safe
+        && facts.mode & 0o7777 != 0o700
 }
 
 /// Validate under an explicit root so callers can use an isolated fixture.
@@ -278,16 +315,73 @@ mod tests {
     }
 
     #[test]
+    fn repair_requires_the_users_private_group_for_group_write() {
+        let none: &[String] = &[];
+        let member = ["other".to_string()];
+        let facts = |mode, group, user_name| RepairFacts {
+            is_dir: true,
+            uid: 1000,
+            euid: 1000,
+            mode,
+            gid: 1000,
+            egid: 1000,
+            group,
+            user_name,
+        };
+        let private = Some((none, "alice"));
+        assert!(may_repair(&facts(0o40775, private, Some("alice"))));
+        assert!(may_repair(&facts(0o40755, None, None)));
+        let repaired: Vec<&str> = [
+            ("group member", Some((&member[..], "alice")), Some("alice")),
+            ("group name differs", Some((none, "users")), Some("alice")),
+            ("group lookup failure", None, Some("alice")),
+            ("user lookup failure", private, None),
+        ]
+        .into_iter()
+        .filter(|(_, group, user_name)| may_repair(&facts(0o40775, *group, *user_name)))
+        .map(|(case, _, _)| case)
+        .collect();
+        assert!(repaired.is_empty(), "repaired: {repaired:?}");
+        assert!(!may_repair(&RepairFacts {
+            gid: 1001,
+            ..facts(0o40775, private, Some("alice"))
+        }));
+        assert!(!may_repair(&RepairFacts {
+            is_dir: false,
+            ..facts(0o40755, private, Some("alice"))
+        }));
+        assert!(!may_repair(&RepairFacts {
+            uid: 1001,
+            ..facts(0o40755, private, Some("alice"))
+        }));
+        assert!(!may_repair(&facts(0o40757, private, Some("alice"))));
+        assert!(!may_repair(&facts(0o40700, private, Some("alice"))));
+    }
+
+    #[test]
     fn ensure_repairs_the_mode_of_an_owned_directory() {
+        let egid = nix::unistd::getegid();
+        let group = nix::unistd::Group::from_gid(egid).ok().flatten();
+        let user = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .ok()
+            .flatten();
+        let mut modes = vec![0o755];
+        match (group, user) {
+            (Some(group), Some(user)) if group.mem.is_empty() && group.name == user.name => {
+                modes.push(0o775)
+            }
+            _ => eprintln!("skipped 0775: the effective group is not the user's private group"),
+        }
         let root = TempDir::new().unwrap();
-        let id = Uuid::new_v4();
-        let owned = path_in(root.path(), id);
-        std::fs::create_dir(&owned).unwrap();
-        std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o775)).unwrap();
-        let egid = nix::unistd::getegid().as_raw();
-        assert_eq!(std::fs::metadata(&owned).unwrap().gid(), egid);
-        assert_eq!(ensure_in(root.path(), id).unwrap(), owned);
-        assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, 0o700);
+        for mode in modes {
+            let id = Uuid::new_v4();
+            let owned = path_in(root.path(), id);
+            std::fs::create_dir(&owned).unwrap();
+            std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(std::fs::metadata(&owned).unwrap().gid(), egid.as_raw());
+            assert_eq!(ensure_in(root.path(), id).unwrap(), owned);
+            assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, 0o700);
+        }
     }
 
     #[test]
@@ -303,6 +397,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn ensure_refuses_a_directory_writable_by_a_shared_group() {
         let egid = nix::unistd::getegid();
@@ -318,7 +413,10 @@ mod tests {
         let id = Uuid::new_v4();
         let owned = path_in(root.path(), id);
         std::fs::create_dir(&owned).unwrap();
-        nix::unistd::chown(&owned, None, Some(shared)).unwrap();
+        if let Err(error) = nix::unistd::chown(&owned, None, Some(shared)) {
+            eprintln!("skipped: cannot change the directory to a supplementary group: {error}");
+            return;
+        }
         std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o770)).unwrap();
         assert!(ensure_in(root.path(), id).is_err());
         assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, 0o770);
@@ -397,8 +495,10 @@ mod tests {
         let file_id = Uuid::new_v4();
         let file = path_in(root.path(), file_id);
         std::fs::write(&file, "protected").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
         assert!(ensure_in(root.path(), file_id).is_err());
         assert!(remove_in(root.path(), file_id).is_err());
+        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o7777, 0o664);
         assert_eq!(std::fs::read_to_string(file).unwrap(), "protected");
 
         let directory_id = Uuid::new_v4();
