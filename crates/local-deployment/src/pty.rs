@@ -293,11 +293,16 @@ const CLAUDE_RESUME_BLOCKED: i32 = 125;
 const CLAUDE_CONFIRMATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The server's absolute `zstd` for the resume helper, or an empty path that refuses a restore.
+/// The lookup reads the server `PATH` only; a found path is cached for the process.
 pub async fn claude_resume_decoder() -> PathBuf {
-    utils::shell::resolve_executable_path("zstd")
-        .await
-        .filter(|path| path.is_absolute())
-        .unwrap_or_default()
+    static DECODER: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(decoder) = DECODER.get() {
+        return decoder.clone();
+    }
+    match which::which("zstd") {
+        Ok(decoder) if decoder.is_absolute() => DECODER.get_or_init(|| decoder).clone(),
+        _ => PathBuf::new(),
+    }
 }
 
 fn queued_claude_resume_command(
