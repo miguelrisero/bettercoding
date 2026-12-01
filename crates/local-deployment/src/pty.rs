@@ -467,7 +467,7 @@ impl ClaudeResumeAttempt {
         Self::create(pty, native_id, database, decoder, reservation)
             .map(Some)
             .map_err(|error| {
-                PtyError::CreateFailed(format!(
+                PtyError::ClaudeResumeBlocked(format!(
                     "Claude resume blocked: {error}. Use Restart to retry."
                 ))
             })
@@ -635,7 +635,7 @@ impl ClaudeResumeAttempt {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (workspace_id, pane_id);
-            Err(PtyError::CreateFailed(
+            Err(PtyError::ClaudeResumeBlocked(
                 "Claude resume requires Linux".into(),
             ))
         }
@@ -647,7 +647,7 @@ impl ClaudeResumeAttempt {
                 let failure =
                     std::fs::read_to_string(self.0.directory.join("blocked")).unwrap_or_default();
                 if let Some(reason) = failure.strip_suffix('\n') {
-                    return Err(PtyError::CreateFailed(reason.into()));
+                    return Err(PtyError::ClaudeResumeBlocked(reason.into()));
                 }
                 let receipt =
                     std::fs::read_to_string(self.0.directory.join("confirmed")).unwrap_or_default();
@@ -678,7 +678,7 @@ impl ClaudeResumeAttempt {
                         let reason = blocked.ok().unwrap_or_else(|| {
                             "Claude resume blocked: the helper exited before confirming Claude in the pane. Use Restart to retry.".into()
                         });
-                        return Err(PtyError::CreateFailed(reason.trim_end().into()));
+                        return Err(PtyError::ClaudeResumeBlocked(reason.trim_end().into()));
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -775,7 +775,7 @@ async fn confirm_before<T>(
     confirmation: impl std::future::Future<Output = Result<T, PtyError>>,
 ) -> Result<T, PtyError> {
     let pending = || {
-        Err(PtyError::CreateFailed(
+        Err(PtyError::ClaudeResumeBusy(
             "Claude resume pending: the launch has yet to confirm. Reopen the terminal to check its status.".into(),
         ))
     };
@@ -2802,7 +2802,7 @@ pub async fn wait_for_claude_restart_holder(
             .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
         // Claude can exit before its parent reaps it and drops the conversation lock.
         let _ = tokio::time::timeout_at(deadline, fd.readable()).await
-            .map_err(|_| PtyError::CreateFailed(format!("Claude resume blocked: conversation lock is busy (holder PIDs: {pid}). Use Restart to retry.")))?
+            .map_err(|_| PtyError::ClaudeResumeBusy(format!("Claude resume blocked: conversation lock is busy (holder PIDs: {pid}). Use Restart to retry.")))?
             .map_err(|error| PtyError::CreateFailed(error.to_string()))?;
     }
     Ok(Some(pane))
@@ -4978,6 +4978,12 @@ pub enum PtyError {
     CreateFailed(String),
     #[error("{0}")]
     CliRespawnRejected(String),
+    /// The guarded Claude resume refused the launch.
+    #[error("{0}")]
+    ClaudeResumeBlocked(String),
+    /// The conversation lock is held, or the guarded resume has yet to confirm.
+    #[error("{0}")]
+    ClaudeResumeBusy(String),
     #[error(
         "Could not determine whether the agent session for workspace {0} is already running; no session was created. Please retry"
     )]
@@ -5248,7 +5254,7 @@ impl PtyService {
                 resume_session_id: Some(_), claude_resume: None, busy_wait_for_resume: false, spec, ..
             } if spec.program == "claude")
         {
-            return Err(PtyError::CreateFailed(
+            return Err(PtyError::ClaudeResumeBlocked(
                 "Claude resume blocked: the pane has no guarded attempt. Use Restart to retry."
                     .into(),
             ));
@@ -5950,11 +5956,11 @@ mod tests {
             Ok(())
         })
         .await;
-        assert!(
-            late.unwrap_err()
-                .to_string()
-                .contains("Claude resume pending")
-        );
+        // A pending confirmation is busy, never a refusal.
+        assert!(matches!(
+            late,
+            Err(PtyError::ClaudeResumeBusy(message)) if message.starts_with("Claude resume pending")
+        ));
     }
 
     #[test]

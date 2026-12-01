@@ -324,7 +324,7 @@ async fn restart_agent(
             Some(
                 local_deployment::pty::wait_for_claude_restart_holder(workspace_id, native_id)
                     .await
-                    .map_err(|error| ApiError::BadGateway(error.to_string()))?
+                    .map_err(|error| ApiError::from_pty_or(error, ApiError::BadGateway))?
                     .ok_or_else(|| {
                         ApiError::Conflict("The agent is already running in this workspace".into())
                     })?,
@@ -347,7 +347,7 @@ async fn restart_agent(
                 reservation,
             )
             .await
-            .map_err(|error| ApiError::BadGateway(error.to_string()))?,
+            .map_err(|error| ApiError::from_pty_or(error, ApiError::BadGateway))?,
             None => None,
         };
         let bootstrap =
@@ -399,7 +399,7 @@ async fn restart_agent(
             attempt
                 .wait(workspace_id, Some(pane_id))
                 .await
-                .map_err(|error| ApiError::BadGateway(error.to_string()))?;
+                .map_err(|error| ApiError::from_pty_or(error, ApiError::BadGateway))?;
         }
         if let Some(binding) =
             CliPaneBinding::find_active_for_workspace(&deployment.db().pool, workspace_id).await?

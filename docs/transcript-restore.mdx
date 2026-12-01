@@ -36,8 +36,8 @@ Keep the lock file in place after you release it.
 Take the same conversation lock before any pruning of a Claude transcript.
 A pruner that skips the lock can leave a lone recovery record. Resume then refuses until you resolve the record.
 A busy lock error lists the holder PIDs from `/proc/locks` by device and inode, when available.
-The server maps a refused executor restore to `409` `ClaudeTranscriptRestore` at `crates/server/src/error.rs:512–516` and `:615–622`.
-The server maps a busy conversation lock to `409` `ClaudeTranscriptBusy` at `crates/server/src/error.rs:517–520`.
+The server maps a refused executor restore to `409` `ClaudeTranscriptRestore` at `crates/server/src/error.rs:533–538` and `:638–650`.
+The server maps a busy conversation lock to `409` `ClaudeTranscriptBusy` at `crates/server/src/error.rs:539–543`.
 
 Under the lock, use the inventory path as a hint, then try the working directory's Claude project name.
 Scan the immediate project directories for the exact UUID, even when the hint matches.
@@ -121,6 +121,11 @@ A refused restore keeps every file and blocks the pane with a `Claude resume blo
 Other platforms resume without the helper.
 
 The server counts a helper confirmation only when the check completes before the wait deadline.
+A helper refusal returns `409` `ClaudeTranscriptRestore` with the `Claude resume blocked:` message.
+A busy conversation lock or an unconfirmed helper returns `409` `ClaudeTranscriptBusy`.
+An unconfirmed helper can still start Claude, so its message starts with `Claude resume pending:`.
+**Restart** and the background launch return these types in `error_data.type`.
+The terminal WebSocket puts the same `error_data` in its error frame.
 **Restart** returns a conflict when a live Claude runs in any pane of the workspace session.
 **Restart** treats tmux exit status 1 as a refused respawn only when the pane is gone or keeps its old process.
 In any other failed respawn, the helper keeps the reservation and the attempt files.
@@ -136,8 +141,8 @@ Otherwise the pane stays blocked, and a queued message shows this reason:
 "The CLI pane runs a Claude resume from an earlier BetterCoding build. Exit Claude in the pane, then use Restart."
 
 The pane bootstrap selects the helper at `crates/local-deployment/src/pty.rs:199–200`.
-A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5399–5401`.
-Terminal launch creates the helper attempt at `crates/server/src/routes/terminal.rs:1360–1368`.
+A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5405–5407`.
+Terminal launch creates the helper attempt at `crates/server/src/routes/terminal.rs:1367–1375`.
 **Restart** creates the helper attempt at `crates/server/src/routes/cli_agent.rs:342–352`.
 The handover fallback creates the helper attempt at `crates/server/src/routes/session_handover.rs:689–696`.
 The helper restores the transcript at `crates/local-deployment/src/pty.rs:1313–1318`.
@@ -232,8 +237,10 @@ Both shared endpoint values take precedence over their compiled-in values.
 
 Leave `SENTRY_DSN` unset in the test server environment to keep the runtime fallback empty.
 Backend startup checks Sentry separately from analytics (`crates/server/src/main.rs:57–71`).
-Restart returns a gateway error when the restore fails (`crates/server/src/routes/cli_agent.rs:398–403`).
-The server logs that response as an error (`crates/server/src/error.rs:602–609`).
+Restart returns a typed `409` when the helper refuses or has yet to confirm (`crates/server/src/routes/cli_agent.rs:398–403`).
+The server logs a typed `409` at info level (`crates/server/src/error.rs:642–646`).
+Restart returns a gateway error when the tmux respawn fails (`crates/server/src/routes/cli_agent.rs:383–396`).
+The server logs that response as an error (`crates/server/src/error.rs:626–633`).
 Sentry treats error logs as events (`crates/utils/src/sentry.rs:99–102`).
 
 Place a complete, valid `v8` configuration at `$BC_DATA_DIR/config.json` before the first server start.
@@ -311,7 +318,7 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Verify that the transcript starts with the exact bytes of the copy.
     Verify that the transcript contains exactly one new turn.
 
-    Terminal launch reads the resume ID at `crates/server/src/routes/terminal.rs:1114–1134`.
+    Terminal launch reads the resume ID at `crates/server/src/routes/terminal.rs:1121–1141`.
     Restart reads the resume ID at `crates/server/src/routes/cli_agent.rs:167–190`.
     The resume selector reads the assigned link at `crates/db/src/models/cli_pane_binding.rs:184–196`.
     The pane bootstrap selects the guarded helper at `crates/local-deployment/src/pty.rs:199–200`.

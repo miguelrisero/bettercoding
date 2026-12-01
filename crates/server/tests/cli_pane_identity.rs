@@ -5007,12 +5007,14 @@ async fn fence_loss_and_renewal_cleanup(
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-            let body = to_bytes(response.into_body(), 16384).await.unwrap();
-            assert!(
-                String::from_utf8_lossy(&body)
-                    .contains("CLI writer reservation expired or changed owner")
-            );
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error_data"]["type"], "ClaudeTranscriptRestore");
+            assert!(body["message"].as_str().unwrap().starts_with(
+                "Claude resume blocked: CLI writer reservation expired or changed owner"
+            ));
         } else if let Some(mut ws) = ws {
             let error = tokio::time::timeout(std::time::Duration::from_secs(8), ws.next())
                 .await
@@ -5021,12 +5023,10 @@ async fn fence_loss_and_renewal_cleanup(
                 .unwrap();
             let value: Value = serde_json::from_str(error.to_text().unwrap()).unwrap();
             assert_eq!(value["type"], "error");
-            assert!(
-                value["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("CLI writer reservation expired or changed owner")
-            );
+            assert_eq!(value["error_data"]["type"], "ClaudeTranscriptRestore");
+            assert!(value["message"].as_str().unwrap().starts_with(
+                "Claude resume blocked: CLI writer reservation expired or changed owner"
+            ));
         }
         wait_process_exit(helper_pid).await;
         assert_eq!(fs::read(&starts_file).unwrap(), starts);
@@ -5675,18 +5675,15 @@ async fn corrupt_resume_keeps_prompt(
             )
             .await
             .unwrap();
-        assert_eq!(
-            response.status(),
-            if operation == "launch" {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_GATEWAY
-            }
-        );
-        let body = to_bytes(response.into_body(), 16384).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(body["error_data"]["type"], "ClaudeTranscriptRestore");
         assert!(
-            String::from_utf8_lossy(&body)
-                .contains("Claude resume blocked: decoder archive test failed")
+            body["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Claude resume blocked: decoder archive test failed")
         );
     }
     let pane = local_deployment::pty::cli_workspace_pane_id(workspace.id)
@@ -5881,9 +5878,12 @@ async fn passive_launch_and_resume(
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-            let body = to_bytes(response.into_body(), 16384).await.unwrap();
-            assert!(String::from_utf8_lossy(&body).contains(&format!(
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error_data"]["type"], "ClaudeTranscriptBusy");
+            assert!(body["message"].as_str().unwrap().contains(&format!(
                 "conversation lock is busy (holder PIDs: {parent})"
             )));
             assert_eq!(fixture_pane_pid(workspace), pane_before);

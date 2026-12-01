@@ -34,7 +34,7 @@ use executors::{
 };
 use local_deployment::pty::{
     CLI_AGENT_PROGRAMS, CLI_PROMPT_PARKED_NOTICE, ClaudePaneResume, ClaudeResumeAttempt,
-    CliPromptDelivery, CliPromptRouting, CliSendResult, ConfirmedClaudePane, PtyCommand,
+    CliPromptDelivery, CliPromptRouting, CliSendResult, ConfirmedClaudePane, PtyCommand, PtyError,
     capture_cli_pane, cli_pane_agent_running_at, cli_prompt_file_exists, cli_tmux_available,
     cli_tmux_session_exists_checked, cli_tmux_session_name, cli_tmux_target_exists,
     confirmed_claude_still_in_pane, kill_cli_tmux_session, locate_cli_tmux_target,
@@ -133,8 +133,15 @@ fn restore_wait_keeps_latest_size_and_presence() {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum TerminalMessage {
-    Output { data: String },
-    Error { message: String },
+    Output {
+        data: String,
+    },
+    Error {
+        message: String,
+        /// `{"type": ...}` for a typed Claude resume refusal, as in HTTP error responses.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_data: Option<serde_json::Value>,
+    },
 }
 
 /// Recover the model + reasoning effort the workspace's CLI session should
@@ -1030,7 +1037,7 @@ async fn spawn_cli_terminal(
                 attempt.discard_unlaunched();
             }
         }
-        let spawned = spawned.map_err(ApiError::Conflict)?;
+        let spawned = spawned?;
         if cli_tmux_available()
             && let Err(error) = deployment
                 .pty()
@@ -1362,7 +1369,7 @@ async fn prepare_cli_attach(
             Some(reservation) => {
                 claude_resume_attempt(deployment, &spec, resume_session_id.as_deref(), reservation)
                     .await
-                    .map_err(|error| ApiError::Conflict(error.to_string()))?
+                    .map_err(|error| ApiError::from_pty_or(error, ApiError::Conflict))?
             }
             None => None,
         };
@@ -1448,17 +1455,18 @@ async fn terminal_ws(
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let spawned = match shell_dir {
-            Some(dir) => spawn_terminal(
-                &deployment,
-                dir,
-                dimensions,
-                PtyCommand::Shell,
-                None,
-                None,
-                None,
-            )
-            .await
-            .map_err(ApiError::Conflict),
+            Some(dir) => {
+                spawn_terminal(
+                    &deployment,
+                    dir,
+                    dimensions,
+                    PtyCommand::Shell,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+            }
             None => spawn_cli_terminal(
                 &deployment,
                 &attempt,
@@ -1474,7 +1482,7 @@ async fn terminal_ws(
         match spawned {
             Ok(spawned) => handle_terminal_ws(socket, deployment, spawned).await,
             Err(error) => {
-                let _ = send_error(&mut socket, &error.to_string()).await;
+                let _ = send_error(&mut socket, &error).await;
             }
         }
     }))
@@ -1545,7 +1553,7 @@ async fn spawn_terminal(
     prompt_delivery: Option<PromptDelivery>,
     cli_launch_registration: Option<CliLaunchRegistration>,
     socket: Option<&mut MaybeSignedWebSocket>,
-) -> Result<SpawnedTerminal, String> {
+) -> Result<SpawnedTerminal, ApiError> {
     let (cols, rows) = dimensions;
     // FIX 4 tripwire label: the pty session name, captured before `command` is
     // moved into `create_session`. For CLI mode this is the `bc_<uuid>` name,
@@ -1571,14 +1579,22 @@ async fn spawn_terminal(
     {
         Ok(result) => result,
         Err(e) => {
-            tracing::error!("Failed to create PTY session: {}", e);
+            if matches!(
+                e,
+                PtyError::ClaudeResumeBlocked(_) | PtyError::ClaudeResumeBusy(_)
+            ) {
+                tracing::info!("Claude resume did not start the PTY session: {e}");
+            } else {
+                tracing::error!("Failed to create PTY session: {e}");
+            }
+            let error = ApiError::from_pty_or(e, ApiError::Conflict);
             // A prompt file staged before the spawn failure must not outlive
             // it (the DB copy stays parked for the next attach; the claim is
             // released on return).
             if let Some(delivery) = &prompt_delivery {
                 remove_cli_prompt_file(delivery.workspace_id);
             }
-            return Err(e.to_string());
+            return Err(error);
         }
     };
 
@@ -1596,7 +1612,9 @@ async fn spawn_terminal(
                     result = &mut wait => break result,
                     frame = socket.next() => match frame {
                         None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {
-                            return Err("Claude resume pending: the terminal disconnected".into());
+                            return Err(ApiError::Pty(PtyError::ClaudeResumeBusy(
+                                "Claude resume pending: the terminal disconnected".into(),
+                            )));
                         }
                         Some(Ok(Message::Text(text))) => pending_frames.record(text.as_str()),
                         _ => {},
@@ -1606,7 +1624,7 @@ async fn spawn_terminal(
         } else {
             wait.await
         };
-        Some(result.map_err(|error| error.to_string())?)
+        Some(result.map_err(|error| ApiError::from_pty_or(error, ApiError::Conflict))?)
     } else {
         None
     };
@@ -1637,7 +1655,7 @@ async fn spawn_terminal(
                 remove_cli_prompt_file(delivery.workspace_id);
             }
             let _ = deployment.pty().close_session(session_id).await;
-            return Err(error.to_string());
+            return Err(ApiError::Conflict(error.to_string()));
         }
     }
 
@@ -1723,7 +1741,7 @@ async fn spawn_terminal(
             // entry — one per failed attach — that the normal exit path below
             // would have reaped via close_session.
             let _ = deployment.pty().close_session(session_id).await;
-            return Err(CLI_PROMPT_PARKED_NOTICE.to_string());
+            return Err(ApiError::Conflict(CLI_PROMPT_PARKED_NOTICE.to_string()));
         }
     }
 
@@ -2217,9 +2235,12 @@ fn hex_dump(bytes: &[u8]) -> String {
     out
 }
 
-async fn send_error(socket: &mut MaybeSignedWebSocket, message: &str) -> anyhow::Result<()> {
+async fn send_error(socket: &mut MaybeSignedWebSocket, error: &ApiError) -> anyhow::Result<()> {
     let msg = TerminalMessage::Error {
-        message: message.to_string(),
+        message: error.to_string(),
+        error_data: error
+            .claude_resume_type()
+            .map(|kind| serde_json::json!({ "type": kind })),
     };
     let json = serde_json::to_string(&msg).unwrap_or_default();
     send_terminal_message(socket, Message::Text(json.into())).await?;
