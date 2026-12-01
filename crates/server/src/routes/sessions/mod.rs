@@ -232,7 +232,13 @@ pub async fn follow_up(
 
     let guarded_retry =
         payload.retry_process_id.is_some() && needs_retry_preflight(&payload.executor_config);
-    if !guarded_retry {
+    // A guarded retry recreates only a removed worktree before its preflight; it touches no transcript.
+    let worktree_missing = workspace.worktree_deleted
+        || workspace
+            .container_ref
+            .as_deref()
+            .is_none_or(|dir| !std::path::Path::new(dir).exists());
+    if !guarded_retry || worktree_missing {
         deployment
             .container()
             .ensure_container_exists(&workspace)
