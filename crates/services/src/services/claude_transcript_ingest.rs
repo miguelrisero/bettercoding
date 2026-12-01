@@ -77,6 +77,7 @@ use crate::services::{
 
 const REGISTRY_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const OUTBOX_SAFETY_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const OUTBOX_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 const IMPORT_BATCH_LINE_LIMIT: usize = 256;
 /// Import batches committed at once across every watched directory. SQLite
 /// has one writer, so more permits only queue on its lock and starve API
@@ -382,7 +383,8 @@ pub struct ClaudeTranscriptIngest {
     publisher_notify: Notify,
     /// Set when outbox rows may have been superseded: a link moved or a file
     /// generation was replaced. The prune scans the whole outbox (about 100 s
-    /// on 15M rows), so the publisher runs it only when this flag is set.
+    /// on 15M rows), so it runs only when this flag is set, and a separate
+    /// pruner task runs it so publishing never waits for it.
     outbox_prune_pending: AtomicBool,
     projections: Mutex<ProjectionCache>,
     import_permits: Semaphore,
@@ -424,6 +426,7 @@ impl ClaudeTranscriptIngest {
         }
 
         tokio::spawn(service.clone().run_publisher(shutdown.child_token()));
+        tokio::spawn(service.clone().run_outbox_pruner(shutdown.child_token()));
         let native_link_updates = native_link_events().subscribe();
         tokio::spawn(
             service
@@ -1987,7 +1990,17 @@ impl ClaudeTranscriptIngest {
                     );
                 }
             }
-            self.prune_outbox_if_pending().await;
+        }
+    }
+
+    async fn run_outbox_pruner(self: Arc<Self>, shutdown: CancellationToken) {
+        let mut interval = tokio::time::interval(OUTBOX_PRUNE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = interval.tick() => self.prune_outbox_if_pending().await,
+            }
         }
     }
 

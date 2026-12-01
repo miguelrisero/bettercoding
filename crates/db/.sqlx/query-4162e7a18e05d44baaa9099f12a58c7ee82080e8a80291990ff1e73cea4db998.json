@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE ids(id) AS (\n                   SELECT MIN(session_id) FROM cli_ingest_outbox\n                   UNION ALL\n                   SELECT (SELECT MIN(session_id) FROM cli_ingest_outbox\n                           WHERE session_id > ids.id)\n                   FROM ids WHERE ids.id IS NOT NULL\n               )\n               SELECT id AS \"session_id!: Uuid\", max_seq AS \"max_seq!: i64\"\n               FROM (\n                   SELECT ids.id,\n                          (SELECT MAX(seq) FROM cli_ingest_outbox\n                           WHERE session_id = ids.id) AS max_seq,\n                          COALESCE(watermark.published_seq, 0) AS published_seq\n                   FROM ids\n                   LEFT JOIN cli_ingest_publisher_watermarks watermark\n                     ON watermark.session_id = ids.id\n                   WHERE ids.id IS NOT NULL\n               )\n               WHERE max_seq > published_seq",
+  "describe": {
+    "columns": [
+      {
+        "name": "session_id!: Uuid",
+        "ordinal": 0,
+        "type_info": "Blob"
+      },
+      {
+        "name": "max_seq!: i64",
+        "ordinal": 1,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "4162e7a18e05d44baaa9099f12a58c7ee82080e8a80291990ff1e73cea4db998"
+}
