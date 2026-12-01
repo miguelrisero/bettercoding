@@ -1,7 +1,7 @@
 mod handler;
 mod tools;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use db::models::{requests::ContainerQuery, workspace::WorkspaceContext};
@@ -52,6 +52,7 @@ pub struct McpServer {
     base_url: String,
     tool_router: ToolRouter<McpServer>,
     context: Option<McpContext>,
+    workspace_directory: Option<PathBuf>,
     mode: McpMode,
 }
 
@@ -62,6 +63,7 @@ impl McpServer {
             base_url: base_url.to_string(),
             tool_router: Self::global_mode_router(),
             context: None,
+            workspace_directory: None,
             mode: McpMode::Global,
         }
     }
@@ -72,6 +74,7 @@ impl McpServer {
             base_url: base_url.to_string(),
             tool_router: Self::orchestrator_mode_router(),
             context: None,
+            workspace_directory: None,
             mode: McpMode::Orchestrator,
         }
     }
@@ -84,8 +87,29 @@ impl McpServer {
         )
     }
 
-    pub async fn init(mut self) -> anyhow::Result<Self> {
-        let context = self.fetch_context_at_startup().await?;
+    pub async fn init(self) -> anyhow::Result<Self> {
+        let cwd = std::env::current_dir().context("Failed to resolve current directory")?;
+        self.init_from_dir(&cwd).await
+    }
+
+    async fn init_from_dir(mut self, cwd: &Path) -> anyhow::Result<Self> {
+        let canonical_cwd = cwd
+            .canonicalize()
+            .context("Failed to canonicalize current directory")?;
+        let workspace_context = self.fetch_context_at_startup(&canonical_cwd).await?;
+        let context = if let Some(ctx) = workspace_context {
+            self.workspace_directory = ctx
+                .workspace
+                .container_ref
+                .as_deref()
+                .map(Path::new)
+                .filter(|path| path.is_absolute())
+                .and_then(|path| path.canonicalize().ok())
+                .filter(|path| path.parent().is_some() && canonical_cwd.starts_with(path));
+            Some(self.build_mcp_context_from_workspace_context(&ctx).await)
+        } else {
+            None
+        };
 
         if context.is_none() {
             self.tool_router.map.remove("get_context");
@@ -102,15 +126,14 @@ impl McpServer {
         &self.mode
     }
 
-    async fn fetch_context_at_startup(&self) -> anyhow::Result<Option<McpContext>> {
-        let current_dir = std::env::current_dir().context("Failed to resolve current directory")?;
-        let canonical_path = current_dir.canonicalize().unwrap_or(current_dir);
-        let normalized_path = utils::path::normalize_macos_private_alias(&canonical_path);
+    async fn fetch_context_at_startup(
+        &self,
+        canonical_cwd: &Path,
+    ) -> anyhow::Result<Option<WorkspaceContext>> {
+        let normalized_path = utils::path::normalize_macos_private_alias(canonical_cwd);
 
         match self.try_fetch_attempt_context(&normalized_path).await {
-            Ok(Some(ctx)) => Ok(Some(
-                self.build_mcp_context_from_workspace_context(&ctx).await,
-            )),
+            Ok(Some(ctx)) => Ok(Some(ctx)),
             Ok(None) | Err(_) if matches!(self.mode(), McpMode::Global) => Ok(None),
             Ok(None) => anyhow::bail!(
                 "Failed to load orchestrator MCP context from /api/containers/attempt-context"

@@ -113,7 +113,7 @@ check_key_consistency() {
   done < <(find "$locales_dir" -maxdepth 1 -mindepth 1 -type d -exec basename {} \; 2>/dev/null | LC_ALL=C sort)
 
   # Ensure en exists
-  if ! printf '%s\n' "${languages[@]}" | grep -qx "en"; then
+  if [[ " ${languages[*]} " != *" en "* ]]; then
     echo "❌ Source language 'en' not found in $locales_dir"
     return 1
   fi

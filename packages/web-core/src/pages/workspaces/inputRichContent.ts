@@ -33,6 +33,24 @@ export function readInputImageRequest(
   return { index: value.index, src: value.src };
 }
 
+export function readInputOpenUrl(
+  data: unknown,
+  bridge: InputBridge
+): string | null {
+  if (!bridge.valid || !data || typeof data !== 'object') return null;
+  const value = data as Record<string, unknown>;
+  if (
+    value.type !== 'bc.input.open' ||
+    value.protocol !== 1 ||
+    value.bridge_id !== bridge.id ||
+    value.input_id !== bridge.inputId ||
+    value.version !== bridge.version ||
+    typeof value.url !== 'string'
+  )
+    return null;
+  return value.url;
+}
+
 // Match the existing Input byte cap; images larger than this stay as alt text.
 const MAX_IMAGE_BYTES = 256 * 1024;
 const RASTER_TYPE = /^image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon)$/;
@@ -43,7 +61,7 @@ export function inputImagePath(
   hostId: string | null,
   origin: string
 ): string | null {
-  const root = `/api/workspaces/${workspaceId}/files/preview/`;
+  const [root, relayRoot] = inputPreviewPrefixes(workspaceId, hostId);
   let path = source;
   if (/^https?:\/\//.test(path)) {
     let url: URL;
@@ -62,29 +80,64 @@ export function inputImagePath(
       return null;
     path = url.pathname;
   }
-  if (hostId && path.startsWith(`/api/host/${hostId}/`))
-    path = '/api' + path.slice(`/api/host/${hostId}`.length);
   if (path.startsWith('.bettercoding-uploads/')) path = root + path;
-  if (!path.startsWith(root)) return null;
+  const prefix = relayRoot && path.startsWith(relayRoot) ? relayRoot : root;
+  if (!path.startsWith(prefix)) return null;
+  const parts = safeFileSegments(path.slice(prefix.length), /[%\\/?#]/);
+  if (!parts || !/\.(?:png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(parts.at(-1)!))
+    return null;
+  return `/api/workspaces/${workspaceId}/files/input-image/${parts.join('/')}`;
+}
+
+function safeFileSegments(path: string, banned: RegExp): string[] | null {
   try {
-    const parts = path.slice(root.length).split('/').map(decodeURIComponent);
-    if (
-      parts.some(
-        (part) =>
-          !part ||
-          part === '.' ||
-          part === '..' ||
-          /[%\\/?#]/.test(part) ||
-          Array.from(part).some((character) => character.charCodeAt(0) < 32)
-      )
+    const parts = path.split('/').map(decodeURIComponent);
+    return parts.some(
+      (part) =>
+        !part ||
+        part === '.' ||
+        part === '..' ||
+        banned.test(part) ||
+        Array.from(part).some((character) => character.charCodeAt(0) < 32)
     )
-      return null;
-    if (!/\.(?:png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(parts.at(-1)!))
-      return null;
-    return (
-      `/api/workspaces/${workspaceId}/files/input-image/` +
-      parts.map(encodeURIComponent).join('/')
-    );
+      ? null
+      : parts.map(encodeURIComponent);
+  } catch {
+    return null;
+  }
+}
+
+export function inputPreviewPrefixes(
+  workspaceId: string,
+  hostId: string | null = null
+): [string, string?] {
+  const root = `/api/workspaces/${workspaceId}/files/preview/`;
+  return hostId ? [root, `/api/host/${hostId}${root.slice(4)}`] : [root];
+}
+
+export function inputFileLinkUrl(
+  source: unknown,
+  workspaceId: string,
+  hostId: string | null,
+  origin: string
+): string | null {
+  if (typeof source !== 'string' || source.length > 8192) return null;
+  // Read the unnormalized path: URL parsing removes dot segments.
+  const match = /^https?:\/\/[^/@\\\s?#]+(\/[^\\?#]*)$/i.exec(source);
+  if (
+    !match ||
+    Array.from(source).some((character) => character.charCodeAt(0) < 32)
+  )
+    return null;
+  const [root, relayRoot] = inputPreviewPrefixes(workspaceId, hostId);
+  const path = match[1];
+  const prefix = relayRoot && path.startsWith(relayRoot) ? relayRoot : root;
+  if (!path.startsWith(prefix)) return null;
+  const parts = safeFileSegments(path.slice(prefix.length), /[\\/]/);
+  if (!parts) return null;
+  try {
+    new URL(source);
+    return origin + (relayRoot ?? root) + parts.join('/');
   } catch {
     return null;
   }
