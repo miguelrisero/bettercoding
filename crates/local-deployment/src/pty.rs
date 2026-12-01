@@ -1606,6 +1606,7 @@ fn supervise_claude_child(
         let mut live_native = false;
         // Exited natives that another parent must still collect. Their pidfds stay readable.
         let mut uncollected = HashSet::new();
+        let mut wait_error = None;
         native.retain(|pid, fd| {
             if !pidfd_exited(fd) {
                 live_native = true;
@@ -1619,32 +1620,32 @@ fn supervise_claude_child(
                 return false;
             }
             use std::os::fd::AsRawFd;
-            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-            // ECHILD can mean the launcher still owns the zombie.
-            if unsafe {
+            match collect_native_exit(|info| unsafe {
                 libc::waitid(
                     libc::P_PIDFD,
                     fd.as_raw_fd() as libc::id_t,
-                    &mut info,
+                    info,
                     libc::WEXITED | libc::WNOHANG,
                 )
-            } != 0
-            {
-                uncollected.insert(*pid);
-                return true;
-            }
-            let status = match info.si_code {
-                libc::CLD_EXITED => (unsafe { info.si_status() }) << 8,
-                libc::CLD_KILLED => unsafe { info.si_status() },
-                libc::CLD_DUMPED => (unsafe { info.si_status() }) | 128,
-                _ => {
-                    uncollected.insert(*pid);
-                    return true;
+            }) {
+                Ok(Some(status)) => {
+                    native_status = Some(status);
+                    false
                 }
-            };
-            native_status = Some(std::process::ExitStatus::from_raw(status));
-            false
+                Ok(None) => {
+                    uncollected.insert(*pid);
+                    true
+                }
+                Err(error) => {
+                    wait_error.get_or_insert(error);
+                    true
+                }
+            }
         });
+        // A permanent wait error would keep the lock forever. End supervision and reap instead.
+        if let Some(error) = wait_error {
+            return Err(error).context("could not collect native Claude");
+        }
         for pid in direct_children(std::process::id()) {
             if pid != launcher_pid && !native.contains_key(&pid) {
                 // Only adopted children are ours to reap here.
@@ -1698,6 +1699,31 @@ fn supervise_claude_child(
         reap_failed_resume();
     }
     result
+}
+
+/// Collect an exited native Claude. `Ok(None)` leaves it to the parent that owns it.
+#[cfg(target_os = "linux")]
+fn collect_native_exit(
+    wait: impl Fn(&mut libc::siginfo_t) -> libc::c_int,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    while wait(&mut info) != 0 {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            // ECHILD can mean the launcher still owns the zombie.
+            Some(libc::ECHILD) => return Ok(None),
+            _ => return Err(error),
+        }
+    }
+    let status = match info.si_code {
+        libc::CLD_EXITED => (unsafe { info.si_status() }) << 8,
+        libc::CLD_KILLED => unsafe { info.si_status() },
+        libc::CLD_DUMPED => (unsafe { info.si_status() }) | 128,
+        _ => return Ok(None),
+    };
+    Ok(Some(std::process::ExitStatus::from_raw(status)))
 }
 
 #[cfg(target_os = "linux")]
@@ -5777,6 +5803,27 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "Claude confirmation deadline expired");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_exit_collection_retries_interrupts_and_fails_permanent_errors() {
+        let failing = |errno| {
+            let calls = std::cell::Cell::new(0);
+            let result = collect_native_exit(|_| {
+                calls.set(calls.get() + 1);
+                let code = if calls.get() == 1 { libc::EINTR } else { errno };
+                unsafe { *libc::__errno_location() = code };
+                -1
+            });
+            (result, calls.get())
+        };
+        let (owned, calls) = failing(libc::ECHILD);
+        assert!(owned.unwrap().is_none());
+        assert_eq!(calls, 2);
+        let (permanent, calls) = failing(libc::EINVAL);
+        assert_eq!(permanent.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(calls, 2);
     }
 
     #[test]
