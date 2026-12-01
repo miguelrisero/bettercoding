@@ -865,18 +865,64 @@ struct GroupFacts {
 thread_local! {
     static TEST_GROUP_FACTS: std::cell::RefCell<Option<GroupFacts>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_NSSWITCH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The owner's primary group, with no other member and no other account's primary group.
+/// Only local account sources can prove that; a partial enumeration from LDAP or SSSD cannot.
 fn private_group(gid: u32, uid: u32) -> bool {
-    group_facts(gid, uid).is_some_and(|facts| {
-        facts.owner_gid == gid
-            && !facts.shared_primary
-            && facts
-                .members
-                .iter()
-                .all(|member| *member == facts.owner_name)
+    #[cfg(test)]
+    let nsswitch = TEST_NSSWITCH
+        .with_borrow(Clone::clone)
+        .unwrap_or_else(|| "/etc/nsswitch.conf".into());
+    #[cfg(not(test))]
+    let nsswitch = Path::new("/etc/nsswitch.conf");
+    fs::read_to_string(nsswitch).is_ok_and(|text| local_account_sources(&text))
+        && group_facts(gid, uid).is_some_and(|facts| {
+            facts.owner_gid == gid
+                && !facts.shared_primary
+                && facts
+                    .members
+                    .iter()
+                    .all(|member| *member == facts.owner_name)
+        })
+}
+
+/// Whether every `passwd` and `group` line lists only `files` and `systemd`, ignoring `[...]` actions.
+fn local_account_sources(nsswitch: &str) -> bool {
+    ["passwd", "group"].into_iter().all(|database| {
+        let lines: Vec<_> = nsswitch
+            .lines()
+            .filter_map(|line| {
+                let line = line.split('#').next().unwrap_or_default();
+                let (name, sources) = line.split_once(':')?;
+                (name.trim() == database).then_some(sources)
+            })
+            .collect();
+        !lines.is_empty() && lines.into_iter().all(local_sources)
     })
+}
+
+fn local_sources(mut sources: &str) -> bool {
+    let mut any = false;
+    loop {
+        let (names, action) = sources.split_once('[').unwrap_or((sources, ""));
+        for name in names.split_whitespace() {
+            if !matches!(name, "files" | "systemd") {
+                return false;
+            }
+            any = true;
+        }
+        if !sources.contains('[') {
+            return any;
+        }
+        // An unclosed action leaves the rest of the line unknown.
+        let Some((_, rest)) = action.split_once(']') else {
+            return false;
+        };
+        sources = rest;
+    }
 }
 
 fn group_facts(gid: u32, uid: u32) -> Option<GroupFacts> {
@@ -1626,6 +1672,8 @@ mod tests {
         }
     }
 
+    const LOCAL_NSS: &str = "passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n";
+
     /// The injected account facts stand in for a second group member, which a test cannot create.
     fn inject_group_facts(owner_gid: u32, members: &[&str], shared_primary: bool) {
         super::TEST_GROUP_FACTS.set(Some(super::GroupFacts {
@@ -1636,11 +1684,38 @@ mod tests {
         }));
     }
 
+    /// Point the account-source check at a fixture file; `None` leaves the file missing.
+    fn inject_nsswitch(f: &Fixture, text: Option<&str>) {
+        let path = f.root.path().join("nsswitch.conf");
+        if let Some(text) = text {
+            fs::write(&path, text).unwrap();
+        }
+        super::TEST_NSSWITCH.set(Some(path));
+    }
+
+    #[test]
+    fn nsswitch_accepts_only_local_account_sources() {
+        for (text, local) in [
+            (LOCAL_NSS, true),
+            ("passwd: files\n# group: ldap\ngroup: systemd files\n", true),
+            ("passwd: files sss\ngroup: files\n", false),
+            ("passwd: compat\ngroup: compat\n", false),
+            ("passwd: files ldap\ngroup: files\n", false),
+            ("passwd: files\n", false),
+            ("passwd: files\ngroup:\n", false),
+            ("passwd: files [NOTFOUND=return ldap\ngroup: files\n", false),
+            ("passwd: files\ngroup: files\ngroup: files winbind\n", false),
+        ] {
+            assert_eq!(super::local_account_sources(text), local, "{text}");
+        }
+    }
+
     #[test]
     fn private_group_store_restores_and_resumes() {
         let gid = getegid().as_raw();
         inject_group_facts(gid, &["owner"], false);
         let f = Fixture::new();
+        inject_nsswitch(&f, Some(LOCAL_NSS));
         f.pair();
         for dir in [&f.projects, &f.project] {
             std::os::unix::fs::chown(dir, None, Some(gid)).unwrap();
@@ -1658,30 +1733,31 @@ mod tests {
     #[test]
     fn group_write_outside_a_private_group_refuses() {
         let gid = getegid().as_raw();
-        for (case, owner_gid, members, shared, dir_mode, file_mode) in [
-            (
-                "another member",
-                gid,
-                &["owner", "other"][..],
-                false,
-                0o775,
-                0o664,
-            ),
-            ("another primary user", gid, &[][..], true, 0o775, 0o664),
+        let other: &[&str] = &["owner", "other"];
+        let none: &[&str] = &[];
+        let sss = Some("passwd: files sss\ngroup: files sss\n");
+        let local = Some(LOCAL_NSS);
+        for (case, nsswitch, owner_gid, members, shared, dir_mode, file_mode) in [
+            ("another member", local, gid, other, false, 0o775, 0o664),
+            ("another primary user", local, gid, none, true, 0o775, 0o664),
             (
                 "not the primary group",
+                local,
                 gid ^ 1,
-                &[][..],
+                none,
                 false,
                 0o775,
                 0o664,
             ),
-            ("world writable", gid, &[][..], false, 0o777, 0o666),
-            ("special bit", gid, &[][..], false, 0o2775, 0o2664),
+            ("world writable", local, gid, none, false, 0o777, 0o666),
+            ("special bit", local, gid, none, false, 0o2775, 0o2664),
+            ("remote accounts", sss, gid, none, false, 0o775, 0o664),
+            ("no nsswitch", None, gid, none, false, 0o775, 0o664),
         ] {
             inject_group_facts(owner_gid, members, shared);
             for target in 0..3 {
                 let f = Fixture::new();
+                inject_nsswitch(&f, nsswitch);
                 write_private(&f.source, SOURCE);
                 let (path, mode, reason) = [
                     (

@@ -16,6 +16,12 @@ Refuse world write and the setuid, setgid, and sticky bits on them.
 Allow group write only when the group is the owner's private group.
 A private group is the owner's primary group, lists no member other than the owner, and is no other account's primary group.
 Refuse group write when the account lookup fails.
+Refuse group write unless `/etc/nsswitch.conf` lists only `files` and `systemd` for both `passwd` and `group`.
+
+<Note>
+  The private-group exception applies only when the account sources are local files or systemd.
+  LDAP, SSSD, NIS, and other sources can return a partial account list, so they cannot prove that a group is private.
+</Note>
 
 Use `<canonical-projects>/.bettercoding-locks/<uuid>.lock` with a canonical lowercase UUID.
 Require the lock directory to have the transcript owner's UID and mode `0700`.
@@ -335,7 +341,7 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Verify that the archive's SHA-256 digest matches the recorded digest.
     Verify that the preserved copy keeps its exact bytes, UID, GID, mode, and nanosecond modification time.
 
-    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1254–1262`.
+    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1300–1308`.
     The executor reports a refused restore as `ClaudeTranscriptRestore` at `crates/executors/src/executors/claude.rs:1898–1903`.
     A refused restore holds the queued prompt at `crates/services/src/services/cli_collab.rs:1014–1034`.
   </Step>
