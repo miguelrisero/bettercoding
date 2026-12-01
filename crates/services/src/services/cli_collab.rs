@@ -1384,6 +1384,37 @@ impl CliCollabService {
             );
             return Ok(true);
         }
+        // A resume beside an archive or recovery record would start an empty transcript.
+        #[cfg(target_os = "linux")]
+        {
+            let cwd = effective_dir_for_session(&self.db, session).await?;
+            let check_sid = sid.clone();
+            let checked = tokio::task::spawn_blocking(move || {
+                let cwd = cwd.ok_or(utils::claude_transcript_restore::RestoreError::Refused(
+                    "the workspace has no directory",
+                ))?;
+                utils::claude_transcript_restore::process_recovery_files_present(&cwd, &check_sid)
+            })
+            .await;
+            let reason = match checked {
+                Ok(Ok(false)) => None,
+                Ok(Ok(true)) => Some(
+                    "an archive or recovery record exists; a chat message restores it".to_string(),
+                ),
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(reason) = reason {
+                tracing::warn!(
+                    session_id = %session.id,
+                    workspace_id = %session.workspace_id,
+                    claude_session_id = %sid,
+                    reason,
+                    "busy CLI pane keeps waiting instead of resuming"
+                );
+                return Ok(true);
+            }
+        }
 
         self.signal_resume_ready_with_retry(session.workspace_id, &sid)
             .await?;
@@ -3155,6 +3186,52 @@ mod tests {
             transport_state.lock().unwrap().signals,
             vec![(workspace.id, sid.to_string()); RESUME_SIGNAL_ATTEMPTS as usize]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn busy_pane_keeps_waiting_while_an_archive_remains_after_a_failed_restore() {
+        let (db, workspace, session) = fixture().await;
+        let sid = "28282828-2828-4282-8282-282828282828";
+        let execution = create_running_executor(&db, session.id, "refused restore").await;
+        bind_confirmed_cli(&db, &workspace, &session, sid).await;
+        ExecutionProcess::update_completion(
+            &db.pool,
+            execution.id,
+            ExecutionProcessStatus::Failed,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        let store = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")).unwrap();
+        let project = store.path().join("projects/collab-fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        let files = [
+            (project.join(format!("{sid}.jsonl.zst")), "archive"),
+            (project.join(format!("{sid}.jsonl.zst.meta")), "record"),
+        ];
+        for (path, bytes) in &files {
+            std::fs::write(path, bytes).unwrap();
+        }
+        // SAFETY: only this test sets the variable; other tests' IDs are absent from this store.
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", store.path()) };
+        let transport_state = Arc::new(StdMutex::new(ResumeTransportState::default()));
+        let transport = Arc::new(ResumeRecordingTransport {
+            state: transport_state.clone(),
+        });
+        let (service, _) = service_with_components(
+            db,
+            report(false, Some(false), SidEvidence::Unknown),
+            transport,
+            Arc::new(NeverDispatcher),
+        );
+
+        service.drain_all().await;
+
+        assert!(transport_state.lock().unwrap().signals.is_empty());
+        for (path, bytes) in &files {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), *bytes);
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -117,6 +117,7 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
         "delayed_fallback_failure",
         "fallback_failure",
         "archived_fallback",
+        "archived_relaunch",
     ] {
         fs::write(&fake, &original_fake).unwrap();
         let workspace = Workspace::create(
@@ -322,8 +323,17 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
             );
             continue;
         }
-        if scenario == "archived_fallback" {
-            let project = root.join("home/.claude/projects/archived-fallback");
+        if matches!(scenario, "archived_fallback" | "archived_relaunch") {
+            if scenario == "archived_relaunch" {
+                // A crash after the fallback intent leaves a relaunch for the next rollback.
+                sqlx::query("UPDATE session_handovers SET rollback_started = 1, fallback_started_at = ? WHERE operation_id = ?").bind(Utc::now()).bind(operation_id).execute(pool).await.unwrap();
+            }
+            let intent = db::models::session_handover::SessionHandover::find(pool, operation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .fallback_started_at;
+            let project = root.join("home/.claude/projects").join(scenario);
             fs::create_dir_all(&project).unwrap();
             let files = [
                 (project.join(format!("{native}.jsonl.zst")), "archive"),
@@ -360,7 +370,7 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
                     "{:?}",
                     saved.failure
                 );
-                assert!(saved.fallback_started_at.is_none());
+                assert_eq!(saved.fallback_started_at, intent);
                 assert_eq!(successor(), started);
             }
             for (path, bytes) in &files {

@@ -669,6 +669,29 @@ pub fn recovery_files_present(
     Ok(false)
 }
 
+/// [`recovery_files_present`] in this process's store: a non-empty `CLAUDE_CONFIG_DIR`, else
+/// `$HOME/.claude`. A resume ID that is not a UUID names no archive.
+pub fn process_recovery_files_present(cwd: &Path, native_id: &str) -> Result<bool> {
+    // Claude names the transcript after the canonical form of its UUID.
+    let Ok(native_id) = Uuid::parse_str(native_id).map(|id| id.hyphenated().to_string()) else {
+        return Ok(false);
+    };
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|path| !path.is_empty());
+    let home = dirs::home_dir();
+    if home.is_none() && config_dir.is_none() {
+        return Err(RestoreError::Refused(
+            "neither a home directory nor CLAUDE_CONFIG_DIR names the Claude store",
+        ));
+    }
+    // claude_config_dir reads the home directory only when no override is set.
+    recovery_files_present(
+        &home.unwrap_or_default(),
+        config_dir.as_deref().map(Path::new),
+        cwd,
+        &native_id,
+    )
+}
+
 fn proc_fd(file: &File) -> PathBuf {
     format!("/proc/self/fd/{}", file.as_raw_fd()).into()
 }

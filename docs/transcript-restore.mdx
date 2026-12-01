@@ -85,6 +85,39 @@ Keep the recovery files on verification or publication failure.
 Warn on cleanup failure while the published transcript passes verification.
 Keep the verified transcript and any remaining recovery file.
 
+## Pane resume
+
+Only a chat message restores a transcript.
+A Claude pane refuses to resume a conversation while `<uuid>.jsonl.zst` or `<uuid>.jsonl.zst.meta` exists in an immediate project directory of the store.
+The refusal keeps every file and tells the user to send a chat message in the session to restore the transcript.
+
+| Path | Result |
+| --- | --- |
+| Terminal attach that starts a pane, including a busy pane | The terminal shows the refusal and no pane starts |
+| Background launch, including a busy pane | `409` with `error_data.type` `ClaudeTranscriptRestore` |
+| **Restart** | `409` with `error_data.type` `ClaudeTranscriptRestore` |
+| Handover fallback, first launch or relaunch after a crash | `phase=failed` with the reason in `failure`, and no fallback process |
+| Busy pane resume signal | The pane keeps waiting and the server logs the reason |
+
+The store is a non-empty `CLAUDE_CONFIG_DIR`, else `$HOME/.claude`.
+The check refuses when neither resolves.
+The check also refuses on any I/O error other than a missing file.
+The check takes no conversation lock.
+Restore keeps a recovery file in every state before the final one, so a check during a restore refuses.
+The pane also refuses the `Safe | One` and `Safe | Both` file states.
+Resolve the extra recovery file before you resume the pane.
+Other platforms resume without the check.
+
+The pane check is at `crates/server/src/routes/terminal.rs:229–256`.
+The store resolution is at `crates/utils/src/claude_transcript_restore.rs:672–693`.
+The scan is at `crates/utils/src/claude_transcript_restore.rs:627–670`.
+Pane launch calls the check at `crates/server/src/routes/terminal.rs:953–958`.
+**Restart** calls the check at `crates/server/src/routes/cli_agent.rs:283–287`.
+The handover fallback calls the check at `crates/server/src/routes/session_handover.rs:392–403`.
+The busy pane signal checks the store at `crates/services/src/services/cli_collab.rs:1387–1417`.
+The server maps the refusal to `409` at `crates/server/src/error.rs:512–515` and `:610–614`.
+Restore publishes the transcript, then removes the archive and then the record, at `crates/utils/src/claude_transcript_restore.rs:581–599`.
+
 ## Transcript import after restore
 
 BetterCoding rebuilds the imported records when a restored transcript has a new inode.
@@ -110,7 +143,7 @@ Keep live compression disabled until it has separate owner approval.
 ## Release check
 
 <Warning>
-  Keep the merged build off the live `:4111` server until all three transcript checks pass.
+  Keep the merged build off the live `:4111` server until all four transcript checks pass.
   Exclude live data and the live `:4111` server from the checks.
   Attach only a source repository that you initialise or clone for the check.
   Require an unshared Git directory and zero object alternates.
@@ -155,16 +188,16 @@ Use a clean environment that includes these values.
 | Variable | Test value | Source |
 | --- | --- | --- |
 | `BC_DATA_DIR` | Private data directory | `crates/utils/src/assets.rs:23–33` |
-| `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:406–412`; `crates/executors/src/executors/claude.rs:1748–1757` |
-| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1748–1757` |
+| `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:406–412`; `crates/executors/src/executors/claude.rs:1823–1832` |
+| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/utils/src/claude_transcript_restore.rs:672–693` |
 | `BC_WORKTREE_BASE` | Private worktree directory | `crates/utils/src/path.rs:141–145` |
-| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3110–3119` |
+| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:1342–1351` |
 | `DISABLE_CLI_SESSION_REAP` | `1` | `crates/local-deployment/src/container.rs:578–580` |
 | `DISABLE_WORKTREE_CLEANUP` | `1` | `crates/local-deployment/src/container.rs:499–504` |
 | `TMPDIR` | Private directory for `$TMPDIR/bettercoding/bettercoding.port` | `crates/utils/src/port_file.rs:28–29` |
-| `HOST` | `127.0.0.1` | `crates/server/src/main.rs:137–142` |
-| `BACKEND_PORT` | Free loopback port distinct from `:4111` | `crates/server/src/main.rs:118–130` |
-| `PREVIEW_PROXY_PORT` | Different free loopback port distinct from `:4111` | `crates/server/src/main.rs:132–142` |
+| `HOST` | `127.0.0.1` | `crates/server/src/main.rs:127–132` |
+| `BACKEND_PORT` | Free loopback port distinct from `:4111` | `crates/server/src/main.rs:108–120` |
+| `PREVIEW_PROXY_PORT` | Different free loopback port distinct from `:4111` | `crates/server/src/main.rs:122–132` |
 | `BC_SHARED_API_BASE` | Unused loopback address, such as `http://127.0.0.1:9` | `crates/local-deployment/src/lib.rs:182–184` |
 | `BC_SHARED_RELAY_API_BASE` | Unused loopback address, such as `http://127.0.0.1:9` | `crates/local-deployment/src/lib.rs:185–187` |
 | `SENTRY_DSN` | Unset | `crates/utils/src/sentry.rs:26–35` |
@@ -173,9 +206,10 @@ Verify that neither loopback endpoint has a listener.
 Both shared endpoint values take precedence over their compiled-in values.
 
 Leave `SENTRY_DSN` unset in the test server environment to keep the runtime fallback empty.
-Backend startup checks Sentry separately from analytics (`crates/server/src/main.rs:57–71`).
-Restart returns a gateway error when the restore fails (`crates/server/src/routes/cli_agent.rs:389–393`).
-The server logs that response as an error (`crates/server/src/error.rs:597–604`).
+Backend startup checks Sentry separately from analytics (`crates/server/src/main.rs:47–61`).
+Restart returns `409` `ClaudeTranscriptRestore` while an archive or recovery record exists (`crates/server/src/routes/cli_agent.rs:283–287`).
+Restart returns a gateway error when the pane respawn fails (`crates/server/src/routes/cli_agent.rs:312–320`).
+The server logs that gateway error as an error (`crates/server/src/error.rs:597–604`).
 Sentry treats error logs as events (`crates/utils/src/sentry.rs:99–102`).
 
 Place a complete, valid `v8` configuration at `$BC_DATA_DIR/config.json` before the first server start.
@@ -183,7 +217,7 @@ Set its top-level `analytics_enabled` field to `false`.
 The configuration schema defines this field at `crates/services/src/services/config/versions/v8.rs:35–48`.
 The server resolves the configuration path at `crates/utils/src/assets.rs:221–223`.
 The server loads the private configuration at `crates/local-deployment/src/lib.rs:109`.
-Startup checks the field before sending `session_start` (`crates/server/src/main.rs:111–113`, `crates/deployment/src/lib.rs:147–152`).
+Startup checks the field before sending `session_start` (`crates/server/src/main.rs:101–103`, `crates/deployment/src/lib.rs:147–152`).
 The compiled-in PostHog key takes precedence over the environment (`crates/services/src/services/analytics.rs:22–29`).
 
 Create a disposable source repository with `git init` or a fresh clone made for the check.
@@ -193,7 +227,7 @@ Verify that the repository has its own Git directory and no object alternates.
 Attach only this repository to the test stack.
 Keep live checkouts outside the test stack.
 
-`BC_WORKTREE_BASE` selects the checkout location (`crates/worktree-manager/src/worktree_manager.rs:567–570`).
+`BC_WORKTREE_BASE` selects the checkout location (`crates/worktree-manager/src/worktree_manager.rs:554–557`).
 Workspace setup creates the branch in the attached source repository (`crates/worktree-manager/src/worktree_manager.rs:78–101`).
 Git reads the target branch's tip commit before it creates the workspace branch (`crates/git/src/lib.rs:193–202`).
 
@@ -229,8 +263,8 @@ Git reads the target branch's tip commit before it creates the workspace branch 
 
     ```text
     Record wrapper entry.
-    Compare the restored UID, GID, mode, and nanosecond modification time with the recorded values.
-    Compare the restored file's SHA-256 with the recorded digest.
+    Compare the transcript's UID, GID, and mode with the recorded values.
+    Verify that the transcript starts with the exact bytes of the copy.
     Verify that the supplied arguments end with --resume <id> for the assigned transcript.
     Exit with a non-zero status if any check fails.
     Keep every argument unchanged, with --resume <id> last.
@@ -238,23 +272,39 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Exec the real Claude binary through an absolute path whose final component is claude.
     ```
 
-    The pane helper restores the transcript before launch (`crates/local-deployment/src/pty.rs:1178–1187`).
-    The helper launches `claude` by name (`crates/local-deployment/src/pty.rs:1461–1472`).
-    The helper checks the process name `claude` and the final `--resume <id>` pair (`crates/local-deployment/src/pty.rs:1644–1653`).
+    The pane bootstrap launches `claude` by name with `--resume <id>` last (`crates/local-deployment/src/pty.rs:174`).
   </Step>
-  <Step title="Resume in the pane and verify one turn">
+  <Step title="Restore through chat, then resume in the pane">
+    Send one chat message in the assigned session.
+    Wait for the turn to finish.
+    Verify that the archive and the recovery record are absent.
+    Verify that the restored transcript starts with the exact bytes of the copy.
     Open the Claude pane for the assigned session.
     Use **Restart** for an existing pane that offers it.
-    Wait for Claude to resume the conversation.
+    Verify that the launch record shows one wrapper entry with `--resume <id>` last.
     Submit one prompt in the pane.
     Verify that the resumed conversation uses the same native UUID as the copy.
-    Verify that the transcript starts with the exact bytes of the copy.
-    Verify that the transcript contains exactly one new turn.
+    Verify that the transcript contains exactly two new turns, one from chat and one from the pane.
 
-    Terminal launch reads the resume ID at `crates/server/src/routes/terminal.rs:1089–1096`.
-    Restart reads the resume ID at `crates/server/src/routes/cli_agent.rs:167–176`.
+    The executor restores the transcript before Claude starts at `crates/executors/src/executors/claude.rs:1808–1901`.
+    Terminal launch reads the resume ID at `crates/server/src/routes/terminal.rs:920–940`.
+    Restart reads the resume ID at `crates/server/src/routes/cli_agent.rs:167–190`.
     The resume selector reads the assigned link at `crates/db/src/models/cli_pane_binding.rs:184–196`.
-    The pane bootstrap selects the guarded helper at `crates/local-deployment/src/pty.rs:199–200`.
+  </Step>
+  <Step title="Check pane refusal of an archived conversation">
+    Repeat the transcript setup with a fourth approved copy.
+    Record the SHA-256 digests of the archive and the recovery record.
+    Park a prompt on the assigned session, for example through a loop wake-up.
+    Open the assigned session's Claude pane and verify that the terminal shows the restore refusal.
+    Send `POST /api/workspaces/{workspace_id}/cli/launch` and verify `409` with `error_data.type` `ClaudeTranscriptRestore`.
+    Use **Restart** on a pane without a running agent and verify the same `409`.
+    Verify that the launch record shows zero wrapper entries.
+    Verify that the archive and the recovery record keep their recorded digests.
+    Verify that the destination `.jsonl` remains absent.
+    Verify that the prompt stays parked.
+
+    The pane check is at `crates/server/src/routes/terminal.rs:229–256`.
+    Loop wake-ups park a prompt at `crates/local-deployment/src/loop_supervisor.rs:570`.
   </Step>
   <Step title="Check the account retention period">
     Use a second approved transcript copy with a modification time older than the test account's effective retention period.
@@ -267,14 +317,17 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Repeat the transcript setup with a third approved copy.
     Preserve the staged transcript's source `.jsonl` outside the test `projects` directory.
     Corrupt only the test archive.
-    Record the corrupt archive's SHA-256 digest before the resume attempt.
-    Open the assigned session's Claude pane or use **Restart**.
-    Verify that the pane helper refuses the corrupt archive.
+    Record the corrupt archive's SHA-256 digest before the restore attempt.
+    Send one chat message in the assigned session.
+    Verify that the executor refuses the restore with `ClaudeTranscriptRestore`.
+    Verify that the session holds the chat message as a queued prompt.
     Verify that the launch record shows zero wrapper entries and zero Claude launch attempts.
     Verify that the destination `.jsonl` remains absent.
     Verify that the archive's SHA-256 digest matches the recorded digest.
     Verify that the preserved copy keeps its exact bytes, UID, GID, mode, and nanosecond modification time.
 
-    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1080–1090`.
+    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1153–1161`.
+    The executor reports a refused restore as `ClaudeTranscriptRestore` at `crates/executors/src/executors/claude.rs:1895–1900`.
+    A refused restore holds the queued prompt at `crates/services/src/services/cli_collab.rs:1014–1034`.
   </Step>
 </Steps>

@@ -2481,11 +2481,59 @@ async fn archived_pane_resume_refuses_and_keeps_files(
     let starts =
         || fs::read_to_string(bin.join("claude.starts")).map_or(0, |text| text.lines().count());
     let before = starts();
-    for archived in [true, false] {
+    for case in ["archived", "busy", "record only"] {
+        let archived = case != "record only";
         if !archived {
             fs::remove_file(&archive).unwrap();
         }
+        // A running executor makes the pane busy; the busy pane resumes the same ID later.
+        let busy = if case == "busy" {
+            use db::models::execution_process::{
+                CreateExecutionProcess, ExecutionProcess, ExecutionProcessRunReason,
+            };
+            use executors::{
+                actions::{
+                    ExecutorAction, ExecutorActionType,
+                    coding_agent_follow_up::CodingAgentFollowUpRequest,
+                },
+                executors::BaseCodingAgent,
+                profile::ExecutorConfig,
+            };
+            let action = ExecutorAction::new(
+                ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
+                    prompt: "busy writer".into(),
+                    session_id: native.clone(),
+                    reset_to_message_id: None,
+                    executor_config: ExecutorConfig::new(BaseCodingAgent::ClaudeCode),
+                    working_dir: None,
+                }),
+                None,
+            );
+            let process = CreateExecutionProcess {
+                session_id: session,
+                run_reason: ExecutionProcessRunReason::CodingAgent,
+                executor_action: action,
+            };
+            Some(
+                ExecutionProcess::create(pool, &process, Uuid::new_v4(), &[])
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         assert_restore_refusal(launch_request(app, workspace).await.unwrap()).await;
+        if let Some(process) = busy {
+            use db::models::execution_process::{ExecutionProcess, ExecutionProcessStatus};
+            ExecutionProcess::update_completion(
+                pool,
+                process.id,
+                ExecutionProcessStatus::Completed,
+                Some(0),
+            )
+            .await
+            .unwrap();
+        }
         assert!(
             !local_deployment::pty::cli_tmux_session_exists_checked(workspace)
                 .await

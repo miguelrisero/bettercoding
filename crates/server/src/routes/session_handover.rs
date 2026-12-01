@@ -388,18 +388,20 @@ async fn rollback(
         if probe_workspace_agent(op.workspace_id, "claude").await == AgentPresence::Unknown {
             return Ok(());
         }
-    } else {
-        if let Err(error) =
-            terminal::refuse_archived_claude_resume(&launch.cwd, &op.fallback_session_id).await
-        {
-            op.set_phase(
-                pool,
-                "failed",
-                Some(&format!("{reason}; fallback failed: {error}")),
-            )
-            .await?;
-            return Ok(());
-        }
+    }
+    // Both the first fallback launch and the relaunch after a crash resume the predecessor.
+    if let Err(error) =
+        terminal::refuse_archived_claude_resume(&launch.cwd, &op.fallback_session_id).await
+    {
+        op.set_phase(
+            pool,
+            "failed",
+            Some(&format!("{reason}; fallback failed: {error}")),
+        )
+        .await?;
+        return Ok(());
+    }
+    if op.fallback_started_at.is_none() {
         sqlx::query("UPDATE session_handovers SET rollback_started = 1, fallback_started_at = ?, failure = ? WHERE operation_id = ?")
             .bind(Utc::now()).bind(reason).bind(op.operation_id).execute(pool).await?;
     }

@@ -235,22 +235,9 @@ pub(crate) async fn refuse_archived_claude_resume(
     #[cfg(target_os = "linux")]
     {
         const RESTORE_HINT: &str = "Send a chat message in this session to restore the transcript, then resume the CLI pane.";
-        // The bootstrap resumes only UUIDs; Claude names the transcript in canonical form.
-        let Ok(native_id) = Uuid::parse_str(native_id).map(|id| id.hyphenated().to_string()) else {
-            return Ok(());
-        };
-        let Some(home) = dirs::home_dir() else {
-            return Ok(());
-        };
-        let override_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|path| !path.is_empty());
-        let cwd = cwd.to_path_buf();
+        let (cwd, native_id) = (cwd.to_path_buf(), native_id.to_owned());
         let checked = tokio::task::spawn_blocking(move || {
-            utils::claude_transcript_restore::recovery_files_present(
-                &home,
-                override_dir.as_deref().map(Path::new),
-                &cwd,
-                &native_id,
-            )
+            utils::claude_transcript_restore::process_recovery_files_present(&cwd, &native_id)
         })
         .await;
         let reason = match checked {
@@ -963,7 +950,8 @@ async fn prepare_cli_attach(
                 "CLI mode requires a BetterCoding session for this workspace".to_string(),
             )
         })?;
-        if let Some(native_id) = resume_session_id.as_deref()
+        // A busy pane resumes the known ID later, so it takes the same check now.
+        if let Some(native_id) = known_claude_session_id.as_deref()
             && resolve_cli_agent_spec(session.as_ref(), None, None, &dir).program == "claude"
         {
             refuse_archived_claude_resume(&dir, native_id).await?;

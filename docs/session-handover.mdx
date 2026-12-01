@@ -48,6 +48,7 @@ Startup reconciliation reads unfinished operations from SQLite.
 An interrupted launch triggers fallback recovery.
 A newer binding makes an older operation fail while preserving the current pane.
 The receipt reports fallback launch failures through `phase=failed` and `failure`.
+A rollback for a Claude predecessor with an archive or recovery record writes the reason to `failure` and starts no fallback.
 Fallback initialization requires a matching native `SessionStart` hook and a live process.
 Recovery retains its unfinished phase while it waits for that receipt.
 An exit before the initialization receipt makes recovery fail.
