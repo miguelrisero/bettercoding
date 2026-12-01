@@ -122,7 +122,7 @@ Pane launch calls the check at `crates/server/src/routes/terminal.rs:953–958`.
 **Restart** calls the check at `crates/server/src/routes/cli_agent.rs:283–287`.
 The handover fallback calls the check at `crates/server/src/routes/session_handover.rs:392–403`.
 The busy pane signal checks the store at `crates/services/src/services/cli_collab.rs:1387–1417`.
-The server maps the refusal to `409` at `crates/server/src/error.rs:512–515` and `:610–614`.
+The server maps the refusal to `409` at `crates/server/src/error.rs:512–516` and `:611–615`.
 Restore publishes the transcript, then removes the archive and then the record, at `crates/utils/src/claude_transcript_restore.rs:587–605`.
 
 ## Transcript import after restore
@@ -216,7 +216,7 @@ Leave `SENTRY_DSN` unset in the test server environment to keep the runtime fall
 Backend startup checks Sentry separately from analytics (`crates/server/src/main.rs:47–61`).
 Restart returns `409` `ClaudeTranscriptRestore` while an archive or recovery record exists (`crates/server/src/routes/cli_agent.rs:283–287`).
 Restart returns a gateway error when the pane respawn fails (`crates/server/src/routes/cli_agent.rs:312–320`).
-The server logs that gateway error as an error (`crates/server/src/error.rs:597–604`).
+The server logs that gateway error as an error (`crates/server/src/error.rs:598–605`).
 Sentry treats error logs as events (`crates/utils/src/sentry.rs:99–102`).
 
 Place a complete, valid `v8` configuration at `$BC_DATA_DIR/config.json` before the first server start.

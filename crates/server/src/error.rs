@@ -510,9 +510,10 @@ impl IntoResponse for ApiError {
             },
             ApiError::QueuedMessage(_) => ErrorInfo::internal("QueuedMessageError"),
             ApiError::CliCollab(CliCollabError::ClaudeTranscriptRestore(_))
-            | ApiError::Executor(ExecutorError::ClaudeTranscriptRestore(_)) => {
-                ErrorInfo::conflict("ClaudeTranscriptRestore", self.to_string())
-            }
+            | ApiError::Executor(ExecutorError::ClaudeTranscriptRestore(_))
+            | ApiError::Container(ContainerError::ExecutorError(
+                ExecutorError::ClaudeTranscriptRestore(_),
+            )) => ErrorInfo::conflict("ClaudeTranscriptRestore", self.to_string()),
             ApiError::CliCollab(_) => ErrorInfo::internal("CliCollabError"),
 
             ApiError::EditorOpen(EditorOpenError::LaunchFailed { .. }) => {
@@ -721,6 +722,31 @@ mod tests {
         let response =
             ApiError::FeatureDisabled("test feature is disabled".to_string()).into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    async fn status_and_type(error: ApiError) -> (StatusCode, serde_json::Value) {
+        let response = error.into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (status, body["error_data"]["type"].clone())
+    }
+
+    #[tokio::test]
+    async fn refused_restore_inside_a_container_error_is_a_conflict() {
+        let refused = || ExecutorError::ClaudeTranscriptRestore("fixture refusal".into());
+        // Review start converts its ContainerError with `?`; a direct wrap takes the same arm.
+        for error in [
+            ApiError::from(ContainerError::ExecutorError(refused())),
+            ApiError::Container(ContainerError::ExecutorError(refused())),
+        ] {
+            assert_eq!(
+                status_and_type(error).await,
+                (StatusCode::CONFLICT, "ClaudeTranscriptRestore".into())
+            );
+        }
     }
 
     #[test]
