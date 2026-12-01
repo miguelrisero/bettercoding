@@ -11,6 +11,12 @@ Canonicalise `projects` so config aliases use the same lock.
 An absent store has no transcript to restore.
 A retry passes `CLAUDE_CONFIG_DIR` to Claude unchanged, or leaves it unset. It refuses the launch if the store no longer resolves to the restored store.
 
+Require the `projects` directory, the project directory, and the transcript to have the transcript owner's UID.
+Refuse world write and the setuid, setgid, and sticky bits on them.
+Allow group write only when the group is the owner's private group.
+A private group is the owner's primary group, lists no member other than the owner, and is no other account's primary group.
+Refuse group write when the account lookup fails.
+
 Use `<canonical-projects>/.bettercoding-locks/<uuid>.lock` with a canonical lowercase UUID.
 Require the lock directory to have the transcript owner's UID and mode `0700`.
 Require the lock file to be a regular file with that UID, one link, and mode `0600`.
@@ -110,14 +116,14 @@ Resolve the extra recovery file before you resume the pane.
 Other platforms resume without the check.
 
 The pane check is at `crates/server/src/routes/terminal.rs:229–256`.
-The store resolution is at `crates/utils/src/claude_transcript_restore.rs:672–693`.
-The scan is at `crates/utils/src/claude_transcript_restore.rs:627–670`.
+The store resolution is at `crates/utils/src/claude_transcript_restore.rs:678–699`.
+The scan is at `crates/utils/src/claude_transcript_restore.rs:633–676`.
 Pane launch calls the check at `crates/server/src/routes/terminal.rs:953–958`.
 **Restart** calls the check at `crates/server/src/routes/cli_agent.rs:283–287`.
 The handover fallback calls the check at `crates/server/src/routes/session_handover.rs:392–403`.
 The busy pane signal checks the store at `crates/services/src/services/cli_collab.rs:1387–1417`.
 The server maps the refusal to `409` at `crates/server/src/error.rs:512–515` and `:610–614`.
-Restore publishes the transcript, then removes the archive and then the record, at `crates/utils/src/claude_transcript_restore.rs:581–599`.
+Restore publishes the transcript, then removes the archive and then the record, at `crates/utils/src/claude_transcript_restore.rs:587–605`.
 
 ## Transcript import after restore
 
@@ -190,7 +196,7 @@ Use a clean environment that includes these values.
 | --- | --- | --- |
 | `BC_DATA_DIR` | Private data directory | `crates/utils/src/assets.rs:23–33` |
 | `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:406–412`; `crates/executors/src/executors/claude.rs:1823–1832` |
-| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/utils/src/claude_transcript_restore.rs:672–693` |
+| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/utils/src/claude_transcript_restore.rs:678–699` |
 | `BC_WORKTREE_BASE` | Private worktree directory | `crates/utils/src/path.rs:141–145` |
 | `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:1342–1351` |
 | `DISABLE_CLI_SESSION_REAP` | `1` | `crates/local-deployment/src/container.rs:578–580` |
@@ -242,6 +248,8 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Keep ASCII letters, digits, and hyphens in the encoded directory name.
     Replace each other character with a hyphen.
     Place the copy at `$HOME/.claude/projects/<encoded cwd>/<uuid>.jsonl` under the private home.
+    Set `projects` to mode `0770` and the project directory to mode `0775`, both in the owner's private group.
+    Record both modes and their group with `stat -c '%a %U %G'` in the release evidence.
     Confirm that the copy has no existing session link.
     Wait for the copy to appear in the unassigned view.
     Assign the copy through that view to a session with no prior pane conversation or executor turn.
@@ -327,7 +335,7 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Verify that the archive's SHA-256 digest matches the recorded digest.
     Verify that the preserved copy keeps its exact bytes, UID, GID, mode, and nanosecond modification time.
 
-    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1153–1161`.
+    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1254–1262`.
     The executor reports a refused restore as `ClaudeTranscriptRestore` at `crates/executors/src/executors/claude.rs:1898–1903`.
     A refused restore holds the queued prompt at `crates/services/src/services/cli_collab.rs:1014–1034`.
   </Step>

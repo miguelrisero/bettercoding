@@ -145,7 +145,7 @@ impl ConversationLock {
         let projects_path = resolve_projects(&configured_projects)?;
         let projects = open_absolute_dir(&projects_path).at("open Claude projects directory")?;
         let projects_info = fstat(projects.as_raw_fd()).at("inspect Claude projects directory")?;
-        if projects_info.st_mode & 0o022 != 0 {
+        if others_can_write(&projects_info, expected_uid) {
             return Err(RestoreError::Refused(
                 "Claude projects directory allows writes by other users",
             ));
@@ -323,7 +323,7 @@ impl ConversationLock {
             fstat(self.projects.as_raw_fd()).at("inspect locked Claude projects directory")?;
         if identity(&actual) != identity(&expected)
             || actual.st_uid != self.uid
-            || actual.st_mode & 0o022 != 0
+            || others_can_write(&actual, self.uid)
         {
             return Err(RestoreError::Refused(
                 "Claude projects directory changed during lock acquisition or use",
@@ -428,7 +428,7 @@ impl ConversationLock {
                 .is_some()
             {
                 let info = fstat(project.as_raw_fd()).at("inspect Claude project directory")?;
-                if info.st_uid != self.uid || info.st_mode & 0o022 != 0 {
+                if info.st_uid != self.uid || others_can_write(&info, self.uid) {
                     return Err(RestoreError::Refused(
                         "unsafe Claude project directory owner or mode",
                     ));
@@ -443,7 +443,13 @@ impl ConversationLock {
         let Some(info) = entry(project, name).at("inspect transcript or recovery file")? else {
             return Ok(None);
         };
-        if !safe_file(&info, self.uid) {
+        // Recovery files keep the strict rule; only the transcript takes the private-group rule.
+        let safe = if name == self.names[0] {
+            safe_transcript
+        } else {
+            safe_file
+        };
+        if !safe(&info, self.uid) {
             return Err(RestoreError::Refused(
                 "unsafe transcript or recovery file type, owner, mode, or link count",
             ));
@@ -451,7 +457,7 @@ impl ConversationLock {
         let file =
             open_file(Some(project), name, flags, 0).at("open transcript or recovery file")?;
         let opened = fstat(file.as_raw_fd()).at("inspect opened transcript or recovery file")?;
-        if !safe_file(&opened, self.uid) || identity(&info) != identity(&opened) {
+        if !safe(&opened, self.uid) || identity(&info) != identity(&opened) {
             return Err(RestoreError::Refused(
                 "transcript or recovery file changed during open",
             ));
@@ -467,7 +473,7 @@ impl ConversationLock {
             .is_some_and(|info| {
                 identity(&info) == identity(&expected)
                     && info.st_uid == self.uid
-                    && info.st_mode & 0o022 == 0
+                    && !others_can_write(&info, self.uid)
             })
         {
             return Err(RestoreError::Refused(
@@ -605,7 +611,7 @@ impl ConversationLock {
             .at("recheck transcript before cleanup")?
             .is_some_and(|info| {
                 identity(&info) == identity(expected)
-                    && safe_file(&info, self.uid)
+                    && safe_transcript(&info, self.uid)
                     && info.st_size == expected.st_size
                     && (info.st_mtime, info.st_mtime_nsec)
                         == (expected.st_mtime, expected.st_mtime_nsec)
@@ -729,7 +735,7 @@ pub fn write_title_sidecar(transcript: &Path, payload: &[u8]) -> Result<()> {
     let uid = nix::unistd::geteuid().as_raw();
     let project = open_absolute_dir(project_path).at("open title project directory")?;
     let info = fstat(project.as_raw_fd()).at("inspect title project directory")?;
-    if info.st_uid != uid || info.st_mode & 0o022 != 0 {
+    if info.st_uid != uid || others_can_write(&info, uid) {
         return Err(RestoreError::Refused(
             "unsafe title project directory owner or mode",
         ));
@@ -827,6 +833,101 @@ fn safe_file(stat: &FileStat, uid: u32) -> bool {
         && stat.st_nlink == 1
         && stat.st_uid == uid
         && stat.st_mode & 0o7022 == 0
+}
+
+/// Like `safe_file`, but a transcript may be group-writable in the owner's private group.
+fn safe_transcript(stat: &FileStat, uid: u32) -> bool {
+    SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFREG
+        && stat.st_nlink == 1
+        && stat.st_uid == uid
+        && stat.st_mode & 0o7000 == 0
+        && !others_can_write(stat, uid)
+}
+
+/// World write never passes; group write passes only in the owner's private group, without special bits.
+fn others_can_write(stat: &FileStat, uid: u32) -> bool {
+    stat.st_mode & 0o002 != 0
+        || (stat.st_mode & 0o020 != 0
+            && (stat.st_mode & 0o7000 != 0 || !private_group(stat.st_gid, uid)))
+}
+
+/// Account facts for the private-group rule; tests replace the system lookup.
+#[derive(Clone)]
+struct GroupFacts {
+    owner_name: String,
+    owner_gid: u32,
+    members: Vec<String>,
+    /// Another account uses the group as its primary group.
+    shared_primary: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GROUP_FACTS: std::cell::RefCell<Option<GroupFacts>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The owner's primary group, with no other member and no other account's primary group.
+fn private_group(gid: u32, uid: u32) -> bool {
+    group_facts(gid, uid).is_some_and(|facts| {
+        facts.owner_gid == gid
+            && !facts.shared_primary
+            && facts
+                .members
+                .iter()
+                .all(|member| *member == facts.owner_name)
+    })
+}
+
+fn group_facts(gid: u32, uid: u32) -> Option<GroupFacts> {
+    #[cfg(test)]
+    if let Some(facts) = TEST_GROUP_FACTS.with_borrow(Clone::clone) {
+        return Some(facts);
+    }
+    let owner = nix::unistd::User::from_uid(Uid::from_raw(uid)).ok()??;
+    let group = nix::unistd::Group::from_gid(Gid::from_raw(gid)).ok()??;
+    Some(GroupFacts {
+        shared_primary: shared_primary_group(gid, uid)?,
+        owner_name: owner.name,
+        owner_gid: owner.gid.as_raw(),
+        members: group.mem,
+    })
+}
+
+/// Enumerate the account database; an enumeration error fails closed.
+fn shared_primary_group(gid: u32, uid: u32) -> Option<bool> {
+    static ENUMERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENUMERATION.lock().ok()?;
+    let mut shared = Some(false);
+    // SAFETY: the mutex serialises getpwent's shared cursor; each entry is read before the next call.
+    unsafe {
+        libc::setpwent();
+        loop {
+            Errno::clear();
+            let entry = libc::getpwent();
+            if entry.is_null() {
+                // getpwent(3) lists these errors; any other errno ends the stream.
+                if matches!(
+                    Errno::last(),
+                    Errno::EINTR
+                        | Errno::EIO
+                        | Errno::EMFILE
+                        | Errno::ENFILE
+                        | Errno::ENOMEM
+                        | Errno::ERANGE
+                ) {
+                    shared = None;
+                }
+                break;
+            }
+            if (*entry).pw_gid == gid && (*entry).pw_uid != uid {
+                shared = Some(true);
+                break;
+            }
+        }
+        libc::endpwent();
+    }
+    shared
 }
 
 fn unchanged(info: &FileStat, expected: &FileStat) -> bool {
@@ -1523,6 +1624,108 @@ mod tests {
             assert_eq!(f.snapshot(), before);
             assert!(!f.calls.exists());
         }
+    }
+
+    /// The injected account facts stand in for a second group member, which a test cannot create.
+    fn inject_group_facts(owner_gid: u32, members: &[&str], shared_primary: bool) {
+        super::TEST_GROUP_FACTS.set(Some(super::GroupFacts {
+            owner_name: "owner".into(),
+            owner_gid,
+            members: members.iter().map(|name| name.to_string()).collect(),
+            shared_primary,
+        }));
+    }
+
+    #[test]
+    fn private_group_store_restores_and_resumes() {
+        let gid = getegid().as_raw();
+        inject_group_facts(gid, &["owner"], false);
+        let f = Fixture::new();
+        f.pair();
+        for dir in [&f.projects, &f.project] {
+            std::os::unix::fs::chown(dir, None, Some(gid)).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        f.prepare().unwrap();
+        assert_eq!(fs::read(&f.source).unwrap(), SOURCE);
+        assert!(!f.archive.exists() && !f.meta.exists());
+        fs::set_permissions(&f.source, fs::Permissions::from_mode(0o664)).unwrap();
+        f.prepare().unwrap();
+        assert!(f.lock().open_for_append(None).unwrap().is_some());
+        assert_eq!(fs::read(&f.source).unwrap(), SOURCE);
+    }
+
+    #[test]
+    fn group_write_outside_a_private_group_refuses() {
+        let gid = getegid().as_raw();
+        for (case, owner_gid, members, shared, dir_mode, file_mode) in [
+            (
+                "another member",
+                gid,
+                &["owner", "other"][..],
+                false,
+                0o775,
+                0o664,
+            ),
+            ("another primary user", gid, &[][..], true, 0o775, 0o664),
+            (
+                "not the primary group",
+                gid ^ 1,
+                &[][..],
+                false,
+                0o775,
+                0o664,
+            ),
+            ("world writable", gid, &[][..], false, 0o777, 0o666),
+            ("special bit", gid, &[][..], false, 0o2775, 0o2664),
+        ] {
+            inject_group_facts(owner_gid, members, shared);
+            for target in 0..3 {
+                let f = Fixture::new();
+                write_private(&f.source, SOURCE);
+                let (path, mode, reason) = [
+                    (
+                        &f.projects,
+                        dir_mode,
+                        "Claude projects directory allows writes by other users",
+                    ),
+                    (
+                        &f.project,
+                        dir_mode,
+                        "unsafe Claude project directory owner or mode",
+                    ),
+                    (
+                        &f.source,
+                        file_mode,
+                        "unsafe transcript or recovery file type, owner, mode, or link count",
+                    ),
+                ][target];
+                std::os::unix::fs::chown(path, None, Some(gid)).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+                let result = ConversationLock::acquire(
+                    f.root.path(),
+                    None,
+                    Path::new(CWD),
+                    SID,
+                    geteuid().as_raw(),
+                )
+                .and_then(|lock| lock.prepare(None, &f.decoder));
+                assert!(
+                    matches!(result, Err(RestoreError::Refused(refused)) if refused == reason),
+                    "{case}, target {target}: {result:?}"
+                );
+                assert_eq!(fs::read(&f.source).unwrap(), SOURCE);
+            }
+        }
+    }
+
+    #[test]
+    fn system_account_lookup_does_not_fail_closed() {
+        let owner = nix::unistd::User::from_uid(geteuid()).unwrap().unwrap();
+        let facts = super::group_facts(owner.gid.as_raw(), geteuid().as_raw())
+            .expect("the account lookup failed closed for the test user");
+        assert_eq!(facts.owner_gid, owner.gid.as_raw());
+        assert_eq!(facts.owner_name, owner.name);
     }
 
     #[test]
