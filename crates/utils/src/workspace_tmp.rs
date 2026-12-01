@@ -70,8 +70,6 @@ fn ensure_in(root: &Path, workspace_id: Uuid) -> io::Result<PathBuf> {
                 .open(&path)?;
             let metadata = directory.metadata()?;
             let (euid, egid) = (nix::unistd::geteuid(), nix::unistd::getegid());
-            let group = nix::unistd::Group::from_gid(egid).ok().flatten();
-            let user = nix::unistd::User::from_uid(euid).ok().flatten();
             let facts = RepairFacts {
                 is_dir: metadata.is_dir(),
                 uid: metadata.uid(),
@@ -79,12 +77,13 @@ fn ensure_in(root: &Path, workspace_id: Uuid) -> io::Result<PathBuf> {
                 mode: metadata.mode(),
                 gid: metadata.gid(),
                 egid: egid.as_raw(),
-                group: group
-                    .as_ref()
-                    .map(|group| (group.mem.as_slice(), group.name.as_str())),
-                user_name: user.as_ref().map(|user| user.name.as_str()),
             };
-            if may_repair(&facts) {
+            let lookup = || {
+                let group = nix::unistd::Group::from_gid(egid).ok().flatten()?;
+                let user = nix::unistd::User::from_uid(euid).ok().flatten()?;
+                Some((group.mem, group.name, user.name))
+            };
+            if may_repair(&facts, lookup) {
                 directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
             }
         }
@@ -93,34 +92,32 @@ fn ensure_in(root: &Path, workspace_id: Uuid) -> io::Result<PathBuf> {
     validate_in(root, workspace_id)
 }
 
-/// Facts for the mode repair. `group` is the effective group's members and name;
-/// `group` and `user_name` are `None` when their lookup failed.
 #[cfg(unix)]
-struct RepairFacts<'a> {
+struct RepairFacts {
     is_dir: bool,
     uid: u32,
     euid: u32,
     mode: u32,
     gid: u32,
     egid: u32,
-    group: Option<(&'a [String], &'a str)>,
-    user_name: Option<&'a str>,
 }
 
+/// `lookup` returns the effective group's members and name and the user's name, or `None`
+/// when a lookup fails. It runs only for a group-writable mode, so NSS stays off the 0700 path.
 #[cfg(unix)]
-fn may_repair(facts: &RepairFacts) -> bool {
+fn may_repair(
+    facts: &RepairFacts,
+    lookup: impl FnOnce() -> Option<(Vec<String>, String, String)>,
+) -> bool {
+    let mode = facts.mode & 0o7777;
+    if !facts.is_dir || facts.uid != facts.euid || mode == 0o700 || mode & 0o002 != 0 {
+        return false;
+    }
     // Only the user's own private group is trusted; any other member could plant content.
-    let group_safe = facts.mode & 0o020 == 0
+    // shortcut: accounts whose primary gid is egid and POSIX ACL named users are not checked; upgrade if hosts share primary groups or set ACLs on /tmp
+    mode & 0o020 == 0
         || (facts.gid == facts.egid
-            && matches!(
-                (facts.group, facts.user_name),
-                (Some((members, name)), Some(user)) if members.is_empty() && name == user
-            ));
-    facts.is_dir
-        && facts.uid == facts.euid
-        && facts.mode & 0o002 == 0
-        && group_safe
-        && facts.mode & 0o7777 != 0o700
+            && matches!(lookup(), Some((members, group, user)) if members.is_empty() && group == user))
 }
 
 /// Validate under an explicit root so callers can use an isolated fixture.
@@ -314,48 +311,63 @@ mod tests {
         }
     }
 
-    #[test]
-    fn repair_requires_the_users_private_group_for_group_write() {
-        let none: &[String] = &[];
-        let member = ["other".to_string()];
-        let facts = |mode, group, user_name| RepairFacts {
+    fn facts(mode: u32) -> RepairFacts {
+        RepairFacts {
             is_dir: true,
             uid: 1000,
             euid: 1000,
             mode,
             gid: 1000,
             egid: 1000,
-            group,
-            user_name,
+        }
+    }
+
+    #[test]
+    fn repair_requires_the_users_private_group_for_group_write() {
+        let found = |members: &[&str], group: &str, user: &str| {
+            let members = members.iter().map(|member| member.to_string()).collect();
+            Some((members, group.to_string(), user.to_string()))
         };
-        let private = Some((none, "alice"));
-        assert!(may_repair(&facts(0o40775, private, Some("alice"))));
-        assert!(may_repair(&facts(0o40755, None, None)));
+        assert!(may_repair(&facts(0o40775), || found(&[], "alice", "alice")));
         let repaired: Vec<&str> = [
-            ("group member", Some((&member[..], "alice")), Some("alice")),
-            ("group name differs", Some((none, "users")), Some("alice")),
-            ("group lookup failure", None, Some("alice")),
-            ("user lookup failure", private, None),
+            ("group member", found(&["other"], "alice", "alice")),
+            ("group name differs", found(&[], "users", "alice")),
+            ("lookup failure", None),
         ]
         .into_iter()
-        .filter(|(_, group, user_name)| may_repair(&facts(0o40775, *group, *user_name)))
-        .map(|(case, _, _)| case)
+        .filter(|(_, result)| may_repair(&facts(0o40775), || result.clone()))
+        .map(|(case, _)| case)
         .collect();
         assert!(repaired.is_empty(), "repaired: {repaired:?}");
-        assert!(!may_repair(&RepairFacts {
-            gid: 1001,
-            ..facts(0o40775, private, Some("alice"))
-        }));
-        assert!(!may_repair(&RepairFacts {
-            is_dir: false,
-            ..facts(0o40755, private, Some("alice"))
-        }));
-        assert!(!may_repair(&RepairFacts {
-            uid: 1001,
-            ..facts(0o40755, private, Some("alice"))
-        }));
-        assert!(!may_repair(&facts(0o40757, private, Some("alice"))));
-        assert!(!may_repair(&facts(0o40700, private, Some("alice"))));
+        assert!(!may_repair(
+            &RepairFacts {
+                gid: 1001,
+                ..facts(0o40775)
+            },
+            || found(&[], "alice", "alice")
+        ));
+    }
+
+    #[test]
+    fn repair_runs_lookups_only_for_group_write() {
+        let no_lookup = || -> Option<(Vec<String>, String, String)> { panic!("lookup ran") };
+        assert!(!may_repair(&facts(0o40700), no_lookup));
+        assert!(may_repair(&facts(0o40755), no_lookup));
+        assert!(!may_repair(&facts(0o40757), no_lookup));
+        assert!(!may_repair(
+            &RepairFacts {
+                is_dir: false,
+                ..facts(0o40755)
+            },
+            no_lookup
+        ));
+        assert!(!may_repair(
+            &RepairFacts {
+                uid: 1001,
+                ..facts(0o40755)
+            },
+            no_lookup
+        ));
     }
 
     #[test]
