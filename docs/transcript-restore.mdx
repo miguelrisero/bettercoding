@@ -121,7 +121,7 @@ The pane also refuses the `Safe | One` and `Safe | Both` file states.
 Resolve the extra recovery file before you resume the pane.
 Other platforms resume without the check.
 
-The pane check is at `crates/server/src/routes/terminal.rs:229–256`.
+The pane check is at `crates/server/src/routes/terminal.rs:229–262`.
 The store resolution is at `crates/utils/src/claude_transcript_restore.rs:678–699`.
 The scan is at `crates/utils/src/claude_transcript_restore.rs:633–676`.
 Pane launch calls the check at `crates/server/src/routes/terminal.rs:953–958`.
@@ -321,7 +321,7 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Verify that the destination `.jsonl` remains absent.
     Verify that the prompt stays parked.
 
-    The pane check is at `crates/server/src/routes/terminal.rs:229–256`.
+    The pane check is at `crates/server/src/routes/terminal.rs:229–262`.
     Loop wake-ups park a prompt at `crates/local-deployment/src/loop_supervisor.rs:570`.
   </Step>
   <Step title="Check the account retention period">
