@@ -117,8 +117,8 @@ impl CliIngestOutbox {
     /// ledger; the persisted watermark prevents them from being redelivered.
     ///
     /// The prune reads one rowid slice at a time and deletes only from a slice
-    /// that holds a superseded row, so it never holds the write lock while it
-    /// scans rows it keeps.
+    /// that holds a superseded row, so it holds the write lock for at most one
+    /// slice at a time, and never for a slice it keeps whole.
     pub async fn prune_superseded(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
         Self::prune_superseded_in_slices(pool, PRUNE_SLICE_ROWIDS).await
     }
@@ -250,7 +250,8 @@ mod tests {
                (X'F0', 1, 'sid', 'user', '{}'),
                (X'F1', 0, 'sid', 'user', '{}'),
                (X'F1', 1, 'sid', 'user', '{}'),
-               (X'B0', 0, 'sid', 'user', '{}');
+               (X'B0', 0, 'sid', 'user', '{}'),
+               (X'B0', 1, 'sid', 'user', '{}');
     ";
 
     async fn seeded_pool(dir: &tempfile::TempDir, outbox: &str) -> SqlitePool {
@@ -299,14 +300,7 @@ mod tests {
         )
         .await;
 
-        let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        sqlx::query(
-            "INSERT INTO cli_ingest_publisher_watermarks (session_id, published_seq)
-             VALUES (X'A1', 1)",
-        )
-        .execute(&mut *writer)
-        .await
-        .unwrap();
+        let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
 
         let pruned = CliIngestOutbox::prune_superseded(&pool).await;
         writer.rollback().await.unwrap();
@@ -322,8 +316,10 @@ mod tests {
     #[tokio::test]
     async fn prune_deletes_exactly_the_superseded_rows_in_every_slice() {
         let dir = tempfile::tempdir().unwrap();
-        // Rowids follow insert order. With two rowids per slice, the slices
-        // are (0,2] with none superseded, (2,4], (4,6] and the partial (6,7].
+        // Rowids follow insert order. With two rowids per slice, (0,2] keeps
+        // both rows, and each later slice holds one kind of superseded row
+        // beside kept rows only: (2,4] an older generation, (4,6] another
+        // session, and the partial (6,7] a missing record.
         let pool = seeded_pool(
             &dir,
             "INSERT INTO cli_ingest_outbox (session_id, seq, file_id, line_seq)
@@ -332,7 +328,7 @@ mod tests {
                     (X'A1', 3, X'F0', 0), -- older generation
                     (X'A1', 4, X'B0', 0),
                     (X'A2', 5, X'F1', 0), -- 'sid' links to another session
-                    (X'A1', 6, X'F0', 1), -- older generation
+                    (X'A1', 6, X'B0', 1),
                     (X'A1', 7, X'B0', 9); -- no record",
         )
         .await;
@@ -341,9 +337,9 @@ mod tests {
             CliIngestOutbox::prune_superseded_in_slices(&pool, 2)
                 .await
                 .unwrap(),
-            4
+            3
         );
-        assert_eq!(remaining_seqs(&pool).await, vec![1, 2, 4]);
+        assert_eq!(remaining_seqs(&pool).await, vec![1, 2, 4, 6]);
         pool.close().await;
     }
 }
