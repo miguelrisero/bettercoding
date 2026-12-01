@@ -67,15 +67,29 @@ impl CliIngestOutbox {
     pub async fn session_maxima(
         pool: &SqlitePool,
     ) -> Result<Vec<CliIngestSessionMaximum>, sqlx::Error> {
+        // The skip-scan visits one (session_id, seq) index entry per session
+        // instead of every outbox row.
         sqlx::query_as!(
             CliIngestSessionMaximum,
-            r#"SELECT outbox.session_id AS "session_id!: Uuid",
-                      MAX(outbox.seq) AS "max_seq!: i64"
-               FROM cli_ingest_outbox outbox
-               LEFT JOIN cli_ingest_publisher_watermarks watermark
-                 ON watermark.session_id = outbox.session_id
-               WHERE outbox.seq > COALESCE(watermark.published_seq, 0)
-               GROUP BY outbox.session_id"#
+            r#"WITH RECURSIVE ids(id) AS (
+                   SELECT MIN(session_id) FROM cli_ingest_outbox
+                   UNION ALL
+                   SELECT (SELECT MIN(session_id) FROM cli_ingest_outbox
+                           WHERE session_id > ids.id)
+                   FROM ids WHERE ids.id IS NOT NULL
+               )
+               SELECT id AS "session_id!: Uuid", max_seq AS "max_seq!: i64"
+               FROM (
+                   SELECT ids.id,
+                          (SELECT MAX(seq) FROM cli_ingest_outbox
+                           WHERE session_id = ids.id) AS max_seq,
+                          COALESCE(watermark.published_seq, 0) AS published_seq
+                   FROM ids
+                   LEFT JOIN cli_ingest_publisher_watermarks watermark
+                     ON watermark.session_id = ids.id
+                   WHERE ids.id IS NOT NULL
+               )
+               WHERE max_seq > published_seq"#
         )
         .fetch_all(pool)
         .await
@@ -340,6 +354,44 @@ mod tests {
             3
         );
         assert_eq!(remaining_seqs(&pool).await, vec![1, 2, 4, 6]);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn session_maxima_returns_only_sessions_above_their_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        // Session ids are 16-byte blobs so they decode as Uuids.
+        let pool = seeded_pool(
+            &dir,
+            "INSERT INTO cli_ingest_outbox (session_id, seq, file_id, line_seq)
+             VALUES (X'01000000000000000000000000000000', 1, X'F1', 0), -- at watermark
+                    (X'01000000000000000000000000000000', 2, X'F1', 1),
+                    (X'02000000000000000000000000000000', 1, X'F1', 0), -- below watermark
+                    (X'03000000000000000000000000000000', 1, X'F1', 0), -- above watermark
+                    (X'03000000000000000000000000000000', 4, X'F1', 1),
+                    (X'04000000000000000000000000000000', 2, X'F1', 0); -- no watermark
+             INSERT INTO cli_ingest_publisher_watermarks (session_id, published_seq)
+             VALUES (X'01000000000000000000000000000000', 2),
+                    (X'02000000000000000000000000000000', 5),
+                    (X'03000000000000000000000000000000', 1),
+                    (X'05000000000000000000000000000000', 7); -- no outbox rows",
+        )
+        .await;
+        let id = |first: u8| {
+            let mut bytes = [0; 16];
+            bytes[0] = first;
+            Uuid::from_bytes(bytes)
+        };
+
+        let mut maxima = CliIngestOutbox::session_maxima(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|maximum| (maximum.session_id, maximum.max_seq))
+            .collect::<Vec<_>>();
+        maxima.sort();
+
+        assert_eq!(maxima, vec![(id(3), 4), (id(4), 2)]);
         pool.close().await;
     }
 }

@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     fs,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -2787,7 +2787,7 @@ async fn cli_launch_link_move_invalidates_both_feeds_at_once() {
 }
 
 /// The outbox prune holds the write lock for a full-table scan, so the
-/// publisher runs it once at start and then only after a link moves.
+/// pruner runs it once at start and then only after a link moves.
 #[tokio::test]
 async fn outbox_prune_runs_only_when_rows_may_be_superseded() {
     let db = test_db().await;
@@ -2839,6 +2839,50 @@ async fn outbox_prune_runs_only_when_rows_may_be_superseded() {
     service.prune_outbox_if_pending().await;
     assert_eq!(outbox_rows(other_session.id).await, 0);
     assert_eq!(outbox_rows(session.id).await, 3);
+}
+
+/// The prune can take minutes on a large outbox, so the publisher leaves it
+/// to the pruner task and keeps delivering feed updates.
+#[tokio::test]
+async fn publisher_delivers_updates_while_an_outbox_prune_is_pending() {
+    let db = test_db().await;
+    let temp = TempDir::new().unwrap();
+    let (workspace, session) = create_workspace_and_session(&db, temp.path()).await;
+    let sid = "68686868-6868-4868-8868-686868686868";
+    let file = register_native_file(&db, workspace.id, sid).await;
+    ClaudeSessionLink::assign_manual(&db.pool, sid, session.id, "/tmp/native-import-test")
+        .await
+        .unwrap()
+        .unwrap();
+    import_chained(&db, file.id, sid, 0..3).await;
+    let service = Arc::new(ClaudeTranscriptIngest::new(db, temp.path().into()));
+    // A new service starts with a prune pending.
+    assert!(service.outbox_prune_pending.load(Ordering::Relaxed));
+
+    let mut updates = service.subscribe();
+    let shutdown = CancellationToken::new();
+    let publisher = tokio::spawn(service.clone().run_publisher(shutdown.child_token()));
+    match tokio::time::timeout(Duration::from_secs(5), updates.recv())
+        .await
+        .expect("publisher did not deliver while a prune was pending")
+        .unwrap()
+    {
+        NativeFeedUpdate::RecordsAppended {
+            session_id, seq, ..
+        } => {
+            assert_eq!(session_id, session.id);
+            assert_eq!(seq, 3);
+        }
+        NativeFeedUpdate::RevisionInvalidated { .. } => {
+            panic!("append unexpectedly invalidated the revision")
+        }
+    }
+    shutdown.cancel();
+    publisher.await.unwrap();
+    assert!(
+        service.outbox_prune_pending.load(Ordering::Relaxed),
+        "the publisher must leave the prune to the pruner task"
+    );
 }
 
 #[tokio::test]
