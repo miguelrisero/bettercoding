@@ -119,7 +119,7 @@ A refused restore keeps every file and blocks the pane with a `Claude resume blo
 Other platforms resume without the helper.
 
 The pane bootstrap selects the helper at `crates/local-deployment/src/pty.rs:199–200`.
-A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5202–5205`.
+A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5232–5235`.
 Terminal launch creates the helper attempt at `crates/server/src/routes/terminal.rs:1361–1367`.
 **Restart** creates the helper attempt at `crates/server/src/routes/cli_agent.rs:342–352`.
 The handover fallback creates the helper attempt at `crates/server/src/routes/session_handover.rs:662–668`.
@@ -199,7 +199,7 @@ Use a clean environment that includes these values.
 | `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:408–414`; `crates/executors/src/executors/claude.rs:1823–1832` |
 | `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/local-deployment/src/pty.rs:1157` |
 | `BC_WORKTREE_BASE` | Private worktree directory | `crates/utils/src/path.rs:141–145` |
-| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3277–3285` |
+| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3307–3315` |
 | `DISABLE_CLI_SESSION_REAP` | `1` | `crates/local-deployment/src/container.rs:578–580` |
 | `DISABLE_WORKTREE_CLEANUP` | `1` | `crates/local-deployment/src/container.rs:499–504` |
 | `TMPDIR` | Private directory for `$TMPDIR/bettercoding/bettercoding.port` | `crates/utils/src/port_file.rs:28–29` |
@@ -283,7 +283,7 @@ Git reads the target branch's tip commit before it creates the workspace branch 
 
     The pane helper restores the transcript before launch (`crates/local-deployment/src/pty.rs:1226–1242`).
     The helper launches `claude` by name (`crates/local-deployment/src/pty.rs:1533–1534`).
-    The helper checks the process name `claude` and the final `--resume <id>` pair (`crates/local-deployment/src/pty.rs:1767–1777`).
+    The helper checks the process name `claude` and the final `--resume <id>` pair (`crates/local-deployment/src/pty.rs:1797–1807`).
   </Step>
   <Step title="Resume in the pane and verify one turn">
     Open the Claude pane for the assigned session.

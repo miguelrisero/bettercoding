@@ -1545,12 +1545,17 @@ fn supervise_claude_child(
     let launcher_pid = child.id();
     let confirmation_deadline = Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT;
     let mut confirmed = false;
-    if let Err(error) =
+    // The unreaped launcher pins its PID. Its pidfd wakes the wait when it exits.
+    let launcher_fd =
         check(unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) })
-    {
-        reap_failed_resume();
-        return Err(error.into());
-    }
+            .and_then(|()| open_pidfd(launcher_pid));
+    let launcher_fd = match launcher_fd {
+        Ok(fd) => fd,
+        Err(error) => {
+            reap_failed_resume();
+            return Err(error.into());
+        }
+    };
 
     let mut native = HashMap::new();
     let mut native_status = None;
@@ -1602,6 +1607,8 @@ fn supervise_claude_child(
             }
         }
         let mut live_native = false;
+        // Exited natives that another parent must still collect. Their pidfds stay readable.
+        let mut uncollected = HashSet::new();
         native.retain(|pid, fd| {
             if !pidfd_exited(fd) {
                 live_native = true;
@@ -1626,13 +1633,17 @@ fn supervise_claude_child(
                 )
             } != 0
             {
+                uncollected.insert(*pid);
                 return true;
             }
             let status = match info.si_code {
                 libc::CLD_EXITED => (unsafe { info.si_status() }) << 8,
                 libc::CLD_KILLED => unsafe { info.si_status() },
                 libc::CLD_DUMPED => (unsafe { info.si_status() }) | 128,
-                _ => return true,
+                _ => {
+                    uncollected.insert(*pid);
+                    return true;
+                }
             };
             native_status = Some(std::process::ExitStatus::from_raw(status));
             false
@@ -1660,12 +1671,31 @@ fn supervise_claude_child(
             return Ok(native_status.unwrap_or(status));
         }
         // A signal during ppoll interrupts it. A signal just before ppoll waits at most one tick.
+        // A launcher or native exit wakes it at once, so the lock follows Claude's exit.
         let interval = if confirmed { 1_000_000_000 } else { 25_000_000 };
         let timeout = libc::timespec {
             tv_sec: interval / 1_000_000_000,
             tv_nsec: interval % 1_000_000_000,
         };
-        unsafe { libc::ppoll(std::ptr::null_mut(), 0, &timeout, std::ptr::null()) };
+        let mut exits = native
+            .iter()
+            .filter(|(pid, _)| !uncollected.contains(*pid))
+            .map(|(_, fd)| fd)
+            .chain(launcher_status.is_none().then_some(&launcher_fd))
+            .map(|fd| libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(fd),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect::<Vec<_>>();
+        unsafe {
+            libc::ppoll(
+                exits.as_mut_ptr(),
+                exits.len() as libc::nfds_t,
+                &timeout,
+                std::ptr::null(),
+            )
+        };
     })();
     if result.is_err() {
         reap_failed_resume();
