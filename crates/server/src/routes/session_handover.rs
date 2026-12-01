@@ -965,6 +965,29 @@ fn recorded_fallback_live(op: &SessionHandover) -> bool {
     )
 }
 
+/// Only a definitive tmux answer proves the live fallback left; an unreadable pane waits.
+#[cfg(target_os = "linux")]
+async fn fallback_left_pane(op: &SessionHandover, launch: &Launch) -> bool {
+    let Some(pid) = op.fallback_pid.and_then(|pid| u32::try_from(pid).ok()) else {
+        return false;
+    };
+    match launch
+        .fallback_attempt
+        .as_ref()
+        .and_then(|attempt| attempt.helper.as_ref())
+    {
+        Some(helper) => {
+            local_deployment::pty::claude_processes_in_exact_pane(op.workspace_id, &helper.pane)
+                .await
+                .is_some_and(|pids| !pids.contains(&pid))
+        }
+        None => matches!(
+            cli_tmux_session_exists_checked(op.workspace_id).await,
+            Ok(false)
+        ),
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn recovery_fallback_present(op: &SessionHandover, helper: &HelperIdentity) -> Option<bool> {
     let pids = local_deployment::pty::claude_processes_in_exact_pane(op.workspace_id, &helper.pane)
@@ -1204,6 +1227,13 @@ pub async fn reconcile_with_windows(
                     .is_some()
                 {
                     finish_fallback(deployment, &op, now).await?;
+                } else if fallback_left_pane(&op, &launch).await {
+                    op.set_phase(
+                        pool,
+                        "failed",
+                        Some("Fallback needs recovery: the running fallback left the workspace pane; process preserved"),
+                    )
+                    .await?;
                 }
                 continue;
             }

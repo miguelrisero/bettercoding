@@ -57,6 +57,7 @@ The requested `confirm_deadline_secs` bounds that receipt from the permit time.
 The monitor records `rolled_back` after initialization succeeds.
 A late or missing receipt records a failure and preserves a verified running fallback.
 Startup reconciliation preserves a fallback with exact process evidence.
+A live fallback that tmux shows outside the exact pane records a failure and keeps the process running.
 The server fences a lost permit before it issues another.
 A newer binding makes the older operation fail and preserves the current pane.
 The server reads a legacy fallback command as data and builds guarded arguments when it can verify the full launch policy.

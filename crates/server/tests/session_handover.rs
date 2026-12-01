@@ -317,6 +317,7 @@ async fn handover_cases(root: &std::path::Path, guarded: bool) {
         "server_exit_before_claude",
         "server_exit_after_claude",
         "server_exit_with_stalled_launcher",
+        "moved_live_fallback",
     ];
     if guarded {
         let tmux = root.join("bin/tmux");
@@ -878,6 +879,7 @@ exec /usr/bin/tmux "$@"
                 | "server_exit_before_claude"
                 | "server_exit_after_claude"
                 | "server_exit_with_stalled_launcher"
+                | "moved_live_fallback"
         ) {
             exercise_permit(
                 &deployment,
@@ -1880,6 +1882,39 @@ async fn exercise_permit(
         ready.fallback_ready_at.unwrap()
             < after.fallback_started_at.unwrap() + Duration::seconds(2)
     );
+    if scenario == "moved_live_fallback" {
+        // The running fallback moves to another tmux session before reconciliation.
+        let journal: Value = serde_json::from_str(&ready.launch_json).unwrap();
+        let pane = journal["fallback_attempt"]["helper"]["pane"]
+            .as_str()
+            .unwrap();
+        let socket = std::env::var("BC_CLI_TMUX_SOCKET").unwrap();
+        let elsewhere = format!("elsewhere-{}", workspace_id.simple());
+        let elsewhere = elsewhere.as_str();
+        for args in [
+            &["new-session", "-d", "-s", elsewhere, "/bin/sleep 60"][..],
+            &["join-pane", "-d", "-s", pane, "-t", elsewhere][..],
+        ] {
+            assert!(
+                Command::new("/usr/bin/tmux")
+                    .args(["-L", &socket])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        reconcile_with_windows(deployment, Utc::now(), windows)
+            .await
+            .unwrap();
+        let moved = read().await;
+        assert_eq!(moved.phase, "failed", "{:?}", moved.failure);
+        assert!(moved.failure.unwrap().contains("left the workspace pane"));
+        let pid = u32::try_from(ready.fallback_pid.unwrap()).unwrap();
+        let start = ready.fallback_start_time.as_deref().unwrap();
+        assert!(!local_deployment::pty::handover_process_exited(pid, start).unwrap());
+        return;
+    }
     // Reconciliation uses the persisted deadline from the permit, even after restart.
     let restarted = LocalDeployment::new(CancellationToken::new())
         .await
