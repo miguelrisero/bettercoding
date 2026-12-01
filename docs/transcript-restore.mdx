@@ -204,7 +204,7 @@ Use a clean environment that includes these values.
 | Variable | Test value | Source |
 | --- | --- | --- |
 | `BC_DATA_DIR` | Private data directory | `crates/utils/src/assets.rs:23–33` |
-| `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:406–412`; `crates/executors/src/executors/claude.rs:1823–1832` |
+| `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:408–414`; `crates/executors/src/executors/claude.rs:1823–1832` |
 | `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/utils/src/claude_transcript_restore.rs:678–699` |
 | `BC_WORKTREE_BASE` | Private worktree directory | `crates/utils/src/path.rs:141–145` |
 | `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:1342–1351` |
@@ -266,9 +266,9 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Stage the archive and its recovery record after assignment.
     Move the test `.jsonl` aside under the conversation lock after both recovery files are durable.
 
-    The discovery rules are in `crates/services/src/services/claude_transcript_ingest.rs:858–883`.
-    The directory encoding rules are in `crates/services/src/services/claude_transcript_ingest.rs:2041–2052`.
-    The assignment prerequisites are in `crates/services/src/services/claude_transcript_ingest.rs:740–756`.
+    The discovery rules are in `crates/services/src/services/claude_transcript_ingest.rs:861–886`.
+    The directory encoding rules are in `crates/services/src/services/claude_transcript_ingest.rs:2052–2065`.
+    The assignment prerequisites are in `crates/services/src/services/claude_transcript_ingest.rs:743–759`.
   </Step>
   <Step title="Configure verification before Claude starts">
     Name the executable test wrapper `claude`.
