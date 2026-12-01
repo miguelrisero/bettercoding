@@ -720,7 +720,7 @@ IFS= read -r release < .headless-gate
     fs::remove_file(fake_bin.join("claude.require-transcript")).unwrap();
     expired_helper_exits_125(&data, &pane_dir, &config, pool, workspace.id).await;
     helper_refuses_missing_pane(&data, &pane_dir, &config, pool, workspace.id).await;
-    old_helper_keeps_prompt_parked(&app, &deployment, &socket.0, root, &dirs).await;
+    earlier_build_helper_resumes_or_parks(&app, &deployment, &socket.0, root, &dirs).await;
     attach_race_cannot_create_pane(&app, pool, &socket.0, root, &dirs).await;
     discarded_guarded_bootstrap_releases_fence(&app, pool, root, &dirs).await;
     interrupted_restart_keeps_helper_fence(&app, pool, root, &dirs, "interrupted-restart", "")
@@ -3795,7 +3795,7 @@ fn launch_request(
     })
 }
 
-async fn old_helper_keeps_prompt_parked(
+async fn earlier_build_helper_resumes_or_parks(
     app: &axum::Router,
     deployment: &LocalDeployment,
     socket: &str,
@@ -3804,7 +3804,7 @@ async fn old_helper_keeps_prompt_parked(
 ) {
     use std::os::unix::fs::MetadataExt;
 
-    use local_deployment::pty::{CliPromptDelivery, cli_tmux_session_name};
+    use local_deployment::pty::cli_tmux_session_name;
 
     let pool = &deployment.db().pool;
     let (workspace, cwd, native) = resume_workspace(pool, root, "old-helper", dirs).await;
@@ -3868,7 +3868,8 @@ async fn old_helper_keeps_prompt_parked(
     assert_eq!(live, identity(fs::metadata(&old_helper).unwrap()));
     assert_ne!(live, identity(fs::metadata(server).unwrap()));
 
-    let prompt = "parked while the older helper runs";
+    // The exact argv, pane, start time and pinned Claude confirm an earlier build's helper.
+    let prompt = "delivered to the earlier build's Claude";
     Session::set_pending_cli_prompt(pool, binding.session_id, prompt)
         .await
         .unwrap();
@@ -3877,65 +3878,53 @@ async fn old_helper_keeps_prompt_parked(
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
     assert_eq!(body["data"]["launched"], false);
-    let _claim = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            if let Some(claim) = CliPromptDelivery::try_claim(workspace) {
-                break claim;
-            }
+    let recovered = CliPaneBinding::find_active_for_workspace(pool, workspace)
+        .await
+        .unwrap()
+        .expect("Reattach must accept the earlier build's confirmed pane");
+    assert_eq!(recovered.session_id, binding.session_id);
+    assert_eq!(
+        recovered.claude_session_id.as_deref(),
+        Some(native.as_str())
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while Session::peek_pending_cli_prompt(pool, binding.session_id)
+            .await
+            .unwrap()
+            .is_some()
+            || !fs::read_to_string(cwd.join(".parked-input"))
+                .is_ok_and(|input| input.contains(prompt))
+        {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
-    assert_eq!(
-        Session::peek_pending_cli_prompt(pool, binding.session_id)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(prompt),
-        "Reattach cleared a prompt while the old helper was live"
-    );
-    assert!(!cwd.join(".parked-input").exists());
-    assert!(
-        CliPaneBinding::find_active_for_workspace(pool, workspace)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    .expect("The parked prompt must reach the earlier build's Claude");
     #[cfg(debug_assertions)]
     {
-        use db::models::session_queued_message::{QueuedMessageSource, SessionQueuedMessage};
+        use db::models::session_queued_message::{
+            QueuedMessageSource, QueuedMessageState, SessionQueuedMessage,
+        };
         use executors::{executors::BaseCodingAgent, profile::ExecutorConfig};
 
-        // Give the lease the exact UUID and a binding. The old executable must still block it.
-        let registered = CliPaneBinding::record_launch(
-            pool,
-            workspace,
-            binding.session_id,
-            Some(&native),
-            CliPaneBoundVia::CliResume,
-        )
-        .await
-        .unwrap();
+        // The earlier build's helper cannot prove Claude for another conversation.
+        let other = Uuid::new_v4().to_string();
         db::models::claude_session_link::ClaudeSessionLink::assign_manual(
             pool,
-            &native,
+            &other,
             binding.session_id,
             cwd.to_str().unwrap(),
         )
         .await
         .unwrap()
         .unwrap();
-        let signal = local_deployment::pty::cli_resume_ready_file_path(workspace);
-        let receipts = signal.with_extension(format!("ready.{}", registered.id));
-        fs::create_dir_all(&receipts).unwrap();
-        fs::write(receipts.join("confirmed"), format!("{helper_pid}\n")).unwrap();
+        let queued = "parked behind the earlier build's helper";
         let config =
             serde_json::to_string(&ExecutorConfig::new(BaseCodingAgent::ClaudeCode)).unwrap();
         SessionQueuedMessage::store(
             pool,
             binding.session_id,
-            prompt,
+            queued,
             Some(&config),
             QueuedMessageSource::Ui,
             false,
@@ -3953,12 +3942,17 @@ async fn old_helper_keeps_prompt_parked(
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(row.prompt, prompt);
+        assert_eq!(row.prompt, queued);
+        assert_eq!(row.state, QueuedMessageState::Queued);
         assert_eq!(
-            row.state,
-            db::models::session_queued_message::QueuedMessageState::Queued
+            row.failure_reason.as_deref(),
+            Some(services::services::cli_collab::EARLIER_BUILD_RESUME_REASON)
         );
-        assert!(row.failure_reason.is_none());
+        assert!(
+            !fs::read_to_string(cwd.join(".parked-input"))
+                .unwrap()
+                .contains(queued)
+        );
     }
     let (_, children) = local_deployment::pty::cli_pane_agent_processes(workspace, &["claude"])
         .await

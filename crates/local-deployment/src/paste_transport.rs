@@ -44,6 +44,7 @@ impl CliPasteTransport for LocalCliPasteTransport {
             match pty::workspace_claude_resume(&target, native_id, &self.0).await? {
                 pty::ClaudePaneResume::Unguarded => GuardedPane::Unguarded,
                 pty::ClaudePaneResume::Pending => GuardedPane::Blocked,
+                pty::ClaudePaneResume::EarlierBuild => GuardedPane::EarlierBuild,
                 pty::ClaudePaneResume::Confirmed => {
                     pty::confirmed_claude_pane(&target, native_id?, &self.0)
                         .await

@@ -305,6 +305,67 @@ pub async fn claude_resume_decoder() -> PathBuf {
     }
 }
 
+/// The helper build that panes run, opened once so an in-place upgrade cannot change it.
+#[derive(Debug)]
+struct ResumeExecutable {
+    path: PathBuf,
+    image: std::fs::File,
+}
+
+impl ResumeExecutable {
+    fn open(path: PathBuf, image: &Path) -> std::io::Result<Self> {
+        let image = std::fs::File::open(image)?;
+        Ok(Self { path, image })
+    }
+
+    /// The installed path while it still holds this build, else the held descriptor.
+    fn launch_path(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+            let identity = |info: std::fs::Metadata| (info.dev(), info.ino());
+            let installed = std::fs::metadata(&self.path).map(identity).ok();
+            if installed.is_none() || installed != self.image.metadata().map(identity).ok() {
+                // shortcut: the descriptor path lives only as long as this server; a queued pane that outlives it blocks.
+                let fd = self.image.as_raw_fd();
+                return PathBuf::from(format!("/proc/{}/fd/{fd}", std::process::id()));
+            }
+        }
+        self.path.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn runs_in(&self, pid: u32) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |info: std::fs::Metadata| (info.dev(), info.ino());
+        self.image.metadata().is_ok_and(|image| {
+            std::fs::metadata(format!("/proc/{pid}/exe"))
+                .is_ok_and(|info| identity(info) == identity(image))
+        })
+    }
+}
+
+/// The running server binary, captured before an upgrade can replace its file.
+fn server_executable() -> Option<&'static Arc<ResumeExecutable>> {
+    static SERVER: OnceLock<Option<Arc<ResumeExecutable>>> = OnceLock::new();
+    SERVER
+        .get_or_init(|| {
+            let path = std::env::current_exe().ok()?;
+            let image = if cfg!(target_os = "linux") {
+                PathBuf::from("/proc/self/exe")
+            } else {
+                path.clone()
+            };
+            ResumeExecutable::open(path, &image).ok().map(Arc::new)
+        })
+        .as_ref()
+}
+
+/// The path that started this server, valid after an in-place upgrade replaces the file.
+pub fn server_executable_path() -> Option<PathBuf> {
+    server_executable().map(|executable| executable.path.clone())
+}
+
 fn queued_claude_resume_command(
     executable: &Path,
     decoder: &Path,
@@ -350,6 +411,7 @@ pub struct ClaudeResumeAttempt(Arc<ClaudeResumeAttemptInner>);
 #[derive(Debug)]
 struct ClaudeResumeAttemptInner {
     executable: PathBuf,
+    image: Arc<ResumeExecutable>,
     database: PathBuf,
     decoder: PathBuf,
     native_id: String,
@@ -418,11 +480,10 @@ impl ClaudeResumeAttempt {
         decoder: Option<PathBuf>,
         reservation: &WorkspaceSpawnReservation,
     ) -> std::io::Result<Self> {
-        let executable = pty
-            .resume_executable
-            .get()
-            .cloned()
-            .map_or_else(std::env::current_exe, Ok)?;
+        let image = pty
+            .resume_executable()
+            .ok_or_else(|| std::io::Error::other("BetterCoding helper is unavailable"))?;
+        let executable = image.launch_path();
         let database = std::path::absolute(database)?;
         let decoder = decoder.unwrap_or_default();
         let directory = database.with_file_name(format!("claude-resume-{}", Uuid::new_v4()));
@@ -441,6 +502,7 @@ impl ClaudeResumeAttempt {
         builder.create(&directory)?;
         let attempt = Self(Arc::new(ClaudeResumeAttemptInner {
             executable,
+            image,
             database,
             decoder,
             native_id: native_id.into(),
@@ -628,17 +690,13 @@ impl ClaudeResumeAttempt {
 
     #[cfg(target_os = "linux")]
     fn helper_matches(&self, pid: u32) -> bool {
-        use std::os::unix::fs::MetadataExt;
         let result = self.0.directory.join("result");
         process_argv(pid).is_some_and(|argv| {
             argv.get(1).is_some_and(|arg| arg == CLAUDE_RESUME_COMMAND)
                 && argv.get(3) == Some(&self.0.native_id)
                 && argv.get(4).is_some_and(|arg| Path::new(arg) == result)
                 && argv.get(7) == Some(&self.0.fence)
-        }) && std::fs::metadata(&self.0.executable).is_ok_and(|exe| {
-            std::fs::metadata(format!("/proc/{pid}/exe"))
-                .is_ok_and(|info| (info.dev(), info.ino()) == (exe.dev(), exe.ino()))
-        })
+        }) && self.0.image.runs_in(pid)
     }
 
     #[cfg(target_os = "linux")]
@@ -757,6 +815,8 @@ pub enum ClaudePaneResume {
     Unguarded,
     Pending,
     Confirmed,
+    /// A helper from an earlier BetterCoding build runs in the pane without a confirmed Claude.
+    EarlierBuild,
 }
 
 /// Find the live helper in its own pane even when another pane has focus.
@@ -851,13 +911,7 @@ fn read_claude_pane(
     let pane = fields.next()?;
     pane.strip_prefix('%')?.parse::<u32>().ok()?;
     let root = fields.next()?.parse().ok()?;
-    let executable = pty
-        .resume_executable
-        .get()
-        .cloned()
-        .map_or_else(std::env::current_exe, Ok)
-        .and_then(std::fs::metadata)
-        .ok()?;
+    let executable = pty.resume_executable()?.image.metadata().ok()?;
     let workspace_id = target.workspace_id.to_string();
     let mut state = ClaudePaneResume::Unguarded;
     let mut confirmed = None;
@@ -876,11 +930,15 @@ fn read_claude_pane(
         if !current_executable && !matching_pane {
             continue;
         }
-        // A helper that survives a binary swap still blocks unguarded delivery.
-        if !current_executable || !matching_pane || state != ClaudePaneResume::Unguarded {
+        if !matching_pane || state != ClaudePaneResume::Unguarded {
             return Some((ClaudePaneResume::Pending, None));
         }
-        state = ClaudePaneResume::Pending;
+        // A helper from before a restart onto a new build blocks until it proves its Claude.
+        state = if current_executable {
+            ClaudePaneResume::Pending
+        } else {
+            ClaudePaneResume::EarlierBuild
+        };
         if let Some(native_id) = native_id
             && argv.get(3).is_some_and(|arg| arg == native_id)
             && let Some(start) = process_start(pid)
@@ -5065,11 +5123,13 @@ impl Drop for PtySession {
 #[derive(Clone)]
 pub struct PtyService {
     sessions: Arc<Mutex<HashMap<Uuid, PtySession>>>,
-    resume_executable: Arc<OnceLock<PathBuf>>,
+    resume_executable: Arc<OnceLock<Arc<ResumeExecutable>>>,
 }
 
 impl PtyService {
     pub fn new() -> Self {
+        // Pin the running build at startup, before an upgrade can replace its file.
+        server_executable();
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             resume_executable: Arc::new(OnceLock::new()),
@@ -5082,7 +5142,19 @@ impl PtyService {
         if !executable.is_absolute() {
             return Err(executable);
         }
-        self.resume_executable.set(executable)
+        let Ok(image) = ResumeExecutable::open(executable.clone(), &executable) else {
+            return Err(executable);
+        };
+        self.resume_executable
+            .set(Arc::new(image))
+            .map_err(|_| executable)
+    }
+
+    fn resume_executable(&self) -> Option<Arc<ResumeExecutable>> {
+        self.resume_executable
+            .get()
+            .or_else(|| server_executable())
+            .cloned()
     }
 
     pub async fn create_session(
@@ -5170,7 +5242,10 @@ impl PtyService {
             PathBuf::new()
         };
 
-        let resume_executable = self.resume_executable.clone();
+        let resume_executable = self
+            .resume_executable()
+            .map(|executable| executable.launch_path())
+            .unwrap_or_default();
         let result = tokio::task::spawn_blocking(move || {
             let pty_system = NativePtySystem::default();
 
@@ -5299,8 +5374,7 @@ impl PtyService {
                     None
                 };
                 let queued_helper = ready.as_ref().filter(|_| cfg!(target_os = "linux") && spec.program == "claude").map(|_| {
-                    let exe = resume_executable.get().cloned().map_or_else(std::env::current_exe, Ok).unwrap_or_default();
-                    queued_claude_resume_command(&exe, &queued_decoder, spec, workspace_id)
+                    queued_claude_resume_command(&resume_executable, &queued_decoder, spec, workspace_id)
                 });
                 let bootstrap = cli_bootstrap_with_exit(
                     spec,
@@ -5866,6 +5940,34 @@ mod tests {
         assert!(!waiter_pane_matches(Some(None), 7).unwrap());
         assert!(!waiter_pane_matches(Some(Some(8)), 7).unwrap());
         assert!(waiter_pane_matches(Some(Some(7)), 7).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replaced_executable_keeps_launching_the_pinned_build() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server");
+        // A symlink pins a real binary without writing an executable that a fork could hold open.
+        std::os::unix::fs::symlink("/bin/sleep", &path).unwrap();
+        let executable = ResumeExecutable::open(path.clone(), &path).unwrap();
+        assert_eq!(executable.launch_path(), path);
+        let next = dir.path().join("server.next");
+        std::fs::write(&next, "upgraded build").unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        let launch = executable.launch_path();
+        assert_ne!(launch, path);
+        let mut child = std::process::Command::new(&launch)
+            .arg0("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let pinned = executable.runs_in(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(pinned, "the descriptor path must run the pinned build");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(executable.launch_path(), launch);
     }
 
     #[cfg(target_os = "linux")]

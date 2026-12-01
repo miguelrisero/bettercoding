@@ -374,13 +374,12 @@ const MCP_SERVER_NAME: &str = "bettercoding";
 /// How to start this server's own MCP: the running binary's `mcp` subcommand,
 /// pointed at this server. `None` when either is unknown.
 async fn mcp_server_launch() -> Option<(String, String)> {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe.to_string_lossy().into_owned(),
-        Err(error) => {
-            tracing::debug!(?error, "no current exe; MCP not registered");
-            return None;
-        }
+    // The startup path stays valid after an in-place upgrade; current_exe reads "(deleted)".
+    let Some(exe) = local_deployment::pty::server_executable_path() else {
+        tracing::debug!("no current exe; MCP not registered");
+        return None;
     };
+    let exe = exe.to_string_lossy().into_owned();
     let port = utils::port_file::read_port_file("bettercoding")
         .await
         .ok()?;
@@ -2056,7 +2055,12 @@ async fn deliver_deferred_prompt(
                 };
                 Some((pane, pty))
             }
-            Some(ClaudePaneResume::Unguarded | ClaudePaneResume::Pending) | None => return false,
+            Some(
+                ClaudePaneResume::Unguarded
+                | ClaudePaneResume::Pending
+                | ClaudePaneResume::EarlierBuild,
+            )
+            | None => return false,
         }
     } else {
         None

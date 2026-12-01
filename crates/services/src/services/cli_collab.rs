@@ -143,8 +143,12 @@ pub trait CliPasteTransport: Send + Sync {
 pub enum GuardedPane {
     Unguarded,
     Blocked,
+    /// A Claude resume helper from an earlier BetterCoding build holds the pane.
+    EarlierBuild,
     Confirmed(String),
 }
+
+pub const EARLIER_BUILD_RESUME_REASON: &str = "The CLI pane runs a Claude resume from an earlier BetterCoding build. Exit Claude in the pane, then use Restart.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueuedResumeState {
@@ -531,6 +535,19 @@ impl CliCollabService {
         {
             None => return WriterLease::Busy,
             Some(GuardedPane::Blocked) => return WriterLease::CliAmbiguous,
+            Some(GuardedPane::EarlierBuild) => {
+                if park_failed_resume
+                    && binding
+                        .as_ref()
+                        .is_some_and(|binding| binding.session_id == session.id)
+                    && let Err(error) = self
+                        .park_resume(session.id, EARLIER_BUILD_RESUME_REASON)
+                        .await
+                {
+                    tracing::warn!(%error, session_id = %session.id, "could not record an earlier-build CLI resume");
+                }
+                return WriterLease::CliAmbiguous;
+            }
             Some(GuardedPane::Unguarded) => None,
             Some(GuardedPane::Confirmed(pane)) => Some(pane),
         };
