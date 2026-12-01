@@ -381,8 +381,8 @@ pub struct ClaudeTranscriptIngest {
     feed_updates: broadcast::Sender<NativeFeedUpdate>,
     publisher_notify: Notify,
     /// Set when outbox rows may have been superseded: a link moved or a file
-    /// generation was replaced. The prune scans the whole outbox under the
-    /// write lock, so the publisher runs it only when this is set.
+    /// generation was replaced. The prune scans the whole outbox (about 100 s
+    /// on 15M rows), so the publisher runs it only when this flag is set.
     outbox_prune_pending: AtomicBool,
     projections: Mutex<ProjectionCache>,
     import_permits: Semaphore,
