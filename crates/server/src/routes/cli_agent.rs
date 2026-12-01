@@ -339,19 +339,17 @@ async fn restart_agent(
             context.workspace_name.as_deref(),
         )
         .await?;
-        let resume = reservation
-            .as_ref()
-            .map(|reservation| {
-                terminal::claude_resume_attempt(
-                    &deployment,
-                    &spec,
-                    context.resume_session_id.as_deref(),
-                    reservation,
-                )
-            })
-            .transpose()
-            .map_err(|error| ApiError::BadGateway(error.to_string()))?
-            .flatten();
+        let resume = match reservation.as_ref() {
+            Some(reservation) => terminal::claude_resume_attempt(
+                &deployment,
+                &spec,
+                context.resume_session_id.as_deref(),
+                reservation,
+            )
+            .await
+            .map_err(|error| ApiError::BadGateway(error.to_string()))?,
+            None => None,
+        };
         let bootstrap =
             cli_restart_bootstrap(&spec, context.resume_session_id.as_deref(), resume.as_ref());
         // Surface the tmux failure verbatim rather than letting `?` fold it into

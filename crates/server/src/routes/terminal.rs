@@ -911,7 +911,7 @@ struct CliAttach {
     registration: Option<CliLaunchRegistration>,
 }
 
-pub(super) fn claude_resume_attempt(
+pub(super) async fn claude_resume_attempt(
     deployment: &DeploymentImpl,
     spec: &CliLaunchSpec,
     native_id: Option<&str>,
@@ -925,7 +925,7 @@ pub(super) fn claude_resume_attempt(
         spec,
         native_id,
         deployment.db().pool.connect_options().get_filename(),
-        None,
+        Some(local_deployment::pty::claude_resume_decoder().await),
         reservation,
     )
 }
@@ -1362,6 +1362,7 @@ async fn prepare_cli_attach(
         match reservation.filter(|_| !attach_only && cli_launch_registration.is_some()) {
             Some(reservation) => {
                 claude_resume_attempt(deployment, &spec, resume_session_id.as_deref(), reservation)
+                    .await
                     .map_err(|error| ApiError::Conflict(error.to_string()))?
             }
             None => None,

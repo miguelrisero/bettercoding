@@ -722,6 +722,7 @@ IFS= read -r release < .headless-gate
     discarded_guarded_bootstrap_releases_fence(&app, pool, root, &dirs).await;
     interrupted_restart_keeps_helper_fence(&app, pool, root, &dirs).await;
     plain_pane_resume_skips_decoder_lookup(&app, pool, root, &dirs).await;
+    pane_path_cannot_choose_the_decoder(&app, pool, root, &dirs).await;
     restore_wait_applies_latest_pty_size_without_early_input(&app, pool, root, &dirs, &socket.0)
         .await;
     adopted_native_exit_sets_helper_status(pool, root, &dirs).await;
@@ -2771,6 +2772,7 @@ async fn queued_resume_preserves_control(
                 .trim()
                 .parse()
                 .unwrap();
+            assert_server_decoder(helper, root);
             let consumer = fs::read_to_string(receipts.join("consumer")).unwrap();
             let pane = consumer.split_whitespace().nth(1).unwrap();
             assert!(receipts.join("consumed").exists());
@@ -4168,8 +4170,7 @@ async fn interrupted_restart_keeps_helper_fence(
         .trim()
         .parse()
         .unwrap();
-    let argv = fs::read(format!("/proc/{helper}/cmdline")).unwrap();
-    assert_eq!(argv.split(|byte| *byte == 0).nth(5), Some(b"".as_slice()));
+    assert_server_decoder(helper, root);
     release_gate(&gate).await;
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while WorkspaceSpawnReservation::find(pool, workspace)
@@ -4218,6 +4219,55 @@ async fn plain_pane_resume_skips_decoder_lookup(
     assert!(!cwd.join(".decoder-lookup").exists());
     assert_guarded_child(workspace, &native).await;
     local_deployment::pty::kill_cli_tmux_session(workspace, "test:plain_decoder").await;
+}
+
+/// The helper decodes with the server's absolute `zstd`, here the fixture wrapper.
+fn assert_server_decoder(helper: u32, root: &Path) {
+    let argv = fs::read(format!("/proc/{helper}/cmdline")).unwrap();
+    let decoder = root.join("bin/zstd");
+    assert_eq!(
+        argv.split(|byte| *byte == 0).nth(5),
+        Some(decoder.as_os_str().as_encoded_bytes())
+    );
+}
+
+/// A different `zstd` first on the pane PATH must not decode the archive.
+async fn pane_path_cannot_choose_the_decoder(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+) {
+    let (workspace, cwd, native) = resume_workspace(pool, root, "pane-decoder", dirs).await;
+    let transcript = archive_fixture(&root.join("claude config"), &native, false);
+    fs::create_dir(cwd.join("path")).unwrap();
+    for program in ["claude", "tmux"] {
+        symlink(
+            root.join("bin").join(program),
+            cwd.join("path").join(program),
+        )
+        .unwrap();
+    }
+    symlink("/bin/mv", cwd.join("path/mv")).unwrap();
+    symlink("/bin/cat", cwd.join("path/cat")).unwrap();
+    let pane_decoder = cwd.join(".pane-decoder");
+    write_executable(
+        &cwd.join("path/zstd"),
+        &format!("#!/bin/sh\n: > '{}'\nexit 1\n", pane_decoder.display()),
+    );
+    write_executable(
+        &cwd.join("shell-observer"),
+        "#!/bin/sh\nexec /bin/sh \"$@\"\n",
+    );
+    fs::write(cwd.join(".plain-resume"), b"").unwrap();
+    let response = launch_request(app, workspace).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 16384).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(!pane_decoder.exists(), "the pane PATH chose the decoder");
+    assert_eq!(fs::read(&transcript).unwrap(), b"fixture transcript\n");
+    assert_guarded_child(workspace, &native).await;
+    local_deployment::pty::kill_cli_tmux_session(workspace, "test:pane_decoder").await;
 }
 
 async fn restore_wait_applies_latest_pty_size_without_early_input(

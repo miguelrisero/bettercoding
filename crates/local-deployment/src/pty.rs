@@ -292,6 +292,14 @@ const CLAUDE_RESUME_BLOCKED: i32 = 125;
 #[cfg(target_os = "linux")]
 const CLAUDE_CONFIRMATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The server's absolute `zstd` for the resume helper, or an empty path that refuses a restore.
+pub async fn claude_resume_decoder() -> PathBuf {
+    utils::shell::resolve_executable_path("zstd")
+        .await
+        .filter(|path| path.is_absolute())
+        .unwrap_or_default()
+}
+
 fn queued_claude_resume_command(
     executable: &Path,
     decoder: &Path,
@@ -1224,19 +1232,8 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
                     return Err(std::io::Error::last_os_error().into());
                 }
                 if let Some(lock) = &lock {
-                    lock.prepare_with_decoder(
-                        hint.as_deref(),
-                        || {
-                            if decoder.is_empty() {
-                                utils::shell::resolve_executable_path_blocking("zstd")
-                                    .unwrap_or_default()
-                            } else {
-                                PathBuf::from(decoder)
-                            }
-                        },
-                        &Default::default(),
-                        None,
-                    )?;
+                    // The server resolved the decoder. The pane PATH never chooses it.
+                    lock.prepare(hint.as_deref(), Path::new(decoder))?;
                 } else if hint.is_some() {
                     anyhow::bail!("inventory conflicts with the absent Claude projects store");
                 }
@@ -5100,6 +5097,14 @@ impl PtyService {
         let session_id = Uuid::new_v4();
         let (output_tx, output_rx) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
         let shell = get_interactive_shell().await;
+        let queued_decoder = if matches!(&command, PtyCommand::TmuxCli {
+            busy_wait_for_resume: true, spec, ..
+        } if spec.program == "claude")
+        {
+            claude_resume_decoder().await
+        } else {
+            PathBuf::new()
+        };
 
         let resume_executable = self.resume_executable.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -5231,7 +5236,7 @@ impl PtyService {
                 };
                 let queued_helper = ready.as_ref().filter(|_| cfg!(target_os = "linux") && spec.program == "claude").map(|_| {
                     let exe = resume_executable.get().cloned().map_or_else(std::env::current_exe, Ok).unwrap_or_default();
-                    queued_claude_resume_command(&exe, Path::new(""), spec, workspace_id)
+                    queued_claude_resume_command(&exe, &queued_decoder, spec, workspace_id)
                 });
                 let bootstrap = cli_bootstrap_with_exit(
                     spec,

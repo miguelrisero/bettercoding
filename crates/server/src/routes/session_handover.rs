@@ -664,7 +664,8 @@ async fn launch_fallback(
         &spec,
         Some(&op.fallback_session_id),
         reservation,
-    )?
+    )
+    .await?
     .ok_or_else(|| ApiError::BadGateway("Claude fallback helper is unavailable".into()))?;
     let exit = launch
         .fallback_exit
