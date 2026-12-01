@@ -120,13 +120,19 @@ A refused restore keeps every file and blocks the pane with a `Claude resume blo
 
 Other platforms resume without the helper.
 
+The server counts a helper confirmation only when the check completes before the wait deadline.
+**Restart** treats tmux exit status 1 as a refused respawn only when the pane is gone or keeps its old process.
+In any other failed respawn, the helper keeps the reservation and the attempt files.
+A queued resume waiter counts as absent only when tmux shows that its pane or process is gone.
+An unreadable tmux state keeps the executor waiting.
+
 The pane bootstrap selects the helper at `crates/local-deployment/src/pty.rs:199–200`.
-A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5263–5266`.
+A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5278–5281`.
 Terminal launch creates the helper attempt at `crates/server/src/routes/terminal.rs:1361–1368`.
 **Restart** creates the helper attempt at `crates/server/src/routes/cli_agent.rs:342–352`.
 The handover fallback creates the helper attempt at `crates/server/src/routes/session_handover.rs:662–669`.
-The helper restores the transcript at `crates/local-deployment/src/pty.rs:1234–1239`.
-The helper starts Claude at `crates/local-deployment/src/pty.rs:1530–1531`.
+The helper restores the transcript at `crates/local-deployment/src/pty.rs:1250–1255`.
+The helper starts Claude at `crates/local-deployment/src/pty.rs:1546–1547`.
 
 ## Transcript import after restore
 
@@ -199,9 +205,9 @@ Use a clean environment that includes these values.
 | --- | --- | --- |
 | `BC_DATA_DIR` | Private data directory | `crates/utils/src/assets.rs:23–33` |
 | `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:408–414`; `crates/executors/src/executors/claude.rs:1823–1832` |
-| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/local-deployment/src/pty.rs:1165` |
+| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/local-deployment/src/pty.rs:1181` |
 | `BC_WORKTREE_BASE` | Private worktree directory | `crates/utils/src/path.rs:141–145` |
-| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3330–3338` |
+| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3346–3354` |
 | `DISABLE_CLI_SESSION_REAP` | `1` | `crates/local-deployment/src/container.rs:578–580` |
 | `DISABLE_WORKTREE_CLEANUP` | `1` | `crates/local-deployment/src/container.rs:499–504` |
 | `TMPDIR` | Private directory for `$TMPDIR/bettercoding/bettercoding.port` | `crates/utils/src/port_file.rs:28–29` |
@@ -283,9 +289,9 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Exec the real Claude binary through an absolute path whose final component is claude.
     ```
 
-    The pane helper restores the transcript before launch (`crates/local-deployment/src/pty.rs:1234–1239`).
-    The helper launches `claude` by name (`crates/local-deployment/src/pty.rs:1530–1531`).
-    The helper checks the process name `claude` and the final `--resume <id>` pair (`crates/local-deployment/src/pty.rs:1820–1830`).
+    The pane helper restores the transcript before launch (`crates/local-deployment/src/pty.rs:1250–1255`).
+    The helper launches `claude` by name (`crates/local-deployment/src/pty.rs:1546–1547`).
+    The helper checks the process name `claude` and the final `--resume <id>` pair (`crates/local-deployment/src/pty.rs:1836–1846`).
   </Step>
   <Step title="Resume in the pane and verify one turn">
     Open the Claude pane for the assigned session.

@@ -263,6 +263,9 @@ fi
 if [ "${3:-}" = respawn-pane ] && [ -f "${8:-}/.interrupt-respawn" ]; then
     printf '%s' "$9" > "$8/.interrupted-bootstrap"
     /usr/bin/tmux "$@"
+    if [ -s "$8/.interrupt-respawn" ]; then
+        exit 1
+    fi
     kill -TERM "$$"
 fi
 if [ "${3:-}" = respawn-pane ] && [ -p "${8:-}/.reject-respawn" ]; then
@@ -720,7 +723,11 @@ IFS= read -r release < .headless-gate
     old_helper_keeps_prompt_parked(&app, &deployment, &socket.0, root, &dirs).await;
     attach_race_cannot_create_pane(&app, pool, &socket.0, root, &dirs).await;
     discarded_guarded_bootstrap_releases_fence(&app, pool, root, &dirs).await;
-    interrupted_restart_keeps_helper_fence(&app, pool, root, &dirs).await;
+    interrupted_restart_keeps_helper_fence(&app, pool, root, &dirs, "interrupted-restart", "")
+        .await;
+    // tmux exits 1 after it ran the respawn.
+    interrupted_restart_keeps_helper_fence(&app, pool, root, &dirs, "exit1-restart", "exit1").await;
+    concurrent_launches_start_one_helper(&app, pool, root, &dirs).await;
     plain_pane_resume_skips_decoder_lookup(&app, pool, root, &dirs).await;
     pane_path_cannot_choose_the_decoder(&app, pool, root, &dirs).await;
     restore_wait_applies_latest_pty_size_without_early_input(&app, pool, root, &dirs, &socket.0)
@@ -4120,12 +4127,14 @@ async fn interrupted_restart_keeps_helper_fence(
     pool: &sqlx::SqlitePool,
     root: &Path,
     dirs: &WorkspaceDirs,
+    name: &str,
+    mode: &str,
 ) {
-    let (workspace, cwd, native) = resume_workspace(pool, root, "interrupted-restart", dirs).await;
+    let (workspace, cwd, native) = resume_workspace(pool, root, name, dirs).await;
     archive_fixture(&root.join("claude config"), &native, false);
     let gate = cwd.join(".restore-gate");
     fifo(&gate);
-    fs::write(cwd.join(".interrupt-respawn"), b"").unwrap();
+    fs::write(cwd.join(".interrupt-respawn"), mode).unwrap();
     assert!(
         Command::new("tmux")
             .args([
@@ -4185,6 +4194,55 @@ async fn interrupted_restart_keeps_helper_fence(
     .unwrap();
     assert_guarded_child(workspace, &native).await;
     local_deployment::pty::kill_cli_tmux_session(workspace, "test:interrupted_restart").await;
+}
+
+async fn concurrent_launches_start_one_helper(
+    app: &axum::Router,
+    pool: &sqlx::SqlitePool,
+    root: &Path,
+    dirs: &WorkspaceDirs,
+) {
+    let (workspace, cwd, native) = resume_workspace(pool, root, "double-launch", dirs).await;
+    archive_fixture(&root.join("claude config"), &native, false);
+    let gate = cwd.join(".restore-gate");
+    fifo(&gate);
+    let helpers = || {
+        let workspace = workspace.to_string();
+        fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                fs::read(entry.path().join("cmdline")).is_ok_and(|argv| {
+                    let argv = argv.split(|byte| *byte == 0).collect::<Vec<_>>();
+                    argv.get(1) == Some(&&b"claude-resume"[..])
+                        && argv.get(6) == Some(&workspace.as_bytes())
+                })
+            })
+            .count()
+    };
+    let first = launch_request(app, workspace);
+    let second = launch_request(app, workspace);
+    wait_for_file(&cwd.join(".restore-ready")).await;
+    // Give a second helper time to appear while the first one restores.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(helpers(), 1);
+    release_gate(&gate).await;
+    let mut launched = 0;
+    for request in [first, second] {
+        let response = request.await.unwrap();
+        if response.status() == StatusCode::OK {
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            launched += usize::from(body["data"]["launched"] == true);
+        } else {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+    }
+    assert_eq!(launched, 1);
+    assert_eq!(helpers(), 1);
+    assert_guarded_child(workspace, &native).await;
+    local_deployment::pty::kill_cli_tmux_session(workspace, "test:double_launch").await;
 }
 
 async fn plain_pane_resume_skips_decoder_lookup(

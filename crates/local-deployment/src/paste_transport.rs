@@ -54,9 +54,10 @@ impl CliPasteTransport for LocalCliPasteTransport {
     }
 
     async fn resume_waiter_ready(&self, workspace_id: Uuid) -> anyhow::Result<bool> {
-        let Some(target) = pty::locate_cli_tmux_target(workspace_id).await else {
-            return Ok(false);
-        };
+        // An unreadable tmux session cannot prove that no waiter exists.
+        let target = pty::locate_cli_tmux_target(workspace_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("could not read the CLI tmux session"))?;
         Ok(pty::ready_resume_waiter(&target).await?.is_some())
     }
 

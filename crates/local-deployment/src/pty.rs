@@ -574,7 +574,7 @@ impl ClaudeResumeAttempt {
         }
         #[cfg(target_os = "linux")]
         {
-            let result = tokio::time::timeout_at(deadline, async {
+            confirm_before(deadline, async {
             let mut pane_id = pane_id;
             loop {
                 let failure =
@@ -617,10 +617,7 @@ impl ClaudeResumeAttempt {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         })
-        .await;
-            result.unwrap_or_else(|_| Err(PtyError::CreateFailed(
-            "Claude resume pending: the launch has yet to confirm. Reopen the terminal to check its status.".into(),
-        )))
+        .await
         }
     }
 
@@ -705,6 +702,25 @@ impl ClaudeResumeAttempt {
                     && process_session(child) == Some(helper_session)
                     && is_native_claude(child, &self.0.native_id)
             })
+    }
+}
+
+/// Bound a server-side wait for the helper's confirmation.
+#[cfg(target_os = "linux")]
+async fn confirm_before<T>(
+    deadline: tokio::time::Instant,
+    confirmation: impl std::future::Future<Output = Result<T, PtyError>>,
+) -> Result<T, PtyError> {
+    let pending = || {
+        Err(PtyError::CreateFailed(
+            "Claude resume pending: the launch has yet to confirm. Reopen the terminal to check its status.".into(),
+        ))
+    };
+    match tokio::time::timeout_at(deadline, confirmation).await {
+        // A confirmation that completes after the deadline does not count.
+        Ok(Ok(_)) if tokio::time::Instant::now() >= deadline => pending(),
+        Ok(result) => result,
+        Err(_) => pending(),
     }
 }
 
@@ -2150,8 +2166,10 @@ pub(crate) async fn ready_resume_waiter(target: &CliTmuxTarget) -> anyhow::Resul
         else {
             continue;
         };
-        let Ok(record) = std::fs::read_to_string(file.path()) else {
-            continue;
+        let record = match std::fs::read_to_string(file.path()) {
+            Ok(record) => record,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
         };
         let mut fields = record.split_whitespace();
         if fields.next() != Some(id.to_string().as_str()) {
@@ -2169,22 +2187,8 @@ pub(crate) async fn ready_resume_waiter(target: &CliTmuxTarget) -> anyhow::Resul
         {
             continue;
         }
-        let Ok(row) = run_cli_tmux(&[
-            "-L",
-            &target.socket,
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            "#{session_name}\t#{pane_id}\t#{pane_pid}",
-        ])
-        .await
-        else {
-            continue;
-        };
-        if String::from_utf8_lossy(&row.stdout).trim_end()
-            != format!("{}\t{pane}\t{pid}", target.session_name)
-        {
+        let observed = probe_exact_cli_pane_pid(&target.socket, &target.session_name, pane).await;
+        if !waiter_pane_matches(observed, pid)? {
             continue;
         }
         #[cfg(target_os = "linux")]
@@ -2200,6 +2204,13 @@ pub(crate) async fn ready_resume_waiter(target: &CliTmuxTarget) -> anyhow::Resul
         );
     }
     Ok(waiter)
+}
+
+/// Whether tmux shows the waiter's pane with its recorded root process.
+fn waiter_pane_matches(observed: Option<Option<u32>>, pid: u32) -> anyhow::Result<bool> {
+    let root =
+        observed.ok_or_else(|| anyhow::anyhow!("could not read the CLI resume waiter pane"))?;
+    Ok(root == Some(pid))
 }
 
 #[cfg(target_os = "linux")]
@@ -2596,6 +2607,7 @@ async fn respawn_exact_pane(
     bootstrap: &str,
 ) -> Result<String, PtyError> {
     let workspace_id = workspace_id_from_cli_session_name(session_name);
+    let before = probe_exact_cli_pane_pid(socket, session_name, &pane_id).await;
     let args = cli_respawn_argv_on(socket, &pane_id, working_dir, bootstrap);
     let client = tokio::process::Command::new("tmux")
         .args(args)
@@ -2634,10 +2646,14 @@ async fn respawn_exact_pane(
         output.status
     );
     if output.status.code() == Some(1) {
-        Err(PtyError::CliRespawnRejected(detail))
-    } else {
-        Err(PtyError::CreateFailed(detail))
+        // tmux also exits 1 when the client fails after the respawn ran.
+        let after = probe_exact_cli_pane_pid(socket, session_name, &pane_id).await;
+        let unchanged = matches!((before, after), (Some(Some(old)), Some(Some(new))) if old == new);
+        if after == Some(None) || unchanged {
+            return Err(PtyError::CliRespawnRejected(detail));
+        }
     }
+    Err(PtyError::CreateFailed(detail))
 }
 
 #[cfg(target_os = "linux")]
@@ -3690,7 +3706,6 @@ async fn exact_cli_pane_pid(socket: &str, session: &str, pane: &str) -> Option<u
         .flatten()
 }
 
-#[cfg(target_os = "linux")]
 async fn probe_exact_cli_pane_pid(socket: &str, session: &str, pane: &str) -> Option<Option<u32>> {
     let output = run_cli_tmux_output(&[
         "-L",
@@ -5803,6 +5818,31 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "Claude confirmation deadline expired");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn confirmation_after_wait_deadline_stays_pending() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
+        let late = confirm_before(deadline, async {
+            // The final tmux and /proc checks can finish after the deadline.
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            Ok(())
+        })
+        .await;
+        assert!(
+            late.unwrap_err()
+                .to_string()
+                .contains("Claude resume pending")
+        );
+    }
+
+    #[test]
+    fn unknown_waiter_pane_is_an_error() {
+        assert!(waiter_pane_matches(None, 7).is_err());
+        assert!(!waiter_pane_matches(Some(None), 7).unwrap());
+        assert!(!waiter_pane_matches(Some(Some(8)), 7).unwrap());
+        assert!(waiter_pane_matches(Some(Some(7)), 7).unwrap());
     }
 
     #[cfg(target_os = "linux")]
