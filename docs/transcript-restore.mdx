@@ -85,6 +85,31 @@ Keep the recovery files on verification or publication failure.
 Warn on cleanup failure while the published transcript passes verification.
 Keep the verified transcript and any remaining recovery file.
 
+## Pane resume
+
+A Claude pane on Linux resumes a conversation through the BetterCoding resume helper.
+The helper holds the CLI writer reservation and takes the conversation lock.
+The helper restores the transcript with the rules above before Claude starts.
+The helper keeps the lock while Claude runs.
+A refused restore keeps every file and blocks the pane with a `Claude resume blocked:` message that tells the user to use **Restart**.
+
+| Path | Helper launch |
+| --- | --- |
+| Terminal attach that starts a pane | The pane bootstrap runs the helper |
+| Busy pane | The pane waits for the executor to finish, then runs the queued helper |
+| **Restart** | The respawned pane runs the helper, and the request waits for its confirmation |
+| Handover fallback, first launch or relaunch after a crash | The fallback pane runs the helper, which waits for a launch permit |
+
+Other platforms resume without the helper.
+
+The pane bootstrap selects the helper at `crates/local-deployment/src/pty.rs:199–200`.
+A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5202–5205`.
+Terminal launch creates the helper attempt at `crates/server/src/routes/terminal.rs:1361–1367`.
+**Restart** creates the helper attempt at `crates/server/src/routes/cli_agent.rs:342–352`.
+The handover fallback creates the helper attempt at `crates/server/src/routes/session_handover.rs:662–668`.
+The helper restores the transcript at `crates/local-deployment/src/pty.rs:1226–1242`.
+The helper starts Claude at `crates/local-deployment/src/pty.rs:1533–1534`.
+
 ## Transcript import after restore
 
 BetterCoding rebuilds the imported records when a restored transcript has a new inode.
@@ -155,10 +180,10 @@ Use a clean environment that includes these values.
 | Variable | Test value | Source |
 | --- | --- | --- |
 | `BC_DATA_DIR` | Private data directory | `crates/utils/src/assets.rs:23–33` |
-| `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:406–412`; `crates/executors/src/executors/claude.rs:1748–1757` |
-| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1748–1757` |
+| `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:406–412`; `crates/executors/src/executors/claude.rs:1823–1832` |
+| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/local-deployment/src/pty.rs:1157` |
 | `BC_WORKTREE_BASE` | Private worktree directory | `crates/utils/src/path.rs:141–145` |
-| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3110–3119` |
+| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3277–3285` |
 | `DISABLE_CLI_SESSION_REAP` | `1` | `crates/local-deployment/src/container.rs:578–580` |
 | `DISABLE_WORKTREE_CLEANUP` | `1` | `crates/local-deployment/src/container.rs:499–504` |
 | `TMPDIR` | Private directory for `$TMPDIR/bettercoding/bettercoding.port` | `crates/utils/src/port_file.rs:28–29` |
@@ -174,7 +199,7 @@ Both shared endpoint values take precedence over their compiled-in values.
 
 Leave `SENTRY_DSN` unset in the test server environment to keep the runtime fallback empty.
 Backend startup checks Sentry separately from analytics (`crates/server/src/main.rs:57–71`).
-Restart returns a gateway error when the restore fails (`crates/server/src/routes/cli_agent.rs:389–393`).
+Restart returns a gateway error when the restore fails (`crates/server/src/routes/cli_agent.rs:400–405`).
 The server logs that response as an error (`crates/server/src/error.rs:597–604`).
 Sentry treats error logs as events (`crates/utils/src/sentry.rs:99–102`).
 
@@ -193,7 +218,7 @@ Verify that the repository has its own Git directory and no object alternates.
 Attach only this repository to the test stack.
 Keep live checkouts outside the test stack.
 
-`BC_WORKTREE_BASE` selects the checkout location (`crates/worktree-manager/src/worktree_manager.rs:567–570`).
+`BC_WORKTREE_BASE` selects the checkout location (`crates/worktree-manager/src/worktree_manager.rs:554–557`).
 Workspace setup creates the branch in the attached source repository (`crates/worktree-manager/src/worktree_manager.rs:78–101`).
 Git reads the target branch's tip commit before it creates the workspace branch (`crates/git/src/lib.rs:193–202`).
 
@@ -238,9 +263,9 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Exec the real Claude binary through an absolute path whose final component is claude.
     ```
 
-    The pane helper restores the transcript before launch (`crates/local-deployment/src/pty.rs:1178–1187`).
-    The helper launches `claude` by name (`crates/local-deployment/src/pty.rs:1461–1472`).
-    The helper checks the process name `claude` and the final `--resume <id>` pair (`crates/local-deployment/src/pty.rs:1644–1653`).
+    The pane helper restores the transcript before launch (`crates/local-deployment/src/pty.rs:1226–1242`).
+    The helper launches `claude` by name (`crates/local-deployment/src/pty.rs:1533–1534`).
+    The helper checks the process name `claude` and the final `--resume <id>` pair (`crates/local-deployment/src/pty.rs:1767–1777`).
   </Step>
   <Step title="Resume in the pane and verify one turn">
     Open the Claude pane for the assigned session.
@@ -251,8 +276,8 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Verify that the transcript starts with the exact bytes of the copy.
     Verify that the transcript contains exactly one new turn.
 
-    Terminal launch reads the resume ID at `crates/server/src/routes/terminal.rs:1089–1096`.
-    Restart reads the resume ID at `crates/server/src/routes/cli_agent.rs:167–176`.
+    Terminal launch reads the resume ID at `crates/server/src/routes/terminal.rs:1115–1135`.
+    Restart reads the resume ID at `crates/server/src/routes/cli_agent.rs:167–190`.
     The resume selector reads the assigned link at `crates/db/src/models/cli_pane_binding.rs:184–196`.
     The pane bootstrap selects the guarded helper at `crates/local-deployment/src/pty.rs:199–200`.
   </Step>
@@ -275,6 +300,6 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Verify that the archive's SHA-256 digest matches the recorded digest.
     Verify that the preserved copy keeps its exact bytes, UID, GID, mode, and nanosecond modification time.
 
-    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1080–1090`.
+    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1153–1161`.
   </Step>
 </Steps>
