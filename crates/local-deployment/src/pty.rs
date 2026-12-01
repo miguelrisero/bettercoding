@@ -5870,6 +5870,48 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn supervisor_returns_when_the_launcher_exits() {
+        const NAME: &str = "pty::tests::supervisor_returns_when_the_launcher_exits";
+        // The supervisor reaps and signals children of its process, so it runs alone.
+        if std::env::var_os("BC_SUPERVISOR_WAKE_TEST").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("BC_SUPERVISOR_WAKE_TEST", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let start = Instant::now();
+        let status = supervise_claude_child(
+            &[],
+            "00000000-0000-4000-8000-000000000000",
+            false,
+            false,
+            |_| {
+                Ok(std::process::Command::new("/bin/sleep")
+                    .arg("0.2")
+                    .spawn()?)
+            },
+            |_| Ok(true),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(status.success());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "{elapsed:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn native_exit_collection_retries_interrupts_and_fails_permanent_errors() {
         let failing = |errno| {
             let calls = std::cell::Cell::new(0);
