@@ -2543,11 +2543,25 @@ async fn archived_pane_resume_refuses_and_keeps_files(
                 run_reason: ExecutionProcessRunReason::CodingAgent,
                 executor_action: action,
             };
-            Some(
-                ExecutionProcess::create(pool, &process, Uuid::new_v4(), &[])
-                    .await
-                    .unwrap(),
+            let process = ExecutionProcess::create(pool, &process, Uuid::new_v4(), &[])
+                .await
+                .unwrap();
+            // The run is newer than the pane binding, so the launch finds the ID through its turn.
+            use db::models::coding_agent_turn::{CodingAgentTurn, CreateCodingAgentTurn};
+            CodingAgentTurn::create(
+                pool,
+                &CreateCodingAgentTurn {
+                    execution_process_id: process.id,
+                    prompt: Some("busy writer".into()),
+                },
+                Uuid::new_v4(),
             )
+            .await
+            .unwrap();
+            CodingAgentTurn::update_agent_session_id(pool, process.id, &native)
+                .await
+                .unwrap();
+            Some(process)
         } else {
             None
         };
