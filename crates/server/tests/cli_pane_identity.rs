@@ -4206,26 +4206,12 @@ async fn concurrent_launches_start_one_helper(
     archive_fixture(&root.join("claude config"), &native, false);
     let gate = cwd.join(".restore-gate");
     fifo(&gate);
-    let helpers = || {
-        let workspace = workspace.to_string();
-        fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter(|entry| {
-                fs::read(entry.path().join("cmdline")).is_ok_and(|argv| {
-                    let argv = argv.split(|byte| *byte == 0).collect::<Vec<_>>();
-                    argv.get(1) == Some(&&b"claude-resume"[..])
-                        && argv.get(6) == Some(&workspace.as_bytes())
-                })
-            })
-            .count()
-    };
     let first = launch_request(app, workspace);
     let second = launch_request(app, workspace);
     wait_for_file(&cwd.join(".restore-ready")).await;
     // Give a second helper time to appear while the first one restores.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert_eq!(helpers(), 1);
+    assert_eq!(workspace_helpers(workspace), 1);
     release_gate(&gate).await;
     let mut launched = 0;
     for request in [first, second] {
@@ -4240,9 +4226,25 @@ async fn concurrent_launches_start_one_helper(
         }
     }
     assert_eq!(launched, 1);
-    assert_eq!(helpers(), 1);
+    assert_eq!(workspace_helpers(workspace), 1);
     assert_guarded_child(workspace, &native).await;
     local_deployment::pty::kill_cli_tmux_session(workspace, "test:double_launch").await;
+}
+
+/// Live resume helpers for a workspace. A zombie has an empty command line and no lock.
+fn workspace_helpers(workspace: Uuid) -> usize {
+    let workspace = workspace.to_string();
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            fs::read(entry.path().join("cmdline")).is_ok_and(|argv| {
+                let argv = argv.split(|byte| *byte == 0).collect::<Vec<_>>();
+                argv.get(1) == Some(&&b"claude-resume"[..])
+                    && argv.get(6) == Some(&workspace.as_bytes())
+            })
+        })
+        .count()
 }
 
 async fn plain_pane_resume_skips_decoder_lookup(
@@ -5808,6 +5810,14 @@ async fn passive_launch_and_resume(
         } else if operation == "launch" {
             local_deployment::pty::kill_cli_tmux_session(workspace, "test:background_restore")
                 .await;
+            // The Restart helper holds the conversation lock until it exits.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while workspace_helpers(workspace) > 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
             fs::remove_file(&args_file).unwrap();
         }
         let config = PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap());
