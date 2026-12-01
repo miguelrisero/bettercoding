@@ -79,6 +79,7 @@ impl ServerHandle {
             _ = proxy_handle => {}
         }
 
+        self.shutdown_token.cancel();
         perform_cleanup_actions(&self.deployment).await;
         Ok(())
     }

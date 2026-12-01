@@ -200,22 +200,44 @@ impl SessionQueuedMessage {
             }
         }
 
+        Self::insert_with_context(
+            pool,
+            session_id,
+            prompt,
+            executor_config,
+            dispatch_context,
+            source,
+            None,
+        )
+        .await
+    }
+
+    pub async fn insert_with_context(
+        pool: &SqlitePool,
+        session_id: Uuid,
+        prompt: &str,
+        executor_config: Option<&str>,
+        dispatch_context: Option<&str>,
+        source: QueuedMessageSource,
+        failure_reason: Option<&str>,
+    ) -> Result<StoreQueuedMessageResult, sqlx::Error> {
         if let Some(existing) = Self::find_active(pool, session_id).await? {
             return Ok(StoreQueuedMessageResult::Conflict(existing));
         }
 
         let id = Uuid::new_v4();
-        sqlx::query!(
+        sqlx::query(
             r#"INSERT INTO session_queued_messages
-                   (id, session_id, prompt, executor_config, dispatch_context, source, state)
-               VALUES ($1, $2, $3, $4, $5, $6, 'queued')"#,
-            id,
-            session_id,
-            prompt,
-            executor_config,
-            dispatch_context,
-            source
+                   (id, session_id, prompt, executor_config, dispatch_context, source, state, failure_reason)
+               VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7)"#,
         )
+        .bind(id)
+        .bind(session_id)
+        .bind(prompt)
+        .bind(executor_config)
+        .bind(dispatch_context)
+        .bind(source)
+        .bind(failure_reason)
         .execute(pool)
         .await?;
         Self::find_by_id(pool, id)
@@ -276,6 +298,65 @@ impl SessionQueuedMessage {
         owner: &str,
     ) -> Result<Option<Self>, sqlx::Error> {
         Self::claim(pool, id, None, Some(owner), None).await
+    }
+
+    /// Replace and claim the exact queued row without exposing the replacement to another writer.
+    pub async fn replace_and_claim_for_executor(
+        db: &mut sqlx::SqliteConnection,
+        id: Uuid,
+        prompt: &str,
+        executor_config: &str,
+        dispatch_context: Option<&str>,
+        source: QueuedMessageSource,
+        owner: &str,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        let sql = format!(
+            r#"UPDATE session_queued_messages SET
+                   prompt = $1,
+                   executor_config = $2,
+                   dispatch_context = $3,
+                   source = $4,
+                   state = 'pasting',
+                   executor_claim_owner = $5,
+                   paste_claim_owner = NULL,
+                   claude_session_id = NULL,
+                   failure_reason = NULL,
+                   pasted_at = NULL,
+                   acked_at = NULL,
+                   updated_at = datetime('now', 'subsec')
+               WHERE id = $6 AND state = 'queued'
+               RETURNING {}"#,
+            Self::SELECT_FIELDS
+        );
+        sqlx::query_as::<_, Self>(&sql)
+            .bind(prompt)
+            .bind(executor_config)
+            .bind(dispatch_context)
+            .bind(source)
+            .bind(owner)
+            .bind(id)
+            .fetch_optional(db)
+            .await
+    }
+
+    /// Claim a stored retry on the same connection that renews the fence.
+    pub async fn claim_retry_for_executor(
+        db: &mut sqlx::SqliteConnection,
+        id: Uuid,
+        owner: &str,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        let sql = format!(
+            "UPDATE session_queued_messages SET state = 'pasting', claude_session_id = NULL, \
+             executor_claim_owner = ?, paste_claim_owner = NULL, pasted_at = NULL, \
+             failure_reason = NULL, updated_at = datetime('now', 'subsec') \
+             WHERE id = ? AND state = 'queued' RETURNING {}",
+            Self::SELECT_FIELDS
+        );
+        sqlx::query_as::<_, Self>(&sql)
+            .bind(owner)
+            .bind(id)
+            .fetch_optional(db)
+            .await
     }
 
     pub async fn mark_pasted(
@@ -353,6 +434,17 @@ impl SessionQueuedMessage {
         .execute(pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn set_failure_reason_for_snapshot(
+        pool: &SqlitePool,
+        row: &Self,
+        reason: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE session_queued_messages SET failure_reason = ?, updated_at = datetime('now', 'subsec') WHERE id = ? AND state = 'queued' AND prompt = ? AND executor_config IS ? AND dispatch_context IS ?")
+            .bind(reason).bind(row.id).bind(&row.prompt).bind(&row.executor_config).bind(&row.dispatch_context)
+            .execute(pool).await?;
+        Ok(())
     }
 
     pub async fn mark_consumed(

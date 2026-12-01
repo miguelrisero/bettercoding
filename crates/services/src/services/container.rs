@@ -82,6 +82,12 @@ pub enum ContainerError {
     Io(#[from] std::io::Error),
     #[error("Failed to kill process: {0}")]
     KillFailed(std::io::Error),
+    #[error("{start}; guarded process cleanup failed: {cleanup}")]
+    GuardedStartCleanupFailed {
+        #[source]
+        start: Box<ContainerError>,
+        cleanup: std::io::Error,
+    },
     #[error(transparent)]
     Other(#[from] AnyhowError), // Catches any unclassified errors
 }
@@ -659,6 +665,22 @@ pub trait ContainerService {
         chained
     }
 
+    async fn session_reset_target(
+        &self,
+        session_id: Uuid,
+        target_process_id: Uuid,
+    ) -> Result<ExecutionProcess, ContainerError> {
+        let process = ExecutionProcess::find_by_id(&self.db().pool, target_process_id)
+            .await?
+            .ok_or_else(|| ContainerError::Other(anyhow!("Process not found")))?;
+        if process.session_id != session_id {
+            return Err(ContainerError::Other(anyhow!(
+                "Process does not belong to this session"
+            )));
+        }
+        Ok(process)
+    }
+
     /// Reset a session to a specific process: restore worktrees, stop processes, drop later processes.
     async fn reset_session_to_process(
         &self,
@@ -667,17 +689,9 @@ pub trait ContainerService {
         perform_git_reset: bool,
         force_when_dirty: bool,
     ) -> Result<(), ContainerError> {
+        self.session_reset_target(session_id, target_process_id)
+            .await?;
         let pool = &self.db().pool;
-
-        let process = ExecutionProcess::find_by_id(pool, target_process_id)
-            .await?
-            .ok_or_else(|| ContainerError::Other(anyhow!("Process not found")))?;
-        if process.session_id != session_id {
-            return Err(ContainerError::Other(anyhow!(
-                "Process does not belong to this session"
-            )));
-        }
-
         let session = Session::find_by_id(pool, session_id)
             .await?
             .ok_or_else(|| ContainerError::Other(anyhow!("Session not found")))?;
@@ -775,6 +789,10 @@ pub trait ContainerService {
     ) -> Result<ContainerRef, ContainerError>;
 
     async fn is_container_clean(&self, workspace: &Workspace) -> Result<bool, ContainerError>;
+
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    #[doc(hidden)]
+    fn observe_fixture_spawn(&self, observer: fn(u32));
 
     async fn start_execution_inner(
         &self,
@@ -1293,6 +1311,24 @@ pub trait ContainerService {
         executor_action: &ExecutorAction,
         run_reason: &ExecutionProcessRunReason,
     ) -> Result<ExecutionProcess, ContainerError> {
+        self.start_execution_with_id(
+            workspace,
+            session,
+            executor_action,
+            run_reason,
+            Uuid::new_v4(),
+        )
+        .await
+    }
+
+    async fn start_execution_with_id(
+        &self,
+        workspace: &Workspace,
+        session: &Session,
+        executor_action: &ExecutorAction,
+        run_reason: &ExecutionProcessRunReason,
+        execution_id: Uuid,
+    ) -> Result<ExecutionProcess, ContainerError> {
         // Create new execution process record
         // Capture current HEAD per repository as the "before" commit for this execution
         let repositories =
@@ -1329,7 +1365,7 @@ pub trait ContainerService {
         let execution_process = ExecutionProcess::create(
             &self.db().pool,
             &create_execution_process,
-            Uuid::new_v4(),
+            execution_id,
             &repo_states,
         )
         .await?;
@@ -1389,11 +1425,22 @@ pub trait ContainerService {
                 .write()
                 .await
                 .remove(&execution_process.id);
-            // Mark process as failed
-            if let Err(update_error) = ExecutionProcess::update_completion(
+            let status = if matches!(
+                start_error,
+                ContainerError::ExecutorError(ExecutorError::StartCancelled)
+            ) {
+                ExecutionProcessStatus::Killed
+            } else {
+                ExecutionProcessStatus::Failed
+            };
+            // Keep the writer visible to Stop and the queue until guarded cleanup succeeds.
+            if !matches!(
+                start_error,
+                ContainerError::GuardedStartCleanupFailed { .. }
+            ) && let Err(update_error) = ExecutionProcess::update_completion(
                 &self.db().pool,
                 execution_process.id,
-                ExecutionProcessStatus::Failed,
+                status,
                 None,
             )
             .await

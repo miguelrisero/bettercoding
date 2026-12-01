@@ -1,0 +1,352 @@
+---
+title: 'Claude transcript restore'
+description: 'Linux file and lock rules for restoring and compressing Claude transcripts.'
+---
+
+## Conversation lock
+
+Resolve the Claude child's effective `CLAUDE_CONFIG_DIR` or use `$HOME/.claude`.
+Resolve a relative `CLAUDE_CONFIG_DIR` from the child's working directory.
+Canonicalise `projects` so config aliases use the same lock.
+An absent store has no transcript to restore.
+A retry passes `CLAUDE_CONFIG_DIR` to Claude unchanged, or leaves it unset. It refuses the launch if the store no longer resolves to the restored store.
+
+Require the `projects` directory, the project directory, and the transcript to have the transcript owner's UID.
+Refuse world write on them.
+Refuse the setuid, setgid, and sticky bits on the transcript, and on a directory that allows group write.
+Allow group write only when the group is the owner's private group.
+A private group is the owner's primary group, lists no member other than the owner, and is no other account's primary group.
+Refuse group write when the account lookup fails.
+Refuse group write unless `/etc/nsswitch.conf` lists only `files` and `systemd` for both `passwd` and `group`.
+
+<Note>
+  The private-group exception applies only when the account sources are local files or systemd.
+  LDAP, SSSD, NIS, and other sources can return a partial account list, so they cannot prove that a group is private.
+</Note>
+
+Use `<canonical-projects>/.bettercoding-locks/<uuid>.lock` with a canonical lowercase UUID.
+Require the lock directory to have the transcript owner's UID and mode `0700`.
+Require the lock file to be a regular file with that UID, one link, and mode `0600`.
+Create a missing lock with `O_CREAT | O_EXCL | O_NOFOLLOW`.
+Open an existing lock with `O_NOFOLLOW`.
+Use `O_CLOEXEC` on the lock descriptor.
+Take `flock(LOCK_EX | LOCK_NB)` before examining transcript files.
+Check that the path still names the locked inode.
+Keep the lock file in place after you release it.
+Take the same conversation lock before any pruning of a Claude transcript.
+A pruner that skips the lock can leave a lone recovery record. Resume then refuses until you resolve the record.
+A busy lock error lists the holder PIDs from `/proc/locks` by device and inode, when available.
+
+Under the lock, use the inventory path as a hint, then try the working directory's Claude project name.
+Scan the immediate project directories for the exact UUID, even when the hint matches.
+Refuse duplicate UUIDs and inventory hints that identify a different store.
+An arbitrary executable wrapper can change the Claude store after the executor checks it.
+
+## Recovery record
+
+Store `<uuid>.jsonl.zst.meta` beside `<uuid>.jsonl.zst` in the project directory.
+Write UTF-8 text with a maximum size of 4096 bytes.
+Write one `key=value` per line with a final newline.
+Include each key once.
+
+| Key | Value |
+| --- | --- |
+| `version` | `1` |
+| `native_id` | The canonical lowercase UUID in the file name |
+| `sha256` | The SHA-256 of the source bytes as 64 lowercase hexadecimal digits |
+| `bytes` | The source size as an unsigned decimal integer |
+| `uid` | The source owner's UID as an unsigned decimal integer |
+| `gid` | The source group's GID as an unsigned decimal integer |
+| `mode` | The source mode as four octal digits |
+| `mtime_ns` | The source modification time in nanoseconds since the Unix epoch as a signed decimal integer |
+
+Require regular files with one link and the transcript owner's UID.
+Disallow special mode bits and write access for the group or other users.
+
+## File states
+
+| Transcript | Recovery files | Resume result |
+| --- | --- | --- |
+| Absent | Neither | Keep the lock and leave transcript files untouched. |
+| Absent | One | Refuse and keep the recovery file. |
+| Absent | Both | Verify and restore the transcript. |
+| Safe | Neither | Use the transcript. |
+| Safe | One | Use the transcript, warn, and keep the recovery file. |
+| Safe | Both | Use the transcript only when its first `bytes` bytes match `sha256`. Keep all three files. |
+
+Refuse a short or divergent transcript beside a complete recovery pair.
+Use the decoder only when restoring a transcript from an archive.
+
+## Restore order
+
+1. Open and verify the recovery files through the project directory descriptor.
+2. Feed the open archive to `zstd -q -t` on standard input.
+3. Rewind the archive.
+4. Decode with `zstd -q -d -c` into an anonymous `O_TMPFILE` in the project directory.
+5. Verify the decoder exit status, size, and SHA-256.
+6. Apply the recorded UID, GID, mode, and nanosecond modification time.
+7. Verify that the recorded metadata matches the file.
+8. Sync the file.
+9. Publish with `linkat` through `/proc/self/fd/N` and `AT_SYMLINK_FOLLOW`.
+10. Refuse publication on `EEXIST` and preserve the destination.
+11. Sync the directory before removing any recovery file.
+12. Verify the published transcript before each removal.
+13. Remove the archive and then the record.
+14. Sync the directory again.
+15. Verify the published transcript again.
+
+Keep the recovery files on verification or publication failure.
+Warn on cleanup failure while the published transcript passes verification.
+Keep the verified transcript and any remaining recovery file.
+
+## Pane resume
+
+Only a chat message restores a transcript.
+A Claude pane refuses to resume a conversation while `<uuid>.jsonl.zst` or `<uuid>.jsonl.zst.meta` exists in an immediate project directory of the store.
+The refusal keeps every file and tells the user to send a chat message in the session to restore the transcript.
+
+| Path | Result |
+| --- | --- |
+| Terminal attach that starts a pane, including a busy pane | The terminal shows the refusal and no pane starts |
+| Background launch, including a busy pane | `409` with `error_data.type` `ClaudeTranscriptRestore` |
+| **Restart** | `409` with `error_data.type` `ClaudeTranscriptRestore` |
+| Handover fallback, first launch or relaunch after a crash | `phase=failed` with the reason in `failure`, and no fallback process |
+| Busy pane resume signal | The pane keeps waiting and the server logs the reason |
+
+The store is a non-empty `CLAUDE_CONFIG_DIR`, else `$HOME/.claude`.
+The check refuses when neither resolves.
+The check also refuses on any I/O error other than a missing file.
+The check takes no conversation lock.
+Restore keeps a recovery file in every state before the final one, so a check during a restore refuses.
+The pane also refuses the `Safe | One` and `Safe | Both` file states.
+Resolve the extra recovery file before you resume the pane.
+Other platforms resume without the check.
+
+The pane check is at `crates/server/src/routes/terminal.rs:229–262`.
+The store resolution is at `crates/utils/src/claude_transcript_restore.rs:678–699`.
+The scan is at `crates/utils/src/claude_transcript_restore.rs:633–676`.
+Pane launch calls the check at `crates/server/src/routes/terminal.rs:953–958`.
+**Restart** calls the check at `crates/server/src/routes/cli_agent.rs:283–287`.
+A conversation switch calls the check before it closes the live pane, at `crates/server/src/routes/cli_agent.rs:375–388`.
+The handover fallback calls the check at `crates/server/src/routes/session_handover.rs:392–403`.
+The busy pane signal checks the store at `crates/services/src/services/cli_collab.rs:1391–1424`.
+The server maps the refusal to `409` at `crates/server/src/error.rs:512–516` and `:615–622`.
+The server maps a busy conversation lock to `409` `ClaudeTranscriptBusy` at `crates/server/src/error.rs:517–520`.
+Restore publishes the transcript, then removes the archive and then the record, at `crates/utils/src/claude_transcript_restore.rs:587–605`.
+
+## Transcript import after restore
+
+BetterCoding rebuilds the imported records when a restored transcript has a new inode.
+The chat feed reloads from the replacement generation, which contains one copy of each record.
+
+Records that match the stored content at the same position leave the foreign writer marker unchanged.
+The first mismatch ends this matching prefix.
+BetterCoding applies the usual writer checks to that record and all records that follow it.
+A new turn can set the marker when no BetterCoding writer owns it.
+
+## Compression worker
+
+Run the worker as the transcript owner's UID.
+Acquire the conversation lock with the same rules as restore.
+Keep the lock until source removal completes.
+Publish both recovery files durably before you remove the source.
+
+Skip a busy lock and the newest `.jsonl` in each project directory.
+Skip a live process, an open handle, a running execution record, an active pane binding, or an unknown state.
+Include direct CLI sessions and in-CLI session selection only when they share the conversation lock.
+Keep live compression disabled until it has separate owner approval.
+
+## Release check
+
+<Warning>
+  Keep the merged build off the live `:4111` server until all four transcript checks pass.
+  Exclude live data and the live `:4111` server from the checks.
+  Attach only a source repository that you initialise or clone for the check.
+  Require an unshared Git directory and zero object alternates.
+  Keep live checkouts outside the test stack.
+  Obtain separate owner approval for host installation.
+  Obtain separate owner approval for compression.
+</Warning>
+
+Run the release check after merge on a throwaway Linux stack.
+Use a separate, approved Claude test account.
+Use approved copies of finished transcripts.
+
+### Test server isolation
+
+Use only a local backend and frontend build from a fresh clone of the reviewed commit.
+Verify that `git status --porcelain --ignored` returns no output before dependency installation and build steps.
+Run the build with `env -i`.
+Pass only `PATH`, `HOME`, and the toolchain cache settings that the build needs.
+Set `HOME` to a private, empty directory with no `.sentryclirc`.
+Toolchain cache settings include `CARGO_HOME`, `RUSTUP_HOME`, and the pnpm store path.
+Leave `SENTRY_DSN`, `POSTHOG_API_KEY`, `POSTHOG_API_ENDPOINT`, `VITE_SENTRY_DSN`, `VITE_POSTHOG_API_KEY`, `VITE_POSTHOG_API_ENDPOINT`, and `SENTRY_AUTH_TOKEN` unset for that build.
+
+Verify that `packages/local-web/dist` contains no Sentry DSN or PostHog key after the frontend build.
+Search the output for `sentry.io` and the release PostHog endpoint host.
+Inspect any matches for embedded telemetry settings.
+Stop if the output contains a Sentry DSN or PostHog key.
+Delete all source map files from the frontend output before you embed it in the backend.
+
+The frontend build calls Vite at `packages/local-web/package.json:8`.
+Vite loads the Sentry plugin at `packages/local-web/vite.config.ts:111`.
+Vite enables source maps at `packages/local-web/vite.config.ts:150`.
+The frontend reads its telemetry settings at `packages/local-web/src/app/entry/Bootstrap.tsx:20–41`.
+The pre-release frontend build supplies the upload token and telemetry settings at `.github/workflows/pre-release.yml:174–180`.
+The pre-release workflow supplies backend telemetry settings at `.github/workflows/pre-release.yml:336–340`, `:352–356`, `:371–375`, and `:903–907`.
+The backend reads its build settings at `crates/utils/src/sentry.rs:26–35` and `crates/services/src/services/analytics.rs:22–29`.
+
+Set these values for the test server and its child processes only.
+Use fresh private directories and a fresh socket name for each transcript check.
+Use absolute paths for the private directories.
+Use a clean environment that includes these values.
+
+| Variable | Test value | Source |
+| --- | --- | --- |
+| `BC_DATA_DIR` | Private data directory | `crates/utils/src/assets.rs:23–33` |
+| `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:408–414`; `crates/executors/src/executors/claude.rs:1823–1832` |
+| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/utils/src/claude_transcript_restore.rs:678–699` |
+| `BC_WORKTREE_BASE` | Private worktree directory | `crates/utils/src/path.rs:141–145` |
+| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:1342–1351` |
+| `DISABLE_CLI_SESSION_REAP` | `1` | `crates/local-deployment/src/container.rs:578–580` |
+| `DISABLE_WORKTREE_CLEANUP` | `1` | `crates/local-deployment/src/container.rs:499–504` |
+| `TMPDIR` | Private directory for `$TMPDIR/bettercoding/bettercoding.port` | `crates/utils/src/port_file.rs:28–29` |
+| `HOST` | `127.0.0.1` | `crates/server/src/main.rs:127–132` |
+| `BACKEND_PORT` | Free loopback port distinct from `:4111` | `crates/server/src/main.rs:108–120` |
+| `PREVIEW_PROXY_PORT` | Different free loopback port distinct from `:4111` | `crates/server/src/main.rs:122–132` |
+| `BC_SHARED_API_BASE` | Unused loopback address, such as `http://127.0.0.1:9` | `crates/local-deployment/src/lib.rs:182–184` |
+| `BC_SHARED_RELAY_API_BASE` | Unused loopback address, such as `http://127.0.0.1:9` | `crates/local-deployment/src/lib.rs:185–187` |
+| `SENTRY_DSN` | Unset | `crates/utils/src/sentry.rs:26–35` |
+
+Verify that neither loopback endpoint has a listener.
+Both shared endpoint values take precedence over their compiled-in values.
+
+Leave `SENTRY_DSN` unset in the test server environment to keep the runtime fallback empty.
+Backend startup checks Sentry separately from analytics (`crates/server/src/main.rs:47–61`).
+Restart returns `409` `ClaudeTranscriptRestore` while an archive or recovery record exists (`crates/server/src/routes/cli_agent.rs:283–287`).
+Restart returns a gateway error when the pane respawn fails (`crates/server/src/routes/cli_agent.rs:312–320`).
+The server logs that gateway error as an error (`crates/server/src/error.rs:602–609`).
+Sentry treats error logs as events (`crates/utils/src/sentry.rs:99–102`).
+
+Place a complete, valid `v8` configuration at `$BC_DATA_DIR/config.json` before the first server start.
+Set its top-level `analytics_enabled` field to `false`.
+The configuration schema defines this field at `crates/services/src/services/config/versions/v8.rs:35–48`.
+The server resolves the configuration path at `crates/utils/src/assets.rs:221–223`.
+The server loads the private configuration at `crates/local-deployment/src/lib.rs:109`.
+Startup checks the field before sending `session_start` (`crates/server/src/main.rs:101–103`, `crates/deployment/src/lib.rs:147–152`).
+The compiled-in PostHog key takes precedence over the environment (`crates/services/src/services/analytics.rs:22–29`).
+
+Create a disposable source repository with `git init` or a fresh clone made for the check.
+Make an initial commit on the target branch if you use `git init`.
+Verify that the workspace target branch points to a commit.
+Verify that the repository has its own Git directory and no object alternates.
+Attach only this repository to the test stack.
+Keep live checkouts outside the test stack.
+
+`BC_WORKTREE_BASE` selects the checkout location (`crates/worktree-manager/src/worktree_manager.rs:554–557`).
+Workspace setup creates the branch in the attached source repository (`crates/worktree-manager/src/worktree_manager.rs:78–101`).
+Git reads the target branch's tip commit before it creates the workspace branch (`crates/git/src/lib.rs:193–202`).
+
+### Transcript checks
+
+<Steps>
+  <Step title="Assign the transcript">
+    Select the prepared branch as the workspace target branch.
+    Create the test workspace from the disposable source repository.
+    Encode the effective working directory of the test session as `<encoded cwd>`.
+    Keep ASCII letters, digits, and hyphens in the encoded directory name.
+    Replace each other character with a hyphen.
+    Place the copy at `$HOME/.claude/projects/<encoded cwd>/<uuid>.jsonl` under the private home.
+    Set `projects` to mode `0770` and the project directory to mode `0775`, both in the owner's private group.
+    Record both modes and their group with `stat -c '%a %U %G'` in the release evidence.
+    Confirm that the copy has no existing session link.
+    Wait for the copy to appear in the unassigned view.
+    Assign the copy through that view to a session with no prior pane conversation or executor turn.
+    Record the copy's UID, GID, mode, nanosecond modification time, and SHA-256 digest.
+    Stage the archive and its recovery record after assignment.
+    Move the test `.jsonl` aside under the conversation lock after both recovery files are durable.
+
+    The discovery rules are in `crates/services/src/services/claude_transcript_ingest.rs:861–886`.
+    The directory encoding rules are in `crates/services/src/services/claude_transcript_ingest.rs:2052–2065`.
+    The assignment prerequisites are in `crates/services/src/services/claude_transcript_ingest.rs:743–759`.
+  </Step>
+  <Step title="Configure verification before Claude starts">
+    Name the executable test wrapper `claude`.
+    Put its directory first on `PATH` in the private tmux server's environment.
+    Ensure that the test pane's shell keeps that `PATH` for launch.
+    Disable external tools in the private Claude configuration before you launch the pane.
+    Use a fresh launch record for each resume attempt.
+
+    A private symlink named `claude` can point to the real binary from a directory separate from the wrapper.
+
+    ```text
+    Record wrapper entry.
+    Compare the transcript's UID, GID, and mode with the recorded values.
+    Verify that the transcript starts with the exact bytes of the copy.
+    Verify that the supplied arguments end with --resume <id> for the assigned transcript.
+    Exit with a non-zero status if any check fails.
+    Keep every argument unchanged, with --resume <id> last.
+    Record the Claude launch attempt.
+    Exec the real Claude binary through an absolute path whose final component is claude.
+    ```
+
+    The pane bootstrap launches `claude` by name with `--resume <id>` last (`crates/local-deployment/src/pty.rs:174`).
+  </Step>
+  <Step title="Restore through chat, then resume in the pane">
+    Send one chat message in the assigned session.
+    Wait for the turn to finish.
+    Verify that the archive and the recovery record are absent.
+    Verify that the restored transcript starts with the exact bytes of the copy.
+    Open the Claude pane for the assigned session.
+    Use **Restart** for an existing pane that offers it.
+    Verify that the launch record shows one wrapper entry with `--resume <id>` last.
+    Submit one prompt in the pane.
+    Verify that the resumed conversation uses the same native UUID as the copy.
+    Verify that the transcript contains exactly two new turns, one from chat and one from the pane.
+
+    The executor restores the transcript before Claude starts at `crates/executors/src/executors/claude.rs:1808–1904`.
+    Terminal launch reads the resume ID at `crates/server/src/routes/terminal.rs:920–940`.
+    Restart reads the resume ID at `crates/server/src/routes/cli_agent.rs:167–190`.
+    The resume selector reads the assigned link at `crates/db/src/models/cli_pane_binding.rs:184–196`.
+  </Step>
+  <Step title="Check pane refusal of an archived conversation">
+    Repeat the transcript setup with a fourth approved copy.
+    Record the SHA-256 digests of the archive and the recovery record.
+    Park a prompt on the assigned session, for example through a loop wake-up.
+    Open the assigned session's Claude pane and verify that the terminal shows the restore refusal.
+    Send `POST /api/workspaces/{workspace_id}/cli/launch` and verify `409` with `error_data.type` `ClaudeTranscriptRestore`.
+    Use **Restart** on a pane without a running agent and verify the same `409`.
+    Switch the live pane to the assigned session, verify the same `409`, and verify that the pane keeps its process.
+    Verify that the launch record shows zero wrapper entries.
+    Verify that the archive and the recovery record keep their recorded digests.
+    Verify that the destination `.jsonl` remains absent.
+    Verify that the prompt stays parked.
+
+    The pane check is at `crates/server/src/routes/terminal.rs:229–262`.
+    Loop wake-ups park a prompt at `crates/local-deployment/src/loop_supervisor.rs:570`.
+  </Step>
+  <Step title="Check the account retention period">
+    Use a second approved transcript copy with a modification time older than the test account's effective retention period.
+    Record its exact modification time in nanoseconds before you stage its archive.
+    Repeat the assignment and both verification steps for this copy.
+    Hold activation if Claude prunes or skips the older transcript.
+    Report any retention conflict to the CoC.
+  </Step>
+  <Step title="Check refusal of a corrupt archive">
+    Repeat the transcript setup with a third approved copy.
+    Preserve the staged transcript's source `.jsonl` outside the test `projects` directory.
+    Corrupt only the test archive.
+    Record the corrupt archive's SHA-256 digest before the restore attempt.
+    Send one chat message in the assigned session.
+    Verify that the executor refuses the restore with `ClaudeTranscriptRestore`.
+    Verify that the session holds the chat message as a queued prompt.
+    Verify that the launch record shows zero wrapper entries and zero Claude launch attempts.
+    Verify that the destination `.jsonl` remains absent.
+    Verify that the archive's SHA-256 digest matches the recorded digest.
+    Verify that the preserved copy keeps its exact bytes, UID, GID, mode, and nanosecond modification time.
+
+    The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1300–1308`.
+    The executor reports a refused restore as `ClaudeTranscriptRestore` at `crates/executors/src/executors/claude.rs:1898–1903`.
+    A refused restore holds the queued prompt at `crates/services/src/services/cli_collab.rs:1018–1038`.
+  </Step>
+</Steps>

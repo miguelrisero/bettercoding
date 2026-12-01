@@ -24,10 +24,13 @@ use db::{
         workspace_spawn_reservation::{SpawnReservationHolder, WorkspaceSpawnReservation},
     },
 };
-use executors::profile::ExecutorConfig;
+use executors::{
+    executors::claude::{RETRY_RESERVATION_TTL, RETRY_RESTORE_TIMEOUT},
+    profile::ExecutorConfig,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 use uuid::Uuid;
@@ -42,6 +45,9 @@ const RESUME_SIGNAL_ATTEMPTS: u32 = 3;
 const RESUME_SIGNAL_RETRY_DELAY: Duration = Duration::from_millis(100);
 const PASTING_STARTUP_GRACE: ChronoDuration = ChronoDuration::seconds(5);
 const PASTE_ACK_HARD_CAP: ChronoDuration = ChronoDuration::minutes(15);
+const RETRY_PREFLIGHT_RESERVATION_TTL: ChronoDuration = ChronoDuration::seconds(
+    RETRY_RESTORE_TIMEOUT.as_secs() as i64 + WorkspaceSpawnReservation::DEFAULT_TTL.num_seconds(),
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidEvidence {
@@ -106,6 +112,20 @@ pub trait CliPasteTransport: Send + Sync {
     async fn signal_resume_ready(&self, workspace_id: Uuid, sid: &str) -> AnyhowResult<()>;
 }
 
+pub fn needs_retry_preflight(config: &ExecutorConfig) -> bool {
+    cfg!(all(target_os = "linux", not(feature = "qa-mode")))
+        && config.executor == executors::executors::BaseCodingAgent::ClaudeCode
+}
+
+pub type PreparedRetry = Box<
+    dyn FnOnce(
+            CancellationToken,
+            watch::Sender<Option<Uuid>>,
+            chrono::DateTime<Utc>,
+        ) -> futures::future::BoxFuture<'static, AnyhowResult<ExecutionProcess>>
+        + Send,
+>;
+
 /// Deployment-owned executor bridge. The trait lives in services so
 /// `CliCollabService` never imports local-deployment; the local implementation
 /// reuses `ContainerService::start_execution` and its normal bookkeeping.
@@ -118,6 +138,53 @@ pub trait CliExecutorDispatcher: Send + Sync {
         executor_config: &ExecutorConfig,
         retry: Option<&RetryDispatchContext>,
     ) -> AnyhowResult<ExecutionProcess>;
+
+    async fn prepare_retry(
+        &self,
+        _session: &Session,
+        _prompt: &str,
+        _executor_config: &ExecutorConfig,
+        _retry: &RetryDispatchContext,
+        _cancel: CancellationToken,
+    ) -> AnyhowResult<Option<PreparedRetry>> {
+        Ok(None)
+    }
+
+    /// Report a successful child spawn before doing any further startup work.
+    async fn dispatch_cancellable(
+        &self,
+        session: &Session,
+        prompt: &str,
+        executor_config: &ExecutorConfig,
+        retry: Option<&RetryDispatchContext>,
+        _cancel: CancellationToken,
+        _spawned: watch::Sender<Option<Uuid>>,
+    ) -> AnyhowResult<ExecutionProcess> {
+        self.dispatch(session, prompt, executor_config, retry).await
+    }
+}
+
+const RESTORE_QUEUE_HOLD: &str =
+    "Claude transcript restore refused; resolve the transcript and retry the prompt";
+
+fn transcript_restore_failure(error: &anyhow::Error) -> Option<&str> {
+    use executors::executors::ExecutorError;
+
+    use super::container::ContainerError;
+
+    error.chain().find_map(|source| {
+        if let Some(ExecutorError::ClaudeTranscriptRestore(reason)) =
+            source.downcast_ref::<ExecutorError>()
+        {
+            return Some(reason.as_str());
+        }
+        match source.downcast_ref::<ContainerError>() {
+            Some(ContainerError::ExecutorError(ExecutorError::ClaudeTranscriptRestore(reason))) => {
+                Some(reason.as_str())
+            }
+            _ => None,
+        }
+    })
 }
 
 pub const DESTRUCTIVE_RETRY_START_FAILURE_REASON: &str =
@@ -177,8 +244,20 @@ pub enum CliCollabError {
     Serialize(#[from] serde_json::Error),
     #[error("session {0} has no workspace")]
     WorkspaceMissing(Uuid),
+    #[error("Claude transcript restore failed: {0}")]
+    ClaudeTranscriptRestore(String),
+    #[error("Claude retry preflight failed: {0}")]
+    RetryPreflight(String),
     #[error("queued message {0} lost its executor dispatch claim")]
     ExecutorClaimLost(Uuid),
+    #[error("executor dispatch task failed: {0}")]
+    DispatchTask(#[from] tokio::task::JoinError),
+    #[error("executor {execution_id} startup failed after spawn: {source}")]
+    ExecutorStartupAfterSpawn {
+        execution_id: Uuid,
+        #[source]
+        source: anyhow::Error,
+    },
     #[error("queued message {0} lost its CLI paste claim")]
     PasteClaimLost(Uuid),
     #[error("CLI transport failed for workspace {workspace_id}: {source}")]
@@ -197,10 +276,15 @@ pub struct CliCollabService {
     ingest: Option<Arc<ClaudeTranscriptIngest>>,
     session_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     resume_signaled_bindings: Mutex<HashSet<Uuid>>,
+    /// Busy panes that already logged why they keep waiting for a restore.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    restore_wait_logged: Mutex<HashSet<Uuid>>,
     executor_claim_owner: String,
     paste_claim_owner: String,
     notify: Notify,
     routing_disabled: bool,
+    #[cfg(debug_assertions)]
+    fixture_finish_drains: Mutex<HashSet<Uuid>>,
     shutdown: CancellationToken,
 }
 
@@ -222,10 +306,13 @@ impl CliCollabService {
             ingest,
             session_locks: Mutex::new(HashMap::new()),
             resume_signaled_bindings: Mutex::new(HashSet::new()),
+            restore_wait_logged: Mutex::new(HashSet::new()),
             executor_claim_owner: Uuid::new_v4().to_string(),
             paste_claim_owner: Uuid::new_v4().to_string(),
             notify: Notify::new(),
             routing_disabled,
+            #[cfg(debug_assertions)]
+            fixture_finish_drains: Mutex::new(HashSet::new()),
             shutdown,
         });
         // With routing disabled the drain loop has nothing to dispatch and the
@@ -247,7 +334,7 @@ impl CliCollabService {
         service
     }
 
-    async fn session_lock(&self, session_id: Uuid) -> Arc<Mutex<()>> {
+    pub async fn session_lock(&self, session_id: Uuid) -> Arc<Mutex<()>> {
         let mut locks = self.session_locks.lock().await;
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(&session_id).and_then(Weak::upgrade) {
@@ -391,7 +478,7 @@ impl CliCollabService {
     }
 
     pub async fn dispatch_gate(
-        &self,
+        self: &Arc<Self>,
         session: &Session,
         prompt: String,
         executor_config: ExecutorConfig,
@@ -403,7 +490,7 @@ impl CliCollabService {
     }
 
     pub async fn dispatch_retry(
-        &self,
+        self: &Arc<Self>,
         session: &Session,
         prompt: String,
         executor_config: ExecutorConfig,
@@ -423,7 +510,7 @@ impl CliCollabService {
     }
 
     async fn dispatch_gate_with_context(
-        &self,
+        self: &Arc<Self>,
         session: &Session,
         prompt: String,
         executor_config: ExecutorConfig,
@@ -431,8 +518,33 @@ impl CliCollabService {
         replace: bool,
         dispatch_context: Option<RetryDispatchContext>,
     ) -> Result<DispatchOutcome, CliCollabError> {
-        let lock = self.session_lock(session.id).await;
-        let _guard = lock.lock().await;
+        let guard = self.session_lock(session.id).await.lock_owned().await;
+        if dispatch_context.is_some() && needs_retry_preflight(&executor_config) {
+            let existing = SessionQueuedMessage::find_active(&self.db.pool, session.id).await?;
+            if let Some(row) = &existing
+                && (!replace || row.state != QueuedMessageState::Queued)
+            {
+                return Ok(DispatchOutcome::Conflict {
+                    status: Self::status_from_row(row.clone())?,
+                });
+            }
+            let outcome = self
+                .dispatch_executor_supervised(
+                    session,
+                    prompt,
+                    executor_config,
+                    dispatch_context,
+                    source,
+                    existing,
+                    replace,
+                    guard,
+                )
+                .await?;
+            if matches!(outcome, DispatchOutcome::Queued { .. }) {
+                self.notify.notify_one();
+            }
+            return Ok(outcome);
+        }
         let existing = self
             .prepare_existing_slot(
                 session.id,
@@ -501,13 +613,15 @@ impl CliCollabService {
                 .await?
             }
             WriterLease::Free => {
-                self.dispatch_executor_locked(
+                self.dispatch_executor_supervised(
                     session,
-                    &prompt,
-                    &executor_config,
-                    dispatch_context.as_ref(),
+                    prompt,
+                    executor_config,
+                    dispatch_context,
                     source,
                     existing,
+                    false,
+                    guard,
                 )
                 .await?
             }
@@ -725,6 +839,43 @@ impl CliCollabService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_executor_supervised(
+        self: &Arc<Self>,
+        session: &Session,
+        prompt: String,
+        executor_config: ExecutorConfig,
+        dispatch_context: Option<RetryDispatchContext>,
+        source: QueuedMessageSource,
+        existing: Option<SessionQueuedMessage>,
+        replace_after_preflight: bool,
+        guard: OwnedMutexGuard<()>,
+    ) -> Result<DispatchOutcome, CliCollabError> {
+        let cancel = CancellationToken::new();
+        let cancel_on_drop = cancel.clone().drop_guard();
+        let service = self.clone();
+        let session = session.clone();
+        let result = tokio::spawn(async move {
+            let _guard = guard;
+            service
+                .dispatch_executor_locked(
+                    &session,
+                    &prompt,
+                    &executor_config,
+                    dispatch_context.as_ref(),
+                    source,
+                    existing,
+                    replace_after_preflight,
+                    cancel,
+                )
+                .await
+        })
+        .await?;
+        cancel_on_drop.disarm();
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_executor_locked(
         &self,
         session: &Session,
@@ -733,39 +884,47 @@ impl CliCollabService {
         dispatch_context: Option<&RetryDispatchContext>,
         source: QueuedMessageSource,
         existing: Option<SessionQueuedMessage>,
+        replace_after_preflight: bool,
+        cancel: CancellationToken,
     ) -> Result<DispatchOutcome, CliCollabError> {
-        let reservation = match WorkspaceSpawnReservation::acquire(
+        let guarded_retry = dispatch_context.filter(|_| needs_retry_preflight(executor_config));
+        let defer = |existing: Option<SessionQueuedMessage>| async move {
+            if guarded_retry.is_some()
+                && let Some(row) = &existing
+            {
+                return Ok(DispatchOutcome::Conflict {
+                    status: Self::status_from_row(row.clone())?,
+                });
+            }
+            self.queue_or_status(
+                session.id,
+                prompt,
+                executor_config,
+                dispatch_context,
+                source,
+                existing,
+            )
+            .await
+        };
+        let ttl = if guarded_retry.is_some() {
+            RETRY_PREFLIGHT_RESERVATION_TTL
+        } else {
+            WorkspaceSpawnReservation::DEFAULT_TTL
+        };
+        let reservation = match WorkspaceSpawnReservation::acquire_at(
             &self.db.pool,
             session.workspace_id,
             SpawnReservationHolder::Executor,
+            Utc::now(),
+            ttl,
         )
         .await
         {
             Ok(Some(reservation)) => reservation,
-            Ok(None) => {
-                return self
-                    .queue_or_status(
-                        session.id,
-                        prompt,
-                        executor_config,
-                        dispatch_context,
-                        source,
-                        existing,
-                    )
-                    .await;
-            }
+            Ok(None) => return defer(existing).await,
             Err(error) => {
                 tracing::warn!(?error, session_id = %session.id, "spawn reservation failed closed");
-                return self
-                    .queue_or_status(
-                        session.id,
-                        prompt,
-                        executor_config,
-                        dispatch_context,
-                        source,
-                        existing,
-                    )
-                    .await;
+                return defer(existing).await;
             }
         };
 
@@ -777,47 +936,152 @@ impl CliCollabService {
                 &reservation.fence,
             )
             .await?;
-            return self
-                .queue_or_status(
-                    session.id,
-                    prompt,
-                    executor_config,
-                    dispatch_context,
-                    source,
-                    existing,
-                )
-                .await;
+            return defer(existing).await;
         }
 
-        let claimed = if let Some(row) = existing {
-            match SessionQueuedMessage::claim_for_executor(
-                &self.db.pool,
-                row.id,
-                &self.executor_claim_owner,
-            )
-            .await?
-            {
-                Some(row) => Some(row),
-                None => {
-                    let _ = WorkspaceSpawnReservation::release(
-                        &self.db.pool,
-                        session.workspace_id,
-                        &reservation.fence,
-                    )
-                    .await;
-                    return Ok(DispatchOutcome::Conflict {
-                        status: self.status(session.id).await?,
-                    });
+        let claim = async {
+            if let Some(retry) = guarded_retry {
+                let launch = self
+                    .dispatcher
+                    .prepare_retry(session, prompt, executor_config, retry, cancel.clone())
+                    .await
+                    .map_err(|error| match transcript_restore_failure(&error) {
+                        Some(reason) => CliCollabError::ClaudeTranscriptRestore(reason.to_owned()),
+                        None => CliCollabError::RetryPreflight(error.to_string()),
+                    })?;
+                let mut tx = self.db.pool.begin_with("BEGIN IMMEDIATE").await?;
+                if cancel.is_cancelled() {
+                    return Err(CliCollabError::RetryPreflight("request cancelled".into()));
                 }
+                let expires_at = reservation
+                    .renew_executor(&mut *tx, RETRY_RESERVATION_TTL)
+                    .await?
+                    .ok_or_else(|| {
+                        CliCollabError::RetryPreflight("executor reservation expired".into())
+                    })?;
+                let claimed = match &existing {
+                    Some(row) if replace_after_preflight => {
+                        let config = serde_json::to_string(executor_config)?;
+                        let context = serde_json::to_string(retry)?;
+                        SessionQueuedMessage::replace_and_claim_for_executor(
+                            &mut tx,
+                            row.id,
+                            prompt,
+                            &config,
+                            Some(&context),
+                            source,
+                            &self.executor_claim_owner,
+                        )
+                        .await?
+                    }
+                    Some(row) => {
+                        SessionQueuedMessage::claim_retry_for_executor(
+                            &mut tx,
+                            row.id,
+                            &self.executor_claim_owner,
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
+                if existing.is_some() && claimed.is_none() {
+                    tx.rollback().await?;
+                } else {
+                    tx.commit().await?;
+                }
+                Ok((launch.map(|launch| (launch, expires_at)), claimed))
+            } else {
+                let claimed = match &existing {
+                    Some(row) => {
+                        SessionQueuedMessage::claim_for_executor(
+                            &self.db.pool,
+                            row.id,
+                            &self.executor_claim_owner,
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
+                Ok((None, claimed))
             }
-        } else {
-            None
+        }
+        .await;
+        let (prepared, claimed) = match claim {
+            Ok(result) if existing.is_none() || result.1.is_some() => result,
+            result => {
+                WorkspaceSpawnReservation::release(
+                    &self.db.pool,
+                    session.workspace_id,
+                    &reservation.fence,
+                )
+                .await?;
+                if let Err(CliCollabError::ClaudeTranscriptRestore(_)) = &result
+                    && let Some(row) = &existing
+                    && row.prompt == prompt
+                    && row
+                        .parsed_executor_config()
+                        .is_ok_and(|config| config.as_ref() == Some(executor_config))
+                    && row
+                        .dispatch_context
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .is_ok_and(|context: Option<RetryDispatchContext>| {
+                            context.as_ref() == guarded_retry
+                        })
+                {
+                    SessionQueuedMessage::set_failure_reason_for_snapshot(
+                        &self.db.pool,
+                        row,
+                        RESTORE_QUEUE_HOLD,
+                    )
+                    .await?;
+                }
+                result?;
+                return Ok(DispatchOutcome::Conflict {
+                    status: self.status(session.id).await?,
+                });
+            }
         };
 
-        let dispatched = self
-            .dispatcher
-            .dispatch(session, prompt, executor_config, dispatch_context)
-            .await;
+        let (spawn_notice, mut spawned) = watch::channel(None);
+        let dispatch = match prepared {
+            Some((launch, expires_at)) => launch(cancel.clone(), spawn_notice.clone(), expires_at),
+            None => self.dispatcher.dispatch_cancellable(
+                session,
+                prompt,
+                executor_config,
+                dispatch_context,
+                cancel.clone(),
+                spawn_notice.clone(),
+            ),
+        };
+        tokio::pin!(dispatch);
+        let early_result = if cancel.is_cancelled() {
+            Some(Err(super::container::ContainerError::from(
+                executors::executors::ExecutorError::StartCancelled,
+            )
+            .into()))
+        } else {
+            tokio::select! {
+                biased;
+                _ = spawned.changed() => None,
+                result = &mut dispatch => Some(result),
+            }
+        };
+        let execution_id = *spawned.borrow();
+        // shortcut: a cancel between spawn and the first prompt write loses that prompt, upgrade with a delivery-uncertain state
+        let settlement = if let Some(row) = &claimed
+            && (execution_id.is_some() || early_result.as_ref().is_some_and(Result::is_ok))
+        {
+            self.consume_executor_claim(row.id).await
+        } else {
+            Ok(())
+        };
+        let dispatched = match early_result {
+            Some(result) => result,
+            None => dispatch.await,
+        };
         if let Err(error) = WorkspaceSpawnReservation::release(
             &self.db.pool,
             session.workspace_id,
@@ -828,65 +1092,129 @@ impl CliCollabService {
             tracing::warn!(?error, workspace_id = %session.workspace_id, "failed to release executor spawn reservation");
         }
 
+        if let Some(execution_id) = execution_id {
+            let result = match settlement {
+                Ok(()) => dispatched,
+                Err(error) => Err(error.into()),
+            };
+            return result
+                .map(|execution_process| DispatchOutcome::Started { execution_process })
+                .map_err(|source| CliCollabError::ExecutorStartupAfterSpawn {
+                    execution_id,
+                    source,
+                });
+        }
+
+        settlement?;
         match dispatched {
-            Ok(execution_process) => {
-                if let Some(row) = claimed
-                    && !SessionQueuedMessage::mark_consumed(
-                        &self.db.pool,
-                        row.id,
-                        &self.executor_claim_owner,
-                    )
-                    .await?
-                {
-                    return Err(CliCollabError::ExecutorClaimLost(row.id));
-                }
-                Ok(DispatchOutcome::Started { execution_process })
-            }
+            Ok(execution_process) => Ok(DispatchOutcome::Started { execution_process }),
             Err(error) => {
                 tracing::warn!(?error, session_id = %session.id, "executor dispatch failed; preserving prompt in queue");
                 let destructive_reset_applied = error
                     .downcast_ref::<DestructiveRetryResetAppliedError>()
                     .is_some();
-                let failure_reason = if destructive_reset_applied {
+                let cancelled = cancel.is_cancelled()
+                    || error.chain().any(|source| {
+                        matches!(
+                            source.downcast_ref::<super::container::ContainerError>(),
+                            Some(super::container::ContainerError::ExecutorError(
+                                executors::executors::ExecutorError::StartCancelled
+                            ))
+                        )
+                    });
+                let restore_failure = (!cancelled)
+                    .then(|| transcript_restore_failure(&error))
+                    .flatten();
+                let failure_reason = if cancelled {
+                    ABNORMAL_EXECUTOR_QUEUE_HOLD
+                } else if restore_failure.is_some() {
+                    RESTORE_QUEUE_HOLD
+                } else if destructive_reset_applied {
                     DESTRUCTIVE_RETRY_START_FAILURE_REASON
                 } else {
                     "executor start failed; queued for retry"
                 };
                 if let Some(row) = claimed {
-                    SessionQueuedMessage::requeue(&self.db.pool, row.id, Some(failure_reason))
-                        .await?;
-                    Ok(DispatchOutcome::Queued {
-                        status: self.status(session.id).await?,
-                    })
-                } else if destructive_reset_applied {
-                    let row = self
-                        .store_slot(
-                            session.id,
-                            prompt,
-                            executor_config,
-                            dispatch_context,
-                            source,
-                            false,
-                        )
-                        .await?;
-                    SessionQueuedMessage::set_failure_reason(&self.db.pool, row.id, failure_reason)
-                        .await?;
-                    Ok(DispatchOutcome::Queued {
-                        status: self.status(session.id).await?,
-                    })
+                    if !SessionQueuedMessage::requeue(&self.db.pool, row.id, Some(failure_reason))
+                        .await?
+                    {
+                        return Err(CliCollabError::ExecutorClaimLost(row.id));
+                    }
                 } else {
-                    self.queue_or_status(
+                    let config = serde_json::to_string(executor_config)?;
+                    let context = dispatch_context.map(serde_json::to_string).transpose()?;
+                    let reason =
+                        (restore_failure.is_some() || destructive_reset_applied || cancelled)
+                            .then_some(failure_reason);
+                    SessionQueuedMessage::insert_with_context(
+                        &self.db.pool,
                         session.id,
                         prompt,
-                        executor_config,
-                        dispatch_context,
+                        Some(&config),
+                        context.as_deref(),
                         source,
-                        None,
+                        reason,
                     )
-                    .await
+                    .await?;
+                }
+                if let Some(reason) = restore_failure {
+                    return Err(CliCollabError::ClaudeTranscriptRestore(reason.to_owned()));
+                }
+                Ok(DispatchOutcome::Queued {
+                    status: self.status(session.id).await?,
+                })
+            }
+        }
+    }
+
+    async fn consume_executor_claim(&self, id: Uuid) -> Result<(), CliCollabError> {
+        let mut delays = [50, 100, 200, 400].into_iter();
+        loop {
+            match SessionQueuedMessage::mark_consumed(&self.db.pool, id, &self.executor_claim_owner)
+                .await
+            {
+                Ok(true) => return Ok(()),
+                Ok(false) => return Err(CliCollabError::ExecutorClaimLost(id)),
+                Err(error) => {
+                    let Some(delay) = delays.next() else {
+                        tracing::warn!(queue_id = %id, %error, "Continuing executor claim settlement in the background");
+                        self.retry_executor_claim_consumption(id);
+                        return Err(error.into());
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
             }
         }
+    }
+
+    fn retry_executor_claim_consumption(&self, id: Uuid) {
+        let db = self.db.clone();
+        let owner = self.executor_claim_owner.clone();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            let mut delay = Duration::from_secs(1);
+            loop {
+                let result = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    result = async {
+                        tokio::time::sleep(delay).await;
+                        SessionQueuedMessage::mark_consumed(&db.pool, id, &owner).await
+                    } => result,
+                };
+                match result {
+                    Ok(true) => return,
+                    Ok(false) => {
+                        tracing::warn!(queue_id = %id, "Executor claim no longer belongs to settlement task");
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::debug!(queue_id = %id, %error, "Executor claim settlement will retry");
+                    }
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        });
     }
 
     fn status_from_row(row: SessionQueuedMessage) -> Result<QueueStatus, CliCollabError> {
@@ -894,7 +1222,7 @@ impl CliCollabService {
     }
 
     pub async fn on_executor_finished(
-        &self,
+        self: &Arc<Self>,
         session_id: Uuid,
         finished_status: ExecutionProcessStatus,
         releases_collaboration_writer: bool,
@@ -941,15 +1269,28 @@ impl CliCollabService {
                 .hold_or_resume_bound_pane_locked(&session, binding)
                 .await?
         {
-            // Give the 1 s bootstrap poll a chance to exec the resumed TUI;
-            // the durable queue remains untouched during this transition.
+            // Keep the prompt in the queue until the pane finishes the handoff.
             self.notify.notify_one();
             return Ok(false);
         }
         drop(guard);
+        #[cfg(debug_assertions)]
+        if self.fixture_finish_drains.lock().await.remove(&session_id) {
+            return self.drain_session_once(session_id).await;
+        }
         let started = self.drain_session(session_id).await?;
         self.notify.notify_one();
         Ok(started)
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn drain_on_executor_finish_in_fixture(&self, session_id: Uuid) {
+        assert!(
+            self.routing_disabled,
+            "fixture requires disabled automatic routing"
+        );
+        self.fixture_finish_drains.lock().await.insert(session_id);
     }
 
     async fn hold_after_abnormal_writer(
@@ -1047,6 +1388,40 @@ impl CliCollabService {
             );
             return Ok(true);
         }
+        // A Claude resume beside an archive or recovery record would start an empty transcript.
+        #[cfg(target_os = "linux")]
+        if !db::models::cli_pane_binding::is_codex_thread_id(&sid) {
+            let cwd = effective_dir_for_session(&self.db, session).await?;
+            let check_sid = sid.clone();
+            let checked = tokio::task::spawn_blocking(move || {
+                let cwd = cwd.ok_or(utils::claude_transcript_restore::RestoreError::Refused(
+                    "the workspace has no directory",
+                ))?;
+                utils::claude_transcript_restore::process_recovery_files_present(&cwd, &check_sid)
+            })
+            .await;
+            let reason = match checked {
+                Ok(Ok(false)) => None,
+                Ok(Ok(true)) => Some(
+                    "an archive or recovery record exists; a chat message restores it".to_string(),
+                ),
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(reason) = reason {
+                if self.restore_wait_logged.lock().await.insert(binding.id) {
+                    tracing::warn!(
+                        session_id = %session.id,
+                        workspace_id = %session.workspace_id,
+                        claude_session_id = %sid,
+                        reason,
+                        "busy CLI pane keeps waiting instead of resuming"
+                    );
+                }
+                return Ok(true);
+            }
+            self.restore_wait_logged.lock().await.remove(&binding.id);
+        }
 
         self.signal_resume_ready_with_retry(session.workspace_id, &sid)
             .await?;
@@ -1101,16 +1476,24 @@ impl CliCollabService {
         })
     }
 
-    async fn drain_session(&self, session_id: Uuid) -> Result<bool, CliCollabError> {
+    async fn drain_session(self: &Arc<Self>, session_id: Uuid) -> Result<bool, CliCollabError> {
         if self.routing_disabled {
             return Ok(false);
         }
-        let lock = self.session_lock(session_id).await;
-        let _guard = lock.lock().await;
+        self.drain_session_once(session_id).await
+    }
+
+    async fn drain_session_once(
+        self: &Arc<Self>,
+        session_id: Uuid,
+    ) -> Result<bool, CliCollabError> {
+        let guard = self.session_lock(session_id).await.lock_owned().await;
         let Some(row) = SessionQueuedMessage::find_active(&self.db.pool, session_id).await? else {
             return Ok(false);
         };
-        if row.state != QueuedMessageState::Queued {
+        if row.state != QueuedMessageState::Queued
+            || row.failure_reason.as_deref() == Some(RESTORE_QUEUE_HOLD)
+        {
             return Ok(false);
         }
         if self.hold_after_abnormal_writer(&row).await? {
@@ -1178,13 +1561,15 @@ impl CliCollabService {
                 let prompt = row.prompt.clone();
                 let source = row.source;
                 let outcome = self
-                    .dispatch_executor_locked(
+                    .dispatch_executor_supervised(
                         &session,
-                        &prompt,
-                        &executor_config,
-                        dispatch_context.as_ref(),
+                        prompt,
+                        executor_config,
+                        dispatch_context,
                         source,
                         Some(row),
+                        false,
+                        guard,
                     )
                     .await?;
                 Ok(matches!(outcome, DispatchOutcome::Started { .. }))
@@ -1406,7 +1791,7 @@ impl CliCollabService {
         }
     }
 
-    async fn drain_all(&self) {
+    async fn drain_all(self: &Arc<Self>) {
         let bindings = match CliPaneBinding::list_active(&self.db.pool).await {
             Ok(bindings) => bindings,
             Err(error) => {
@@ -1733,6 +2118,36 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    struct LockCheckingDispatcher {
+        db: DBService,
+        home: PathBuf,
+        sid: String,
+        uid: u32,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_trait]
+    impl CliExecutorDispatcher for LockCheckingDispatcher {
+        async fn dispatch(
+            &self,
+            session: &Session,
+            prompt: &str,
+            _: &ExecutorConfig,
+            _: Option<&RetryDispatchContext>,
+        ) -> AnyhowResult<ExecutionProcess> {
+            let _lock = utils::claude_transcript_restore::ConversationLock::acquire(
+                &self.home,
+                Some(&self.home),
+                &self.home,
+                &self.sid,
+                self.uid,
+            )
+            .expect("the follow-up must acquire the conversation lock on its first attempt");
+            Ok(create_running_executor(&self.db, session.id, prompt).await)
+        }
+    }
+
     struct FailingDispatcher {
         db: DBService,
         state: Arc<StdMutex<DispatcherState>>,
@@ -1848,10 +2263,10 @@ mod tests {
         report: ProbeReport,
         transport: Arc<dyn CliPasteTransport>,
         dispatcher: Arc<dyn CliExecutorDispatcher>,
-    ) -> (CliCollabService, FakeProbe) {
+    ) -> (Arc<CliCollabService>, FakeProbe) {
         let probe = FakeProbe(Arc::new(StdMutex::new(report)));
         (
-            CliCollabService {
+            Arc::new(CliCollabService {
                 db,
                 probe: Arc::new(probe.clone()),
                 transport,
@@ -1859,17 +2274,20 @@ mod tests {
                 ingest: None,
                 session_locks: Mutex::new(HashMap::new()),
                 resume_signaled_bindings: Mutex::new(HashSet::new()),
+                restore_wait_logged: Mutex::new(HashSet::new()),
                 executor_claim_owner: Uuid::new_v4().to_string(),
                 paste_claim_owner: Uuid::new_v4().to_string(),
                 notify: Notify::new(),
                 routing_disabled: false,
+                #[cfg(debug_assertions)]
+                fixture_finish_drains: Mutex::new(HashSet::new()),
                 shutdown: CancellationToken::new(),
-            },
+            }),
             probe,
         )
     }
 
-    fn service(db: DBService, report: ProbeReport) -> (CliCollabService, FakeProbe) {
+    fn service(db: DBService, report: ProbeReport) -> (Arc<CliCollabService>, FakeProbe) {
         service_with_components(
             db,
             report,
@@ -1931,8 +2349,7 @@ mod tests {
             release: Arc::new(Notify::new()),
             calls: AtomicUsize::new(0),
         });
-        service.probe = probe.clone();
-        let service = Arc::new(service);
+        Arc::get_mut(&mut service).unwrap().probe = probe.clone();
         let task = {
             let service = service.clone();
             let session = session.clone();
@@ -2300,6 +2717,276 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_start_consumes_the_claim_after_a_transient_write_failure() {
+        struct CancelAfterSpawn {
+            settled: CancellationToken,
+            execution_id: Uuid,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl CliExecutorDispatcher for CancelAfterSpawn {
+            async fn dispatch(
+                &self,
+                _: &Session,
+                _: &str,
+                _: &ExecutorConfig,
+                _: Option<&RetryDispatchContext>,
+            ) -> AnyhowResult<ExecutionProcess> {
+                unreachable!("dispatch uses the spawn notice")
+            }
+
+            async fn dispatch_cancellable(
+                &self,
+                _: &Session,
+                _: &str,
+                _: &ExecutorConfig,
+                _: Option<&RetryDispatchContext>,
+                cancel: CancellationToken,
+                spawned: watch::Sender<Option<Uuid>>,
+            ) -> AnyhowResult<ExecutionProcess> {
+                assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+                spawned.send_replace(Some(self.execution_id));
+                self.settled.cancelled().await;
+                cancel.cancel();
+                Err(super::super::container::ContainerError::ExecutorError(
+                    executors::executors::ExecutorError::StartCancelled,
+                )
+                .into())
+            }
+        }
+
+        let (db, _, session) = fixture().await;
+        let row = store_message(&db, session.id, "consume at spawn", QueuedMessageSource::Ui).await;
+        sqlx::query("CREATE TABLE consume_failures (id INTEGER PRIMARY KEY)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        // RAISE(FAIL) preserves the insert but aborts the first consume write.
+        sqlx::query(
+            "CREATE TRIGGER fail_first_consume BEFORE UPDATE OF state ON session_queued_messages
+             WHEN NEW.state = 'consumed' AND NOT EXISTS (SELECT 1 FROM consume_failures)
+             BEGIN
+                 INSERT INTO consume_failures VALUES (1);
+                 SELECT RAISE(FAIL, 'transient consume failure');
+             END",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let settled = CancellationToken::new();
+        let execution_id = Uuid::new_v4();
+        let (service, _) = service_with_components(
+            db.clone(),
+            report(false, Some(false), SidEvidence::Unknown),
+            Arc::new(FakeTransport),
+            Arc::new(CancelAfterSpawn {
+                settled: settled.clone(),
+                execution_id,
+                calls: AtomicUsize::new(0),
+            }),
+        );
+        let id = session.id;
+        let drain = tokio::spawn(async move { service.drain_session(id).await });
+        let consumption = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stored = SessionQueuedMessage::find_by_id(&db.pool, row.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if stored.state == QueuedMessageState::Consumed {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        settled.cancel();
+        assert!(matches!(
+            drain.await.unwrap(),
+            Err(CliCollabError::ExecutorStartupAfterSpawn { execution_id: actual, .. })
+                if actual == execution_id
+        ));
+        consumption.expect("the claim must be consumed while startup is still pending");
+        let failures: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM consume_failures")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(failures, 1);
+        assert!(
+            SessionQueuedMessage::find_active(&db.pool, id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn consume_retry_recovers_after_the_request_budget() {
+        let (db, _, session) = fixture().await;
+        let (service, _) = service_with_components(
+            db.clone(),
+            report(false, Some(false), SidEvidence::Unknown),
+            Arc::new(FakeTransport),
+            Arc::new(NeverDispatcher),
+        );
+        let row = store_message(
+            &db,
+            session.id,
+            "consume after retry",
+            QueuedMessageSource::Ui,
+        )
+        .await;
+        SessionQueuedMessage::claim_for_executor(&db.pool, row.id, &service.executor_claim_owner)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER block_consume BEFORE UPDATE OF state ON session_queued_messages
+             WHEN NEW.state = 'consumed'
+             BEGIN SELECT RAISE(ABORT, 'consume unavailable'); END",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            service.consume_executor_claim(row.id).await,
+            Err(CliCollabError::Database(_))
+        ));
+        assert_eq!(
+            SessionQueuedMessage::find_by_id(&db.pool, row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            QueuedMessageState::Pasting
+        );
+        sqlx::query("DROP TRIGGER block_consume")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stored = SessionQueuedMessage::find_by_id(&db.pool, row.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if stored.state == QueuedMessageState::Consumed {
+                    break;
+                }
+                assert_eq!(stored.state, QueuedMessageState::Pasting);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the detached task must consume the original claim");
+    }
+
+    #[tokio::test]
+    async fn cancelled_resume_holds_new_and_claimed_prompts_until_explicit_retry() {
+        struct CancelOnce {
+            calls: AtomicUsize,
+            db: DBService,
+        }
+
+        #[async_trait]
+        impl CliExecutorDispatcher for CancelOnce {
+            async fn dispatch(
+                &self,
+                session: &Session,
+                prompt: &str,
+                _: &ExecutorConfig,
+                _: Option<&RetryDispatchContext>,
+            ) -> AnyhowResult<ExecutionProcess> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(super::super::container::ContainerError::ExecutorError(
+                        executors::executors::ExecutorError::StartCancelled,
+                    )
+                    .into());
+                }
+                Ok(create_running_executor(&self.db, session.id, prompt).await)
+            }
+        }
+
+        for claimed in [false, true] {
+            let (db, _, session) = fixture().await;
+            if !claimed {
+                sqlx::query(
+                    "CREATE TRIGGER forbid_second_hold_write BEFORE UPDATE OF failure_reason \
+                     ON session_queued_messages BEGIN SELECT RAISE(ABORT, 'hold must be inserted'); END",
+                )
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            }
+            let dispatcher = Arc::new(CancelOnce {
+                calls: AtomicUsize::new(0),
+                db: db.clone(),
+            });
+            let (service, _) = service_with_components(
+                db.clone(),
+                report(false, Some(false), SidEvidence::Unknown),
+                Arc::new(FakeTransport),
+                dispatcher.clone(),
+            );
+            let config = ExecutorConfig::new(BaseCodingAgent::ClaudeCode);
+            if claimed {
+                store_message(&db, session.id, "keep the prompt", QueuedMessageSource::Ui).await;
+                assert!(!service.drain_session(session.id).await.unwrap());
+            } else {
+                assert!(matches!(
+                    service
+                        .dispatch_gate(
+                            &session,
+                            "keep the prompt".into(),
+                            config.clone(),
+                            QueuedMessageSource::Ui,
+                            false
+                        )
+                        .await
+                        .unwrap(),
+                    DispatchOutcome::Queued { .. }
+                ));
+            }
+            let held = SessionQueuedMessage::find_active(&db.pool, session.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                held.failure_reason.as_deref(),
+                Some(ABNORMAL_EXECUTOR_QUEUE_HOLD)
+            );
+            assert_eq!(held.prompt, "keep the prompt");
+            let (restarted, _) = service_with_components(
+                db.clone(),
+                report(false, Some(false), SidEvidence::Unknown),
+                Arc::new(FakeTransport),
+                dispatcher.clone(),
+            );
+            assert!(!restarted.drain_session(session.id).await.unwrap());
+            assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+            if claimed {
+                assert!(matches!(
+                    restarted
+                        .dispatch_gate(&session, held.prompt, config, QueuedMessageSource::Ui, true)
+                        .await
+                        .unwrap(),
+                    DispatchOutcome::Started { .. }
+                ));
+            } else {
+                restarted.cancel_queued(session.id).await.unwrap();
+            }
+            assert!(
+                SessionQueuedMessage::find_active(&db.pool, session.id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn orphaned_executor_claim_requeue_remains_held_from_automatic_dispatch() {
         let (db, _workspace, session) = fixture().await;
         let row = store_message(
@@ -2506,6 +3193,165 @@ mod tests {
         assert_eq!(
             transport_state.lock().unwrap().signals,
             vec![(workspace.id, sid.to_string()); RESUME_SIGNAL_ATTEMPTS as usize]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn busy_pane_keeps_waiting_while_an_archive_remains_after_a_failed_restore() {
+        let (db, workspace, session) = fixture().await;
+        let sid = "28282828-2828-4282-8282-282828282828";
+        let execution = create_running_executor(&db, session.id, "refused restore").await;
+        bind_confirmed_cli(&db, &workspace, &session, sid).await;
+        ExecutionProcess::update_completion(
+            &db.pool,
+            execution.id,
+            ExecutionProcessStatus::Failed,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        let store = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")).unwrap();
+        let project = store.path().join("projects/collab-fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        let files = [
+            (project.join(format!("{sid}.jsonl.zst")), "archive"),
+            (project.join(format!("{sid}.jsonl.zst.meta")), "record"),
+        ];
+        for (path, bytes) in &files {
+            std::fs::write(path, bytes).unwrap();
+        }
+        // SAFETY: only this test sets the variable; other tests' IDs are absent from this store.
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", store.path()) };
+        let transport_state = Arc::new(StdMutex::new(ResumeTransportState::default()));
+        let transport = Arc::new(ResumeRecordingTransport {
+            state: transport_state.clone(),
+        });
+        let (service, _) = service_with_components(
+            db,
+            report(false, Some(false), SidEvidence::Unknown),
+            transport,
+            Arc::new(NeverDispatcher),
+        );
+
+        service.drain_all().await;
+
+        assert!(transport_state.lock().unwrap().signals.is_empty());
+        for (path, bytes) in &files {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), *bytes);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn busy_codex_pane_resumes_without_reading_the_claude_store() {
+        let (db, workspace, session) = fixture().await;
+        let sid = "0190a5e0-1111-7111-8111-111111111111";
+        assert!(db::models::cli_pane_binding::is_codex_thread_id(sid));
+        let execution = create_running_executor(&db, session.id, "codex turn").await;
+        bind_confirmed_cli(&db, &workspace, &session, sid).await;
+        ExecutionProcess::update_completion(
+            &db.pool,
+            execution.id,
+            ExecutionProcessStatus::Completed,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        // A regular file where `projects` belongs makes every Claude store scan fail.
+        let store = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")).unwrap();
+        std::fs::write(store.path().join("projects"), b"not a directory").unwrap();
+        // SAFETY: a Codex pane skips the store, so another test's value cannot change the result.
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", store.path()) };
+        assert!(
+            utils::claude_transcript_restore::recovery_files_present(
+                store.path(),
+                Some(store.path()),
+                store.path(),
+                "28282828-2828-4282-8282-282828282828"
+            )
+            .is_err()
+        );
+        let transport_state = Arc::new(StdMutex::new(ResumeTransportState::default()));
+        let transport = Arc::new(ResumeRecordingTransport {
+            state: transport_state.clone(),
+        });
+        let (service, _) = service_with_components(
+            db,
+            report(false, Some(false), SidEvidence::Unknown),
+            transport,
+            Arc::new(NeverDispatcher),
+        );
+
+        service.drain_all().await;
+
+        assert_eq!(
+            transport_state.lock().unwrap().signals,
+            [(workspace.id, sid.to_string())]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn finish_hook_follow_up_takes_released_lock_on_first_attempt() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        use utils::claude_transcript_restore::ConversationLock;
+
+        let (db, _, session) = fixture().await;
+        let temp = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")).unwrap();
+        let home = temp.path().to_path_buf();
+        let projects = home.join("projects");
+        std::fs::create_dir(&projects).unwrap();
+        std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::fs::metadata(&home).unwrap().uid();
+        let sid = Uuid::new_v4().to_string();
+        let executor_lock =
+            ConversationLock::acquire(&home, Some(&home), &home, &sid, uid).unwrap();
+        let finished = create_running_executor(&db, session.id, "first turn").await;
+        let serialized = serde_json::to_string(&executor_config()).unwrap();
+        SessionQueuedMessage::store(
+            &db.pool,
+            session.id,
+            "follow-up",
+            Some(&serialized),
+            QueuedMessageSource::Ui,
+            false,
+        )
+        .await
+        .unwrap();
+        let (service, _) = service_with_components(
+            db.clone(),
+            report(false, Some(false), SidEvidence::Unknown),
+            Arc::new(FakeTransport),
+            Arc::new(LockCheckingDispatcher {
+                db: db.clone(),
+                home,
+                sid,
+                uid,
+            }),
+        );
+        // Slice 6 must release the real executor lock before this completion write.
+        drop(executor_lock);
+        ExecutionProcess::update_completion(
+            &db.pool,
+            finished.id,
+            ExecutionProcessStatus::Completed,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        assert!(
+            service
+                .on_executor_finished(session.id, ExecutionProcessStatus::Completed, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            SessionQueuedMessage::find_active(&db.pool, session.id)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -2728,6 +3574,154 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "qa-mode")))]
+    #[tokio::test]
+    async fn refused_restore_holds_follow_up_and_retry_until_explicit_dispatch() {
+        use executors::executors::ExecutorError;
+
+        struct RefusingRestore {
+            db: DBService,
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl CliExecutorDispatcher for RefusingRestore {
+            async fn dispatch(
+                &self,
+                session: &Session,
+                prompt: &str,
+                _: &ExecutorConfig,
+                _: Option<&RetryDispatchContext>,
+            ) -> AnyhowResult<ExecutionProcess> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let process = create_running_executor(&self.db, session.id, prompt).await;
+                ExecutionProcess::update_completion(
+                    &self.db.pool,
+                    process.id,
+                    db::models::execution_process::ExecutionProcessStatus::Failed,
+                    Some(1),
+                )
+                .await?;
+                Err(super::super::container::ContainerError::from(
+                    ExecutorError::ClaudeTranscriptRestore("fixture refusal".into()),
+                )
+                .into())
+            }
+
+            async fn prepare_retry(
+                &self,
+                _: &Session,
+                _: &str,
+                _: &ExecutorConfig,
+                _: &RetryDispatchContext,
+                _: CancellationToken,
+            ) -> AnyhowResult<Option<PreparedRetry>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(ExecutorError::ClaudeTranscriptRestore("fixture refusal".into()).into())
+            }
+        }
+
+        for retry in [false, true] {
+            let (db, _, session) = fixture().await;
+            let dispatcher = Arc::new(RefusingRestore {
+                db: db.clone(),
+                calls: AtomicUsize::new(0),
+            });
+            let (service, _) = service_with_components(
+                db.clone(),
+                report(false, Some(false), SidEvidence::Unknown),
+                Arc::new(FakeTransport),
+                dispatcher.clone(),
+            );
+            let config = executor_config();
+            let context = retry.then(|| RetryDispatchContext {
+                process_id: Uuid::new_v4(),
+                force_when_dirty: false,
+                perform_git_reset: true,
+                reset_to_message_id: None,
+            });
+            let json = context
+                .as_ref()
+                .map(|context| serde_json::to_string(context).unwrap());
+            SessionQueuedMessage::insert_with_context(
+                &db.pool,
+                session.id,
+                "held prompt",
+                Some(&serde_json::to_string(&config).unwrap()),
+                json.as_deref(),
+                QueuedMessageSource::Ui,
+                None,
+            )
+            .await
+            .unwrap();
+            let initial_calls = if let Some(context) = &context {
+                let before = SessionQueuedMessage::find_active(&db.pool, session.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut other_config = config.clone();
+                other_config.variant = Some("other".into());
+                let mut other_context = context.clone();
+                other_context.force_when_dirty = true;
+                for (prompt, config, context) in [
+                    ("replacement", config.clone(), context.clone()),
+                    ("held prompt", other_config, context.clone()),
+                    ("held prompt", config.clone(), other_context),
+                ] {
+                    assert!(matches!(
+                        service
+                            .dispatch_retry(
+                                &session,
+                                prompt.into(),
+                                config,
+                                QueuedMessageSource::Ui,
+                                true,
+                                context
+                            )
+                            .await,
+                        Err(CliCollabError::ClaudeTranscriptRestore(_))
+                    ));
+                    let after = SessionQueuedMessage::find_active(&db.pool, session.id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        serde_json::to_vec(&after).unwrap(),
+                        serde_json::to_vec(&before).unwrap()
+                    );
+                    assert_eq!(after.dispatch_context, before.dispatch_context);
+                }
+                3
+            } else {
+                0
+            };
+            for _ in 0..3 {
+                service.drain_all().await;
+            }
+            let held = SessionQueuedMessage::find_active(&db.pool, session.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.state, QueuedMessageState::Queued);
+            assert_eq!(held.prompt, "held prompt");
+            assert_eq!(held.dispatch_context, json);
+            assert_eq!(held.failure_reason.as_deref(), Some(RESTORE_QUEUE_HOLD));
+            assert_eq!(dispatcher.calls.load(Ordering::SeqCst), initial_calls + 1);
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM execution_processes WHERE session_id = ?")
+                    .bind(session.id)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, i64::from(!retry));
+            if let Some(context) = context {
+                assert!(matches!(
+                    service.dispatch_retry(&session, "held prompt".into(), config, QueuedMessageSource::Ui, true, context).await,
+                    Err(CliCollabError::ClaudeTranscriptRestore(reason)) if reason == "fixture refusal"
+                ));
+            }
+        }
     }
 
     #[tokio::test]

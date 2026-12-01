@@ -23,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 use workspace_utils::{
     approvals::{ApprovalStatus, QuestionStatus},
-    command_ext::GroupSpawnNoWindowExt,
     diff::create_unified_diff,
     log_msg::LogMsg,
     msg_store::MsgStore,
@@ -38,7 +37,10 @@ use self::{
 use crate::{
     approvals::ExecutorApprovalService,
     bettercoding_skill::claude_plugin_args,
-    command::{CmdOverrides, CommandBuilder, CommandParts, apply_overrides},
+    command::{
+        CmdOverrides, CommandBuilder, CommandParts, validate_claude_overrides,
+        with_parsed_overrides,
+    },
     env::ExecutionEnv,
     executors::{
         AppendPrompt, AvailabilityInfo, BaseCodingAgent, ExecutorError, SpawnedChild,
@@ -59,7 +61,7 @@ use crate::{
     },
     model_selector::PermissionPolicy,
     profile::ExecutorConfig,
-    stdout_dup::create_stdout_pipe_writer,
+    stdout_dup::allocate_stdout_pipe,
 };
 
 const SUPPRESSED_STDERR_PATTERNS: &[&str] = &[
@@ -284,6 +286,7 @@ pub struct ClaudeCode {
 
 impl ClaudeCode {
     fn build_command_builder(&self) -> Result<CommandBuilder, ExecutorError> {
+        let extra = validate_claude_overrides(&self.cmd)?;
         // If base_command_override is provided and claude_code_router is also set, log a warning
         if self.cmd.base_command_override.is_some() && self.claude_code_router.is_some() {
             tracing::warn!(
@@ -335,7 +338,7 @@ impl ClaudeCode {
             "--replay-user-messages",
         ]);
 
-        Ok(apply_overrides(builder, &self.cmd)?)
+        Ok(with_parsed_overrides(builder, &self.cmd, extra))
     }
 
     pub fn permission_mode(&self) -> PermissionMode {
@@ -470,6 +473,51 @@ mod cli_launch_tests {
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn resume_stdio_failure_returns_the_spawned_child_and_lock() {
+        use std::{
+            os::unix::fs::{DirBuilderExt, MetadataExt},
+            path::Path,
+            process::Stdio,
+        };
+
+        use workspace_utils::{
+            claude_transcript_restore::{ConversationLock, RestoreError},
+            command_ext::GroupSpawnNoWindowExt,
+        };
+
+        let fixture =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).unwrap();
+        let root = fixture.path();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("projects"))
+            .unwrap();
+        let uid = std::fs::metadata(root).unwrap().uid();
+        let sid = "11111111-1111-4111-8111-111111111111";
+        let acquire = || ConversationLock::acquire(root, Some(root), root, sid, uid);
+        let mut lock = Some(acquire().unwrap());
+        let (reader, writer) = crate::stdout_dup::allocate_stdout_pipe().unwrap();
+        let child = tokio::process::Command::new("/bin/true")
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .group_spawn_no_window()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let result = super::install_resume_stdio(child, (reader, writer), &mut lock);
+        let Err(super::ExecutorError::ClaudeStdio { error, mut child }) = result else {
+            panic!("missing stdin must return the launched child");
+        };
+        assert_eq!(error.to_string(), "missing Claude protocol pipe");
+        assert_eq!(child.child.id(), Some(pid));
+        assert!(matches!(acquire(), Err(RestoreError::Busy { .. })));
+        child.child.wait().await.unwrap();
+        drop(child);
+        assert!(acquire().is_ok());
     }
 
     #[test]
@@ -674,6 +722,586 @@ mod cli_launch_tests {
     }
 
     #[test]
+    fn headless_profiles_reject_selectors_in_either_override() {
+        use crate::{command::CommandBuildError, executors::ExecutorError};
+
+        for args in [
+            "--resume fixture",
+            "'--resume=fixture'",
+            "-r fixture",
+            "-r=fixture",
+            "-rfixture",
+            "-prfixture",
+            "--continue",
+            "--continue=true",
+            "-c",
+            "-pc",
+            "--session-id 22222222-2222-4222-8222-222222222222",
+            "--session-id=22222222-2222-4222-8222-222222222222",
+            "--from-pr 123",
+            "--from-pr=123",
+            "--teleport fixture",
+            "--teleport=fixture",
+            "'exec claude --resume fixture'",
+            "'exec claude -prfixture'",
+            "'flags=--session-id=22222222-2222-4222-8222-222222222222'",
+        ] {
+            for profile in [
+                serde_json::json!({ "base_command_override": format!("claude {args}") }),
+                serde_json::json!({ "additional_params": [args] }),
+            ] {
+                let result = claude_from(profile).build_command_builder();
+                assert!(
+                    matches!(
+                        result,
+                        Err(ExecutorError::CommandBuild(
+                            CommandBuildError::ClaudeSessionSelector(_)
+                                | CommandBuildError::OpaqueClaudeCommand
+                        ))
+                    ),
+                    "unexpected result for {args}: {result:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn headless_profiles_reject_opaque_commands() {
+        use crate::{command::CommandBuildError, executors::ExecutorError};
+
+        let assert_opaque = |profile: serde_json::Value| {
+            let result = claude_from(profile.clone()).build_command_builder();
+            assert!(
+                matches!(
+                    result,
+                    Err(ExecutorError::CommandBuild(
+                        CommandBuildError::OpaqueClaudeCommand
+                    ))
+                ),
+                "{profile}: {result:?}",
+            );
+        };
+        for shell in [
+            "/bin/sh",
+            "bash",
+            "/bin/rbash",
+            "fish",
+            "busybox sh",
+            "env bash",
+        ] {
+            for args in ["", " -c 'exec claude'"] {
+                assert_opaque(
+                    serde_json::json!({ "base_command_override": format!("{shell}{args}") }),
+                );
+            }
+        }
+        for base in [
+            "fish -lc'exec claude'",
+            "busybox sh -lc 'claude'",
+            "env /bin/busybox ash -lc 'claude'",
+            "env -i -u sh -C /work -- PATH=/bin /bin/bash -lc 'claude'",
+            "env -S 'sh -c claude'",
+            "env --sp='claude --continue --add-dir' /tmp",
+            "env --split='claude --continue' /tmp",
+        ] {
+            assert_opaque(serde_json::json!({ "base_command_override": base }));
+        }
+        assert_opaque(serde_json::json!({
+            "base_command_override": "/bin/sh",
+            "additional_params": ["-c", "'exec claude'"],
+        }));
+    }
+
+    #[test]
+    fn headless_profiles_accept_wrappers_and_option_values() {
+        for profile in [
+            serde_json::json!({
+                "base_command_override": "/fixture/claude-wrapper --verbose --model '-continue-model' --append-system-prompt 'Examples: --resume and -c'",
+            }),
+            serde_json::json!({
+                "base_command_override": "/fixture/claude-wrapper",
+                "additional_params": ["--verbose", "--model=-continue-model", "--append-system-prompt", "'-c is text'", "pre-resume-continued"],
+            }),
+        ] {
+            let result = claude_from(profile).build_command_builder();
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn headless_profiles_accept_attached_short_option_values() {
+        for args in [
+            "-n'Examples: --resume'",
+            "-pn'Examples: --resume'",
+            "-d'Examples: --resume'",
+            "-w'Examples: --resume'",
+        ] {
+            for profile in [
+                serde_json::json!({ "base_command_override": format!("claude {args}") }),
+                serde_json::json!({ "additional_params": [args] }),
+            ] {
+                let result = claude_from(profile).build_command_builder();
+                assert!(result.is_ok(), "{args}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn headless_profiles_accept_variadic_values_up_to_the_next_flag() {
+        for flag in [
+            "--add-dir",
+            "--allowedTools",
+            "--allowed-tools",
+            "--betas",
+            "--disallowedTools",
+            "--disallowed-tools",
+            "--file",
+            "--mcp-config",
+            "--tools",
+        ] {
+            for args in [
+                format!("{flag} /work/code '/work/notes (--resume)'"),
+                format!("{flag}=/work/code '/work/notes (--resume)'"),
+            ] {
+                let claude = claude_from(serde_json::json!({ "additional_params": [args] }));
+                assert!(claude.build_command_builder().is_ok(), "{args}");
+            }
+            let args = format!("{flag} /work/code '/work/notes (--resume)' --continue");
+            let claude = claude_from(serde_json::json!({ "additional_params": [args] }));
+            assert!(matches!(
+                claude.build_command_builder(),
+                Err(crate::executors::ExecutorError::CommandBuild(
+                    crate::command::CommandBuildError::ClaudeSessionSelector("--continue")
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn headless_profiles_accept_shell_names_outside_the_executable_position() {
+        for base in [
+            "/fixture/claude-wrapper",
+            "env FOO=1 claude",
+            "env -u sh claude --append-system-prompt 'Explain --resume'",
+            "env --unset=sh -C /work -- SHELL=/bin/sh claude --append-system-prompt 'Explain --resume'",
+            "claude sh --append-system-prompt 'Explain --resume'",
+        ] {
+            let claude = claude_from(serde_json::json!({ "base_command_override": base }));
+            assert!(claude.build_command_builder().is_ok(), "{base}");
+        }
+    }
+
+    #[test]
+    fn interactive_spec_keeps_resume_with_a_headless_selector_override() {
+        let claude = claude_from(serde_json::json!({ "additional_params": ["--continue"] }));
+        let spec = claude.interactive_cli_spec(Path::new("/tmp")).unwrap();
+        assert_eq!(spec.resume, CliResume::Flag("--resume".into()));
+        assert_eq!(
+            spec.continue_fallback,
+            CliContinue::Flag("--continue".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_entry_points_refuse_the_profile_before_spawn() {
+        use crate::{
+            command::CommandBuildError,
+            env::{ExecutionEnv, RepoContext},
+            executors::ExecutorError,
+        };
+
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path();
+        let claude = claude_from(serde_json::json!({
+            "base_command_override": cwd.join("unused-claude"),
+            "additional_params": ["--session-id=22222222-2222-4222-8222-222222222222"],
+        }));
+        let env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+        let assert_refused = |error| {
+            assert!(
+                matches!(
+                    error,
+                    Some(ExecutorError::CommandBuild(
+                        CommandBuildError::ClaudeSessionSelector("--session-id")
+                    ))
+                ),
+                "{error:?}"
+            );
+        };
+
+        // Both builders must refuse the profile before returning a launch recipe.
+        assert_refused(claude.build_command_builder().err());
+        assert_refused(
+            claude
+                .build_slash_commands_discovery_command_builder()
+                .err(),
+        );
+        assert_refused(claude.spawn(cwd, "fixture", &env).await.err());
+        assert_refused(claude.spawn_review(cwd, "fixture", None, &env).await.err());
+        assert_refused(
+            claude
+                .spawn_follow_up(cwd, "fixture", "fixture-id", None, &env)
+                .await
+                .err(),
+        );
+        assert_refused(
+            claude
+                .discover_agents_and_slash_commands_initial(cwd)
+                .await
+                .err(),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn corrupt_transcript_refuses_follow_up_and_review_before_launch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::env::{ExecutionEnv, RepoContext};
+
+        let fixture =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let script = cwd.join("claude");
+        std::fs::write(&script, "#!/bin/sh\n: > started\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = cwd.join("profile-config");
+        let project = config.join("projects/saved");
+        std::fs::create_dir_all(&project).unwrap();
+        for dir in [&project, &config.join("projects")] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let native = "22222222-2222-4222-8222-222222222222";
+        let archive = project.join(format!("{native}.jsonl.zst"));
+        std::fs::write(&archive, b"incomplete archive").unwrap();
+        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let claude = claude_from(serde_json::json!({
+            "base_command_override": script,
+            "env": {"CLAUDE_CONFIG_DIR": "profile-config", "HOME": cwd.join("home")},
+        }));
+        let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+        env.insert("CLAUDE_CONFIG_DIR", "other-config");
+        for review in [false, true] {
+            let result = if review {
+                claude
+                    .spawn_review(&cwd, "review", Some(native), &env)
+                    .await
+            } else {
+                claude
+                    .spawn_follow_up(&cwd, "follow-up", native, Some("reset-id"), &env)
+                    .await
+            };
+            match result {
+                Err(error) => assert!(
+                    error
+                        .to_string()
+                        .contains("incomplete transcript archive pair"),
+                    "{error}"
+                ),
+                Ok(mut spawned) => {
+                    spawned.child.wait().await.unwrap();
+                    panic!("Claude started with an incomplete archive");
+                }
+            }
+        }
+        assert!(!cwd.join("started").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn env_wrapper_selects_restore_location_or_refuses_launch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{
+            env::{ExecutionEnv, RepoContext},
+            executors::ExecutorError,
+        };
+
+        let fixture =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")).unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let script = cwd.join("claude");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let native = "22222222-2222-4222-8222-222222222222";
+        for base in ["cfg", "home/.claude", "nested/profile"] {
+            let project = cwd.join(base).join("projects/saved");
+            std::fs::create_dir_all(&project).unwrap();
+            for dir in [&project, project.parent().unwrap()] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let archive = project.join(format!("{native}.jsonl.zst"));
+            std::fs::write(&archive, b"incomplete archive").unwrap();
+            std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+        for (prefix, expected) in [
+            (
+                "CLAUDE_CONFIG_DIR=ignored CLAUDE_CONFIG_DIR=cfg",
+                "incomplete transcript archive pair",
+            ),
+            ("-u CLAUDE_CONFIG_DIR", "incomplete transcript archive pair"),
+            ("-C nested", "incomplete transcript archive pair"),
+            ("-i", "unsupported env option for Claude resume: -i"),
+        ] {
+            let claude = claude_from(serde_json::json!({
+                "base_command_override": format!("/usr/bin/env {prefix} {}", script.display()),
+                "env": {"HOME": cwd.join("home"), "CLAUDE_CONFIG_DIR": "profile"},
+            }));
+            let result = claude
+                .spawn_follow_up(&cwd, "fixture", native, None, &env)
+                .await;
+            match result {
+                Err(ExecutorError::ClaudeTranscriptRestore(reason)) => assert_eq!(reason, expected),
+                Ok(mut spawned) => {
+                    spawned.child.wait().await.unwrap();
+                    panic!("Claude started with an unchecked env wrapper");
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn relative_config_uses_same_lock_for_restore_and_retry() {
+        use workspace_utils::claude_transcript_restore::{
+            ConversationLock, LOCK_DIR, RestoreError,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        use super::{CommandParts, ExecutionEnv, prepare_claude_resume};
+
+        let root = root.path().canonicalize().unwrap();
+        let cwd = root.join("effective-cwd");
+        let worktree = root.join("worktree");
+        let config = cwd.join("config");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::create_dir_all(config.join("projects")).unwrap();
+        let native = "22222222-2222-4222-8222-222222222222";
+        let mut env = ExecutionEnv::new(crate::env::RepoContext::default(), false, String::new());
+        env.insert("CLAUDE_CONFIG_DIR", "config");
+        let command = CommandParts::new("claude".into(), vec!["--resume".into(), native.into()]);
+        let lock_path = config
+            .join("projects")
+            .join(LOCK_DIR)
+            .join(format!("{native}.lock"));
+        for worktree in [None, Some(worktree)] {
+            let retry = worktree.is_some();
+            let (lock, store) = prepare_claude_resume(&cwd, native, &env, &command, worktree)
+                .await
+                .unwrap();
+            assert_eq!(store, retry.then(|| (config.clone(), config.clone())));
+            assert!(lock.is_some());
+            assert!(lock_path.is_file());
+            assert!(matches!(
+                ConversationLock::try_acquire_for_current_user(&root, Some(&config), &cwd, native),
+                Err(RestoreError::Busy { .. })
+            ));
+            drop(lock);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn gated_restore_releases_before_launch() {
+        claude_launch_budget_fixture(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stalled_claude_launch_returns_timeout() {
+        claude_launch_budget_fixture(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn claude_launch_budget_fixture(stall: bool) {
+        use std::{
+            io::{Read, Write},
+            os::unix::{
+                fs::{MetadataExt, PermissionsExt},
+                net::UnixStream,
+            },
+        };
+
+        use crate::env::{ExecutionEnv, RepoContext};
+
+        const FIXTURE: &str = "BC_EXECUTOR_BUDGET_FIXTURE";
+        let Some(cwd) = std::env::var_os(FIXTURE).map(std::path::PathBuf::from) else {
+            let tmp = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+                .unwrap();
+            let cwd = tmp.path().canonicalize().unwrap();
+            let home = cwd.join("home");
+            let data = cwd.join("data");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::create_dir(&data).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    if stall {
+                        "executors::claude::cli_launch_tests::stalled_claude_launch_returns_timeout"
+                    } else {
+                        "executors::claude::cli_launch_tests::gated_restore_releases_before_launch"
+                    },
+                    "--nocapture",
+                ])
+                .env(FIXTURE, &cwd)
+                .env("HOME", home)
+                .env("BC_DATA_DIR", data)
+                .env("CLAUDE_CONFIG_DIR", cwd.join("config"))
+                .env(
+                    "PATH",
+                    std::env::join_paths(
+                        std::iter::once(cwd.clone())
+                            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                    )
+                    .unwrap(),
+                )
+                .env_remove("ANTHROPIC_API_KEY")
+                .env_remove("ANTHROPIC_AUTH_TOKEN")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let config = cwd.join("config");
+        let project = config.join("projects/pane");
+        std::fs::create_dir_all(&project).unwrap();
+        for dir in [&project, project.parent().unwrap()] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let native = "22222222-2222-4222-8222-222222222222";
+        let transcript = project.join(format!("{native}.jsonl"));
+        let archive = transcript.with_extension("jsonl.zst");
+        let record = transcript.with_extension("jsonl.zst.meta");
+        std::fs::write(&archive, b"fixture transcript\n").unwrap();
+        let owner = std::fs::metadata(&archive).unwrap();
+        std::fs::write(&record, format!("version=1\nnative_id={native}\nsha256=a4efb28c1727da06107bee9c9eaedbe5dd7815d34263b8659b1692246b50a9ae\nbytes=19\nuid={}\ngid={}\nmode=0600\nmtime_ns=1000000000\n", owner.uid(), owner.gid())).unwrap();
+        for path in [&archive, &record] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let gate = cwd.join("decoder-gate");
+        if stall {
+            std::fs::rename(&archive, &transcript).unwrap();
+            std::fs::remove_file(&record).unwrap();
+        } else {
+            assert!(
+                std::process::Command::new("/usr/bin/mkfifo")
+                    .arg(&gate)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let decoder = cwd.join("zstd");
+            std::fs::write(&decoder, format!("#!/bin/sh\nif [ \"$2\" = -t ]; then\n  : > '{}'\n  read release < '{}'\nelse\n  exec /bin/cat\nfi\n", cwd.join("decoder-ready").display(), gate.display())).unwrap();
+            std::fs::set_permissions(&decoder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let script = cwd.join("claude");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n[ -f '{}' ] && : > started\n",
+                transcript.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let profiles = workspace_utils::assets::profiles_path();
+        assert_eq!(profiles.parent(), Some(cwd.join("data").as_path()));
+        std::fs::write(
+            profiles,
+            serde_json::to_vec(&serde_json::json!({
+                "executors": {"CLAUDE_CODE": {"FIXTURE_BUDGET": {"CLAUDE_CODE": {
+                    "base_command_override": script,
+                    "env": {"CLAUDE_CONFIG_DIR": config, "HOME": cwd.join("home")},
+                }}}},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+        use crate::{
+            actions::{
+                ExecutorAction, ExecutorActionType,
+                coding_agent_follow_up::CodingAgentFollowUpRequest,
+            },
+            approvals::NoopExecutorApprovalService,
+            executors::{BaseCodingAgent, ExecutorError},
+            profile::ExecutorConfig,
+        };
+        let action = ExecutorAction::new(
+            ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
+                prompt: "fixture".into(),
+                session_id: native.into(),
+                reset_to_message_id: None,
+                executor_config: ExecutorConfig {
+                    variant: Some("FIXTURE_BUDGET".into()),
+                    ..ExecutorConfig::new(BaseCodingAgent::ClaudeCode)
+                },
+                working_dir: None,
+            }),
+            None,
+        );
+        let budget = std::time::Duration::from_millis(150);
+        let approvals = std::sync::Arc::new(NoopExecutorApprovalService {});
+        if stall {
+            env.stall_claude_launch = true;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                action.spawn_with_budget(&cwd, approvals, &env, budget, None, None),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(ExecutorError::LaunchTimeout)));
+            assert!(!cwd.join("started").exists());
+            return;
+        }
+        let (mut ready_r, mut ready_w) = UnixStream::pair().unwrap();
+        ready_r
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let ready = cwd.join("decoder-ready");
+        let open_gate = gate.clone();
+        let waiter = tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::OpenOptionsExt;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if ready.exists()
+                    && let Ok(file) = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(nix::libc::O_NONBLOCK)
+                        .open(&open_gate)
+                {
+                    ready_w.write_all(b"+").unwrap();
+                    return file;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "decoder never reached its FIFO"
+                );
+                std::thread::yield_now();
+            }
+        });
+        use crate::actions::Executable;
+        let launch = action.typ().spawn(&cwd, approvals, &env);
+        let release = async {
+            tokio::task::spawn_blocking(move || ready_r.read_exact(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut writer = waiter.await.unwrap();
+            assert!(!cwd.join("started").exists());
+            writer.write_all(b"go\n").unwrap();
+        };
+        let (child, ()) = tokio::join!(launch, release);
+        let mut child = child.unwrap();
+        assert!(child.child.wait().await.unwrap().success());
+        drop(child);
+        assert!(cwd.join("started").exists());
+        assert_eq!(std::fs::read(transcript).unwrap(), b"fixture transcript\n");
+    }
+
+    #[test]
     fn pinned_opus_5_5_is_offered_with_effort() {
         let models = models_from_aliases(["opus".to_string()], &default_effort_options());
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
@@ -865,8 +1493,17 @@ impl StandardCodingAgentExecutor for ClaudeCode {
     ) -> Result<SpawnedChild, ExecutorError> {
         let command_builder = self.build_command_builder()?;
         let command_parts = command_builder.build_initial()?;
-        self.spawn_internal(current_dir, prompt, command_parts, env)
-            .await
+        self.spawn_internal(
+            current_dir,
+            prompt,
+            command_parts,
+            env,
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
     }
 
     async fn spawn_follow_up(
@@ -889,6 +1526,12 @@ impl StandardCodingAgentExecutor for ClaudeCode {
         }
 
         let command_parts = command_builder.build_follow_up(&args)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.spawn_resume(current_dir, prompt, session_id, command_parts, env)
+                .await
+        }
+        #[cfg(not(target_os = "linux"))]
         self.spawn_internal(current_dir, prompt, command_parts, env)
             .await
     }
@@ -1152,47 +1795,403 @@ impl StandardCodingAgentExecutor for ClaudeCode {
     }
 }
 
+pub const RETRY_RESTORE_TIMEOUT: Duration = Duration::from_secs(60);
+const RETRY_RESET_ALLOWANCE: Duration = Duration::from_secs(120);
+const RETRY_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const RETRY_RESERVATION_TTL: Duration = Duration::from_secs(
+    RETRY_RESTORE_TIMEOUT.as_secs()
+        + RETRY_RESET_ALLOWANCE.as_secs()
+        + RETRY_LAUNCH_TIMEOUT.as_secs(),
+);
+
+#[cfg(target_os = "linux")]
+async fn prepare_claude_resume(
+    current_dir: &Path,
+    native_id: &str,
+    env: &ExecutionEnv,
+    command: &CommandParts,
+    retry_worktree: Option<PathBuf>,
+) -> Result<
+    (
+        Option<workspace_utils::claude_transcript_restore::ConversationLock>,
+        Option<(PathBuf, PathBuf)>, // a retry's configured store and its resolved path
+    ),
+    ExecutorError,
+> {
+    use workspace_utils::claude_transcript_restore::{ConversationLock, RestoreError};
+
+    let get = |key| {
+        env.get(key)
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os(key))
+    };
+    let (cwd, home, config) = command.claude_resume_location(
+        current_dir.to_owned(),
+        get("HOME"),
+        get("CLAUDE_CONFIG_DIR"),
+    )?;
+    let home = home.filter(|path| !path.is_empty());
+    let config = config.filter(|path| !path.is_empty());
+    if home.is_none() && config.is_none() {
+        return Err(ExecutorError::ClaudeTranscriptRestore(
+            "HOME is missing".into(),
+        ));
+    }
+    let native_id = native_id.to_owned();
+    let hint = env.claude_inventory_hint.clone();
+    let cancel = env.start_cancel.clone().unwrap_or_default();
+    let deadline = retry_worktree
+        .as_ref()
+        .map(|_| std::time::Instant::now() + RETRY_RESTORE_TIMEOUT);
+    let result = tokio::task::spawn_blocking(move || {
+        let cwd = std::path::absolute(cwd).map_err(|source| RestoreError::Io {
+            operation: "resolve Claude working directory",
+            source,
+        })?;
+        let home = Path::new(home.as_deref().unwrap_or_default());
+        let config = config.as_deref().map(Path::new);
+        let pinned_config = if let Some(worktree) = retry_worktree {
+            let worktree = worktree.canonicalize().map_err(|source| RestoreError::Io {
+                operation: "resolve retry worktree",
+                source,
+            })?;
+            let configured =
+                workspace_utils::claude_transcript_restore::claude_config_dir(home, config, &cwd);
+            if !configured.is_absolute() {
+                return Err(RestoreError::Refused(
+                    "Claude config directory must resolve to an absolute path",
+                ));
+            }
+            let pinned = resolve_retry_store(&configured, &worktree, &mut 0)?;
+            resolve_retry_store(&pinned.join("projects"), &worktree, &mut 0)?;
+            Some((configured, pinned))
+        } else {
+            None
+        };
+        let lock = match ConversationLock::acquire(
+            home,
+            pinned_config
+                .as_ref()
+                .map(|(_, pinned)| pinned.as_path())
+                .or(config),
+            &cwd,
+            &native_id,
+            unsafe { nix::libc::geteuid() },
+        ) {
+            Ok(lock) => lock,
+            Err(RestoreError::NoStore) if hint.is_none() => return Ok((None, pinned_config)),
+            Err(error) => return Err(error),
+        };
+        lock.prepare_with_decoder(
+            hint.as_deref(),
+            || {
+                workspace_utils::shell::resolve_executable_path_blocking("zstd")
+                    .filter(|path| path.is_absolute())
+                    .unwrap_or_default()
+            },
+            &cancel,
+            deadline,
+        )?;
+        Ok((Some(lock), pinned_config))
+    })
+    .await
+    .map_err(|error| ExecutorError::ClaudeTranscriptRestore(error.to_string()))?;
+    result.map_err(|error| match error {
+        RestoreError::Cancelled => ExecutorError::StartCancelled,
+        error @ RestoreError::Busy { .. } => ExecutorError::ClaudeTranscriptBusy(error.to_string()),
+        error => ExecutorError::ClaudeTranscriptRestore(error.to_string()),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn install_resume_stdio(
+    mut child: command_group::AsyncGroupChild,
+    (reader, writer): (tokio::process::ChildStdout, tokio::fs::File),
+    claude_lock: &mut Option<workspace_utils::claude_transcript_restore::ConversationLock>,
+) -> Result<
+    (
+        command_group::AsyncGroupChild,
+        tokio::process::ChildStdout,
+        tokio::process::ChildStdin,
+        tokio::fs::File,
+    ),
+    ExecutorError,
+> {
+    let stdio = child.inner();
+    let stdout = stdio.stdout.replace(reader);
+    let stdin = stdio.stdin.take();
+    match stdout.zip(stdin) {
+        Some((stdout, stdin)) => Ok((child, stdout, stdin, writer)),
+        None => {
+            let mut spawned = SpawnedChild::from(child);
+            spawned.claude_lock = claude_lock.take();
+            Err(ExecutorError::ClaudeStdio {
+                child: Box::new(spawned),
+                error: std::io::Error::other("missing Claude protocol pipe"),
+            })
+        }
+    }
+}
+
+// Inspect each symlink hop, including paths that leave the worktree again.
+#[cfg(target_os = "linux")]
+fn resolve_retry_store(
+    path: &Path,
+    worktree: &Path,
+    links: &mut u32,
+) -> Result<PathBuf, workspace_utils::claude_transcript_restore::RestoreError> {
+    use std::path::Component;
+
+    use workspace_utils::claude_transcript_restore::RestoreError;
+
+    let mut resolved = PathBuf::from("/");
+    for part in path.components() {
+        match part {
+            Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if resolved.starts_with(worktree) {
+                    return Err(RestoreError::Refused(
+                        "Claude store path crosses the worktree",
+                    ));
+                }
+                let metadata =
+                    std::fs::symlink_metadata(&resolved).map_err(|source| RestoreError::Io {
+                        operation: "inspect retry Claude store path",
+                        source,
+                    })?;
+                if metadata.is_symlink() {
+                    *links += 1;
+                    if *links > 40 {
+                        return Err(RestoreError::Refused("too many Claude store symlinks"));
+                    }
+                    let target =
+                        std::fs::read_link(&resolved).map_err(|source| RestoreError::Io {
+                            operation: "read retry Claude store symlink",
+                            source,
+                        })?;
+                    resolved.pop();
+                    resolved = resolve_retry_store(&resolved.join(target), worktree, links)?;
+                } else if !metadata.is_dir() {
+                    return Err(RestoreError::Refused(
+                        "Claude store path must name a directory",
+                    ));
+                }
+            }
+            Component::Prefix(_) => unreachable!("Linux paths have no prefix"),
+        }
+    }
+    Ok(resolved)
+}
+
 impl ClaudeCode {
+    /// Prepare the exact command and carry any transcript guard into launch.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::type_complexity)]
+    pub async fn prepare_retry_launch(
+        mut self,
+        current_dir: PathBuf,
+        action: crate::actions::ExecutorActionType,
+        mut env: ExecutionEnv,
+        inventory_hint: Option<PathBuf>,
+        cancel: CancellationToken,
+    ) -> Result<
+        impl FnOnce(
+            Arc<dyn ExecutorApprovalService>,
+            CancellationToken,
+            Option<(uuid::Uuid, tokio::sync::watch::Sender<Option<uuid::Uuid>>)>,
+            chrono::DateTime<chrono::Utc>,
+        ) -> futures::future::BoxFuture<'static, Result<SpawnedChild, ExecutorError>>
+        + Send,
+        ExecutorError,
+    > {
+        use crate::actions::ExecutorActionType;
+
+        let (cwd, prompt, config, resume) = match action {
+            ExecutorActionType::CodingAgentInitialRequest(request) => (
+                request.effective_dir(&current_dir),
+                request.prompt,
+                request.executor_config,
+                None,
+            ),
+            ExecutorActionType::CodingAgentFollowUpRequest(request) => (
+                request.effective_dir(&current_dir),
+                request.prompt,
+                request.executor_config,
+                Some((request.session_id, request.reset_to_message_id)),
+            ),
+            _ => unreachable!("Claude retry requires a coding-agent request"),
+        };
+        if config.has_overrides() {
+            self.apply_overrides(&config);
+        }
+        env = env.with_profile(&self.cmd);
+        env.start_cancel = Some(cancel);
+        env.check_start_cancel()?;
+        let builder = self.build_command_builder()?;
+        let mut store_check = None;
+        let (command, lock) = if let Some((native_id, message_id)) = resume {
+            let mut args = vec!["--resume".to_owned(), native_id.clone()];
+            if let Some(message_id) = message_id {
+                args.extend(["--resume-session-at".to_owned(), message_id]);
+            }
+            let command = builder.build_follow_up(&args)?;
+            env.claude_inventory_hint = inventory_hint;
+            let (lock, store) =
+                prepare_claude_resume(&cwd, &native_id, &env, &command, Some(current_dir)).await?;
+            let (Some(lock), Some(store)) = (lock, store) else {
+                return Err(ExecutorError::ClaudeTranscriptRestore(
+                    "Claude projects directory is missing".into(),
+                ));
+            };
+            store_check = Some(store);
+            env.claude_resume_budget = Some(RETRY_LAUNCH_TIMEOUT);
+            (command, Some(lock))
+        } else {
+            (builder.build_initial()?, None)
+        };
+        // The launch environment already contains the profile; CLAUDE_CONFIG_DIR stays as given.
+        self.cmd.env = None;
+        Ok(
+            move |approvals,
+                  cancel,
+                  notice,
+                  expires_at|
+                  -> futures::future::BoxFuture<'static, _> {
+                self.use_approvals(approvals);
+                env.start_cancel = Some(cancel);
+                if let Some((id, notice)) = notice {
+                    env.set_spawn_notice(id, notice);
+                }
+                Box::pin(async move {
+                    // Claude resolves the store again at launch; refuse if it moved after the restore.
+                    if let Some((configured, pinned)) = store_check
+                        && tokio::fs::canonicalize(&configured).await.ok() != Some(pinned)
+                    {
+                        return Err(ExecutorError::ClaudeTranscriptRestore(
+                            "the Claude store moved after the transcript restore".into(),
+                        ));
+                    }
+                    let resume = lock.is_some();
+                    let launch =
+                        self.spawn_internal(&cwd, &prompt, command, &env, lock, Some(expires_at));
+                    if resume {
+                        launch.await
+                    } else {
+                        tokio::time::timeout(RETRY_LAUNCH_TIMEOUT, launch)
+                            .await
+                            .map_err(|_| ExecutorError::LaunchTimeout)?
+                    }
+                })
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn spawn_resume(
+        &self,
+        current_dir: &Path,
+        prompt: &str,
+        session_id: &str,
+        command_parts: CommandParts,
+        env: &ExecutionEnv,
+    ) -> Result<SpawnedChild, ExecutorError> {
+        let profile_env = env.clone().with_profile(&self.cmd);
+        let (lock, _) =
+            prepare_claude_resume(current_dir, session_id, &profile_env, &command_parts, None)
+                .await?;
+        let mut launch_env = env.clone();
+        launch_env.claude_resume_budget =
+            Some(env.claude_resume_budget.unwrap_or(Duration::from_secs(30)));
+        self.spawn_internal(current_dir, prompt, command_parts, &launch_env, lock, None)
+            .await
+    }
+
     async fn spawn_internal(
         &self,
         current_dir: &Path,
         prompt: &str,
         command_parts: CommandParts,
         env: &ExecutionEnv,
+        #[cfg(target_os = "linux")] mut claude_lock: Option<
+            workspace_utils::claude_transcript_restore::ConversationLock,
+        >,
+        #[cfg(target_os = "linux")] retry_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<SpawnedChild, ExecutorError> {
-        let (program_path, args) = command_parts.into_resolved().await?;
+        let launch = async {
+            #[cfg(all(test, target_os = "linux"))]
+            if env.stall_claude_launch {
+                std::future::pending::<()>().await;
+            }
+            let (program_path, args) = command_parts.into_resolved().await?;
+            let mut command = Command::new(program_path);
+            command
+                .kill_on_drop(true)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .current_dir(current_dir)
+                .env("NPM_CONFIG_LOGLEVEL", "error")
+                .args(&args);
+            env.clone()
+                .with_profile(&self.cmd)
+                .apply_to_command(&mut command);
+            if self.disable_api_key.unwrap_or(false) {
+                command.env_remove("ANTHROPIC_API_KEY");
+                tracing::info!("ANTHROPIC_API_KEY removed from environment");
+            }
+            #[cfg(target_os = "linux")]
+            if retry_expires_at.is_some_and(|expires_at| chrono::Utc::now() >= expires_at) {
+                return Err(ExecutorError::LaunchTimeout);
+            }
+            env.spawn_group(&mut command)
+        };
+        #[cfg(target_os = "linux")]
+        let (mut child, pipe) = if let Some(budget) = env.claude_resume_budget {
+            tokio::time::timeout(budget, async {
+                let pipe = allocate_stdout_pipe()?;
+                Ok::<_, ExecutorError>((launch.await?, Some(pipe)))
+            })
+            .await
+            .map_err(|_| ExecutorError::LaunchTimeout)??
+        } else {
+            (launch.await?, None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut child = launch.await?;
         let combined_prompt = self.append_prompt.combine_prompt(prompt);
-
-        let mut command = Command::new(program_path);
-        command
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .current_dir(current_dir)
-            .env("NPM_CONFIG_LOGLEVEL", "error")
-            .args(&args);
-
-        env.clone()
-            .with_profile(&self.cmd)
-            .apply_to_command(&mut command);
-
-        // Remove ANTHROPIC_API_KEY if disable_api_key is enabled
-        if self.disable_api_key.unwrap_or(false) {
-            command.env_remove("ANTHROPIC_API_KEY");
-            tracing::info!("ANTHROPIC_API_KEY removed from environment");
-        }
-
-        let mut child = command.group_spawn_no_window()?;
-        let child_stdout = child.inner().stdout.take().ok_or_else(|| {
-            ExecutorError::Io(std::io::Error::other("Claude Code missing stdout"))
-        })?;
-        let child_stdin =
-            child.inner().stdin.take().ok_or_else(|| {
+        fn configure_stdio(
+            child: &mut command_group::AsyncGroupChild,
+        ) -> Result<
+            (
+                tokio::process::ChildStdout,
+                tokio::process::ChildStdin,
+                tokio::fs::File,
+            ),
+            ExecutorError,
+        > {
+            let child_stdout = child.inner().stdout.take().ok_or_else(|| {
+                ExecutorError::Io(std::io::Error::other("Claude Code missing stdout"))
+            })?;
+            let child_stdin = child.inner().stdin.take().ok_or_else(|| {
                 ExecutorError::Io(std::io::Error::other("Claude Code missing stdin"))
             })?;
-
-        let new_stdout = create_stdout_pipe_writer(&mut child)?;
+            let (reader, new_stdout) = allocate_stdout_pipe()?;
+            child.inner().stdout = Some(reader);
+            Ok((child_stdout, child_stdin, new_stdout))
+        }
+        #[cfg(target_os = "linux")]
+        let (child, child_stdout, child_stdin, new_stdout) = if let Some((reader, writer)) = pipe {
+            install_resume_stdio(child, (reader, writer), &mut claude_lock)?
+        } else {
+            let (stdout, stdin, writer) = configure_stdio(&mut child)?;
+            (child, stdout, stdin, writer)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (child_stdout, child_stdin, new_stdout) = configure_stdio(&mut child)?;
         let permission_mode = self.permission_mode();
         let hooks = self.get_hooks(env.commit_reminder);
 
@@ -1205,6 +2204,7 @@ impl ClaudeCode {
         let repo_context = env.repo_context.clone();
         let commit_reminder_prompt = env.commit_reminder_prompt.clone();
         let cancel_for_task = cancel.clone();
+        let start_cancel = env.start_cancel.clone();
         tokio::spawn(async move {
             let log_writer = LogWriter::new(new_stdout);
             let client = ClaudeAgentClient::new(
@@ -1231,7 +2231,10 @@ impl ClaudeCode {
             }
 
             // Send user message
-            if let Err(e) = protocol_peer.send_user_message(prompt_clone).await {
+            if let Err(e) = protocol_peer
+                .send_user_message(prompt_clone, start_cancel.as_ref())
+                .await
+            {
                 tracing::error!("Failed to send prompt: {e}");
                 let _ = log_writer
                     .log_raw(&format!("Error: Failed to send prompt - {e}"))
@@ -1241,6 +2244,8 @@ impl ClaudeCode {
 
         Ok(SpawnedChild {
             child,
+            #[cfg(target_os = "linux")]
+            claude_lock,
             exit_signal: None,
             cancel: Some(cancel),
         })

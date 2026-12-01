@@ -156,6 +156,7 @@ impl AppServerClient {
         thread_id: String,
         input: Vec<UserInput>,
         collaboration_mode: Option<CollaborationMode>,
+        start_cancel: &CancellationToken,
     ) -> Result<TurnStartResponse, ExecutorError> {
         let request = ClientRequest::TurnStart {
             request_id: self.next_request_id(),
@@ -166,7 +167,8 @@ impl AppServerClient {
                 ..Default::default()
             },
         };
-        self.send_request(request, "turn/start").await
+        self.send_request_checked(request, "turn/start", Some(start_cancel))
+            .await
     }
 
     fn collaboration_mode(&self, mode: ModeKind) -> Result<CollaborationMode, ExecutorError> {
@@ -208,6 +210,7 @@ impl AppServerClient {
         &self,
         thread_id: String,
         target: ReviewTarget,
+        start_cancel: &CancellationToken,
     ) -> Result<ReviewStartResponse, ExecutorError> {
         let request = ClientRequest::ReviewStart {
             request_id: self.next_request_id(),
@@ -217,7 +220,8 @@ impl AppServerClient {
                 delivery: None,
             },
         };
-        self.send_request(request, "reviewStart").await
+        self.send_request_checked(request, "reviewStart", Some(start_cancel))
+            .await
     }
 
     pub async fn list_mcp_server_status(
@@ -238,12 +242,14 @@ impl AppServerClient {
     pub async fn thread_compact_start(
         &self,
         thread_id: String,
+        start_cancel: Option<&CancellationToken>,
     ) -> Result<ThreadCompactStartResponse, ExecutorError> {
         let request = ClientRequest::ThreadCompactStart {
             request_id: self.next_request_id(),
             params: ThreadCompactStartParams { thread_id },
         };
-        self.send_request(request, "thread/compact/start").await
+        self.send_request_checked(request, "thread/compact/start", start_cancel)
+            .await
     }
 
     pub async fn thread_read(
@@ -665,9 +671,27 @@ impl AppServerClient {
     where
         R: DeserializeOwned + std::fmt::Debug,
     {
+        self.send_request_checked(request, label, None).await
+    }
+
+    async fn send_request_checked<R>(
+        &self,
+        request: ClientRequest,
+        label: &str,
+        start_cancel: Option<&CancellationToken>,
+    ) -> Result<R, ExecutorError>
+    where
+        R: DeserializeOwned + std::fmt::Debug,
+    {
         let request_id = request_id(&request);
         self.rpc()
-            .request(request_id, &request, label, self.cancel.clone())
+            .request(
+                request_id,
+                &request,
+                label,
+                self.cancel.clone(),
+                start_cancel,
+            )
             .await
     }
 
@@ -796,6 +820,7 @@ impl AppServerClient {
                     &request,
                     "turn/start",
                     cancel,
+                    None,
                 )
                 .await
             {

@@ -17,7 +17,7 @@ use workspace_utils::command_ext::GroupSpawnNoWindowExt;
 use super::{ClaudeCode, ClaudeJson, ClaudePlugin, base_command};
 use crate::{
     bettercoding_skill::claude_plugin_args,
-    command::{CommandBuilder, apply_overrides},
+    command::{CommandBuilder, validate_claude_overrides, with_parsed_overrides},
     env::{ExecutionEnv, RepoContext},
     executors::{ExecutorError, SlashCommandDescription},
     model_selector::AgentInfo,
@@ -192,9 +192,10 @@ impl ClaudeCode {
         }).clone()
     }
 
-    fn build_slash_commands_discovery_command_builder(
+    pub(super) fn build_slash_commands_discovery_command_builder(
         &self,
     ) -> Result<CommandBuilder, ExecutorError> {
+        let extra = validate_claude_overrides(&self.cmd)?;
         let mut builder =
             CommandBuilder::new(base_command(self.claude_code_router.unwrap_or(false)))
                 .params(["-p"])
@@ -212,7 +213,7 @@ impl ClaudeCode {
             "/",
         ]);
 
-        Ok(apply_overrides(builder, &self.cmd)?)
+        Ok(with_parsed_overrides(builder, &self.cmd, extra))
     }
 
     async fn discover_available_command_and_plugins(

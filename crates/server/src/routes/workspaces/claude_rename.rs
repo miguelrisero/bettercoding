@@ -120,15 +120,22 @@ async fn propagate_rename(pool: &SqlitePool, workspace_id: Uuid, name: &str) -> 
         return Ok(());
     }
 
-    let Some(transcript_path) = find_transcript_path(&claude_session_id) else {
-        return Ok(()); // no transcript on disk (headless-only or pruned)
-    };
-    if !transcript_path.is_file() {
-        return Ok(()); // gone or never written: sidecar dir would be orphaned
+    #[cfg(target_os = "linux")]
+    if let Err(error) = write_linux_rename_files(pool, &session, &claude_session_id, name).await {
+        tracing::warn!(%workspace_id, %error, "Claude title file update failed");
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Some(transcript_path) = find_transcript_path(&claude_session_id) else {
+            return Ok(()); // no transcript on disk (headless-only or pruned)
+        };
+        if !transcript_path.is_file() {
+            return Ok(()); // gone or never written: sidecar dir would be orphaned
+        }
 
-    write_sidecar(&transcript_path, &claude_session_id, name)?;
-    append_transcript_record(&transcript_path, &claude_session_id, name)?;
+        write_sidecar(&transcript_path, &claude_session_id, name)?;
+        append_transcript_record(&transcript_path, &claude_session_id, name)?;
+    }
 
     // Keystrokes go only to a pane that is demonstrably running claude: a
     // workspace whose live agent is codex (but that has an older claude
@@ -160,8 +167,131 @@ fn is_valid_claude_session_id(claude_session_id: &str) -> bool {
     Uuid::parse_str(claude_session_id).is_ok()
 }
 
+#[cfg(target_os = "linux")]
+async fn write_linux_rename_files(
+    pool: &SqlitePool,
+    session: &Session,
+    native_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    use db::models::workspace::Workspace;
+
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    let cwd = Workspace::find_by_id(pool, session.workspace_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|workspace| workspace.container_ref)
+        .and_then(|root| session.effective_working_dir(Path::new(&root)))
+        .filter(|path| path.is_absolute());
+    let override_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|path| !path.is_empty());
+    write_linux_title(
+        &home,
+        cwd.as_deref(),
+        override_dir.as_deref().map(Path::new),
+        native_id,
+        name,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_title(
+    home: &Path,
+    cwd: Option<&Path>,
+    override_dir: Option<&Path>,
+    native_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    use utils::claude_transcript_restore::{ConversationLock, RestoreError, claude_config_dir};
+
+    if cwd.is_none() && override_dir.is_some_and(Path::is_relative) {
+        return Ok(());
+    }
+    let cwd = cwd.unwrap_or(Path::new("/"));
+    let config = claude_config_dir(home, override_dir, cwd);
+    let Some(transcript) = find_linux_title_location(
+        &config,
+        native_id,
+        #[cfg(test)]
+        |_| {},
+    )?
+    else {
+        return Ok(());
+    };
+    if let Err(error) = write_sidecar(&transcript, native_id, name) {
+        tracing::warn!(%native_id, %error, "Claude title sidecar write skipped");
+    }
+
+    match ConversationLock::try_acquire_for_current_user(home, Some(&config), cwd, native_id) {
+        Ok(lock) => {
+            let append = || -> Result<(), String> {
+                if let Some(file) = lock
+                    .open_for_append(Some(&transcript))
+                    .map_err(|e| e.to_string())?
+                {
+                    write_transcript_record(file, native_id, name)?;
+                }
+                Ok(())
+            };
+            if let Err(error) = append() {
+                tracing::warn!(%native_id, %error, "Claude title transcript append skipped");
+            }
+        }
+        Err(RestoreError::Busy { .. }) => {
+            tracing::debug!(%native_id, "Claude title transcript lock is busy; append skipped");
+        }
+        Err(error) => {
+            tracing::warn!(%native_id, %error, "Claude title transcript append skipped");
+        }
+    }
+    Ok(())
+}
+
+/// Find the sidecar location even when another process owns the lock or the transcript is archived.
+#[cfg(target_os = "linux")]
+fn find_linux_title_location(
+    config: &Path,
+    native_id: &str,
+    #[cfg(test)] mut after_transcript_miss: impl FnMut(&Path),
+) -> Result<Option<PathBuf>, String> {
+    let projects = match config.join("projects").canonicalize() {
+        Ok(projects) => projects,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut found = None;
+    for entry in std::fs::read_dir(projects)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        if entry.file_name() == utils::claude_transcript_restore::LOCK_DIR
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let transcript = entry.path().join(format!("{native_id}.jsonl"));
+        let is_file =
+            |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|info| info.is_file());
+        if !is_file(&transcript) {
+            #[cfg(test)]
+            after_transcript_miss(&transcript);
+            // Restore publishes the transcript before removing the archive.
+            if !is_file(&transcript.with_extension("jsonl.zst")) && !is_file(&transcript) {
+                continue;
+            }
+        }
+        if found.is_some() {
+            return Err("conversation UUID appears in multiple project directories".into());
+        }
+        found = Some(transcript);
+    }
+    Ok(found)
+}
+
 /// Locate `<projects-dir>/<project-key>/<sid>.jsonl` for a claude session id.
 /// The projects root mirrors the transcript ingest service's derivation.
+#[cfg(not(target_os = "linux"))]
 fn find_transcript_path(claude_session_id: &str) -> Option<PathBuf> {
     let projects_dir = dirs::home_dir()?.join(".claude").join("projects");
     // `flatten` twice: one unreadable directory entry must skip that entry,
@@ -176,11 +306,19 @@ fn find_transcript_path(claude_session_id: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn write_sidecar(transcript_path: &Path, native_id: &str, name: &str) -> Result<(), String> {
+    let payload = serde_json::json!({ "customTitle": name }).to_string();
+    utils::claude_transcript_restore::write_title_sidecar(transcript_path, payload.as_bytes())
+        .map_err(|error| format!("write sidecar for {native_id}: {error}"))
+}
+
 /// Write `{"customTitle":"<name>"}` next to the transcript, atomically
 /// (temp file + rename) so a concurrent claude read never sees a torn file.
 /// Overwriting is the intended operation: the sidecar holds only the title.
 /// Dir and file are created 0700/0600 to match the project's private-file
 /// convention (`write_private_file` in local-deployment pty).
+#[cfg(not(target_os = "linux"))]
 fn write_sidecar(
     transcript_path: &Path,
     claude_session_id: &str,
@@ -208,37 +346,49 @@ fn write_sidecar(
     std::fs::create_dir_all(dir).map_err(|e| format!("create sidecar dir: {e}"))?;
 
     let payload = serde_json::json!({ "customTitle": name });
-    // Pid-suffixed so two racing propagations (a rapid double-rename) cannot
-    // interleave on one temp file.
     let temp_path =
-        sidecar_path.with_file_name(format!("custom-title.json.{}.tmp", std::process::id()));
+        sidecar_path.with_file_name(format!("custom-title.json.{}.tmp", Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp_path)
-            .map_err(|e| format!("write sidecar temp for {claude_session_id}: {e}"))?;
+    options.mode(0o600);
+    let mut file = options
+        .open(&temp_path)
+        .map_err(|e| format!("create sidecar temp for {claude_session_id}: {e}"))?;
+    let result = (|| {
+        #[cfg(unix)]
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("set sidecar temp mode: {e}"))?;
         file.write_all(payload.to_string().as_bytes())
             .map_err(|e| format!("write sidecar temp for {claude_session_id}: {e}"))?;
+        drop(file);
+        std::fs::rename(&temp_path, &sidecar_path)
+            .map_err(|e| format!("rename sidecar into place for {claude_session_id}: {e}"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
     }
-    #[cfg(not(unix))]
-    std::fs::write(&temp_path, payload.to_string())
-        .map_err(|e| format!("write sidecar temp for {claude_session_id}: {e}"))?;
-    std::fs::rename(&temp_path, &sidecar_path)
-        .map_err(|e| format!("rename sidecar into place for {claude_session_id}: {e}"))?;
-    Ok(())
+    result
 }
 
 /// Append the transcript record claude re-reads to learn the new title.
 /// Append-only, one line, never opened for writing elsewhere: the ingest
 /// tailer classifies the `custom-title` kind as bookkeeping (ignorable).
+#[cfg(not(target_os = "linux"))]
 fn append_transcript_record(
     transcript_path: &Path,
+    claude_session_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(transcript_path)
+        .map_err(|e| format!("open transcript for append: {e}"))?;
+    write_transcript_record(file, claude_session_id, name)
+}
+
+fn write_transcript_record(
+    mut file: std::fs::File,
     claude_session_id: &str,
     name: &str,
 ) -> Result<(), String> {
@@ -248,16 +398,74 @@ fn append_transcript_record(
         "customTitle": name,
         "sessionId": claude_session_id,
     });
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(transcript_path)
-        .map_err(|e| format!("open transcript for append: {e}"))?;
     writeln!(file, "{record}").map_err(|e| format!("append custom-title record: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relative_config_rename_uses_restore_lock() {
+        use utils::claude_transcript_restore::{ConversationLock, LOCK_DIR};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let config = Path::new("config");
+        let projects = cwd.join(config).join("projects");
+        let project = projects.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let native = Uuid::new_v4().to_string();
+        let transcript = project.join(format!("{native}.jsonl"));
+        std::fs::write(&transcript, b"fixture\n").unwrap();
+        let lock =
+            ConversationLock::try_acquire_for_current_user(&cwd, Some(config), &cwd, &native)
+                .unwrap();
+        assert!(
+            projects
+                .join(LOCK_DIR)
+                .join(format!("{native}.lock"))
+                .is_file()
+        );
+        write_linux_title(&cwd, Some(&cwd), Some(config), &native, "fixture title").unwrap();
+        assert_eq!(std::fs::read(&transcript).unwrap(), b"fixture\n");
+        assert!(custom_title_sidecar_path(&transcript).unwrap().is_file());
+        drop(lock);
+        write_linux_title(&cwd, Some(&cwd), Some(config), &native, "fixture title").unwrap();
+        assert!(
+            std::fs::read_to_string(&transcript)
+                .unwrap()
+                .contains("\"type\":\"custom-title\"")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn title_lookup_rechecks_transcript_after_archive_disappears() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects/project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let native_id = Uuid::new_v4().to_string();
+        let transcript = project.join(format!("{native_id}.jsonl"));
+        let archive = transcript.with_extension("jsonl.zst");
+        std::fs::write(&archive, b"fixture archive").unwrap();
+        let found = find_linux_title_location(dir.path(), &native_id, |candidate| {
+            assert!(!candidate.exists());
+            std::fs::write(candidate, b"restored transcript\n").unwrap();
+            std::fs::remove_file(&archive).unwrap();
+        })
+        .unwrap();
+        assert_eq!(found, Some(transcript.canonicalize().unwrap()));
+        write_sidecar(&found.unwrap(), &native_id, "restored title").unwrap();
+        assert_eq!(
+            std::fs::read(custom_title_sidecar_path(&transcript).unwrap()).unwrap(),
+            br#"{"customTitle":"restored title"}"#
+        );
+    }
 
     #[test]
     fn sidecar_path_derivation() {
@@ -363,6 +571,15 @@ mod tests {
         assert_eq!(value["customTitle"], "new name");
         assert_eq!(raw, "{\"customTitle\":\"new name\"}");
 
+        #[cfg(target_os = "linux")]
+        {
+            let file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            write_transcript_record(file, "sess", "new name").unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
         append_transcript_record(&transcript, "sess", "new name").unwrap();
         let transcript_text = std::fs::read_to_string(&transcript).unwrap();
         let lines: Vec<&str> = transcript_text.lines().collect();

@@ -77,6 +77,7 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
         std::env::set_var("HOME", root.join("home"));
         std::env::set_var("TMPDIR", root.join("tmp"));
         std::env::set_var("SHELL", "/bin/sh");
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
         std::env::set_var("ENABLE_CLI_HANDOVER", "1");
         std::env::remove_var("DISABLE_CLI_COLLAB_ROUTING");
         std::env::remove_var("DISABLE_CLI_TRANSCRIPT_INGEST");
@@ -115,6 +116,8 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
         "late_fallback_receipt",
         "delayed_fallback_failure",
         "fallback_failure",
+        "archived_fallback",
+        "archived_relaunch",
     ] {
         fs::write(&fake, &original_fake).unwrap();
         let workspace = Workspace::create(
@@ -318,6 +321,62 @@ async fn durable_handover_success_retries_crash_deadline_restart_and_binding_fen
                     .unwrap()
                     .is_none()
             );
+            continue;
+        }
+        if matches!(scenario, "archived_fallback" | "archived_relaunch") {
+            if scenario == "archived_relaunch" {
+                // A crash after the fallback intent leaves a relaunch for the next rollback.
+                sqlx::query("UPDATE session_handovers SET rollback_started = 1, fallback_started_at = ? WHERE operation_id = ?").bind(Utc::now()).bind(operation_id).execute(pool).await.unwrap();
+            }
+            let intent = db::models::session_handover::SessionHandover::find(pool, operation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .fallback_started_at;
+            let project = root.join("home/.claude/projects").join(scenario);
+            fs::create_dir_all(&project).unwrap();
+            let files = [
+                (project.join(format!("{native}.jsonl.zst")), "archive"),
+                (project.join(format!("{native}.jsonl.zst.meta")), "record"),
+            ];
+            for (path, bytes) in &files {
+                fs::write(path, bytes).unwrap();
+            }
+            let successor = || {
+                (
+                    fs::read_to_string(cwd.join("args")).unwrap(),
+                    fs::read_to_string(cwd.join("agent-pid")).unwrap(),
+                )
+            };
+            let started = successor();
+            // The second pass shows the refused rollback stays failed and never respawns.
+            for _ in 0..2 {
+                server::routes::session_handover::reconcile(
+                    &deployment,
+                    Utc::now() + Duration::hours(1),
+                )
+                .await
+                .unwrap();
+                let saved = db::models::session_handover::SessionHandover::find(pool, operation_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.phase, "failed");
+                assert!(
+                    saved
+                        .failure
+                        .as_deref()
+                        .is_some_and(|failure| failure.contains("archived transcript")),
+                    "{:?}",
+                    saved.failure
+                );
+                assert_eq!(saved.fallback_started_at, intent);
+                assert_eq!(successor(), started);
+            }
+            for (path, bytes) in &files {
+                assert_eq!(fs::read_to_string(path).unwrap(), *bytes);
+            }
+            assert!(!project.join(format!("{native}.jsonl")).exists());
             continue;
         }
         let mut newer_id = None;

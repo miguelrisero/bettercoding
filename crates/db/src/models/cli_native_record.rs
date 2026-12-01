@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
@@ -90,6 +91,18 @@ pub struct NativeImportContext {
     /// foreign writer. A Codex thread is imported in full when a pane first
     /// links it, and its earlier turns say nothing about who writes now.
     pub foreign_since: Option<DateTime<Utc>>,
+    /// Verification applies only during a Claude replacement import.
+    pub replay_prefix: Option<VerifiedReplayPrefix>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifiedReplayPrefix {
+    /// Number of records in the generation being replaced.
+    pub old_record_count: i64,
+    /// Exclusive end of the exact record matches.
+    pub exact_end: i64,
+    /// Exclusive end of the matches that exclude record identity fields.
+    pub prompt_end: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -377,7 +390,16 @@ impl CliNativeRecord {
         let mut result = ImportBatchResult::default();
 
         for record in records {
-            let linked_to_execution = if let Some(native_uuid) = record.uuid.as_deref() {
+            let prior_position = context
+                .replay_prefix
+                .filter(|prefix| record.line_seq < prefix.old_record_count);
+            let exact_replay =
+                prior_position.is_some_and(|prefix| record.line_seq < prefix.exact_end);
+            let can_match_prompt =
+                prior_position.is_none_or(|prefix| record.line_seq < prefix.prompt_end);
+            let linked_to_execution = if (prior_position.is_none() || exact_replay)
+                && let Some(native_uuid) = record.uuid.as_deref()
+            {
                 sqlx::query_scalar!(
                     r#"SELECT EXISTS(
                            SELECT 1 FROM execution_native_links
@@ -391,7 +413,8 @@ impl CliNativeRecord {
                 false
             };
 
-            let bound_turn_id = if record.kind == "user" && !linked_to_execution {
+            let bound_turn_id = if can_match_prompt && record.kind == "user" && !linked_to_execution
+            {
                 match (record.user_prompt.as_deref(), session_id) {
                     (Some(prompt), Some(session_id)) => {
                         // Prompt equality is only a backfill bridge for an app
@@ -542,6 +565,7 @@ impl CliNativeRecord {
                 .execute(&mut **tx)
                 .await?;
             } else if context.app_pane_absent
+                && !exact_replay
                 && record.kind == "user"
                 && context.foreign_since.is_none_or(|since| {
                     record.recorded_at.is_some_and(|recorded| recorded >= since)
@@ -724,6 +748,17 @@ impl CliNativeRecord {
         )
         .fetch_all(pool)
         .await
+    }
+
+    pub fn stream_replay_lines(
+        pool: &SqlitePool,
+        file_id: Uuid,
+    ) -> BoxStream<'_, Result<(i64, String), sqlx::Error>> {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT line_seq, raw FROM cli_native_records WHERE file_id = ? ORDER BY line_seq",
+        )
+        .bind(file_id)
+        .fetch(pool)
     }
 
     pub async fn count_for_file(pool: &SqlitePool, file_id: Uuid) -> Result<i64, sqlx::Error> {

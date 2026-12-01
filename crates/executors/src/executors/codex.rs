@@ -61,7 +61,7 @@ use serde_json::Value;
 use strum_macros::{AsRefStr, EnumString};
 use tokio::process::Command;
 use ts_rs::TS;
-use workspace_utils::{command_ext::GroupSpawnNoWindowExt, msg_store::MsgStore};
+use workspace_utils::msg_store::MsgStore;
 
 use self::{
     client::{AppServerClient, LogWriter},
@@ -642,6 +642,7 @@ impl Codex {
     ) -> Result<SpawnedChild, ExecutorError> {
         let params = self.build_thread_start_params(current_dir);
         let resume_session = resume_session.map(|s| s.to_string());
+        let start_cancel = env.start_cancel.clone().unwrap_or_default();
 
         self.spawn_app_server(
             current_dir,
@@ -650,10 +651,24 @@ impl Codex {
             move |client, _| async move {
                 match action {
                     CodexSessionAction::Chat { prompt } => {
-                        Self::launch_codex_agent(params, resume_session, prompt, client).await
+                        Self::launch_codex_agent(
+                            params,
+                            resume_session,
+                            prompt,
+                            client,
+                            &start_cancel,
+                        )
+                        .await
                     }
                     CodexSessionAction::Review { target } => {
-                        review::launch_codex_review(params, resume_session, target, client).await
+                        review::launch_codex_review(
+                            params,
+                            resume_session,
+                            target,
+                            client,
+                            &start_cancel,
+                        )
+                        .await
                     }
                 }
             },
@@ -666,6 +681,7 @@ impl Codex {
         resume_session: Option<String>,
         combined_prompt: String,
         client: Arc<AppServerClient>,
+        start_cancel: &crate::executors::CancellationToken,
     ) -> Result<(), ExecutorError> {
         let account = client.get_account().await?;
         if account.requires_openai_auth && account.account.is_none() {
@@ -699,6 +715,7 @@ impl Codex {
                     text_elements: vec![],
                 }],
                 Some(collaboration_mode),
+                start_cancel,
             )
             .await?;
 
@@ -738,7 +755,7 @@ impl Codex {
             .with_profile(&self.cmd)
             .apply_to_command(&mut process);
 
-        let mut child = process.group_spawn_no_window()?;
+        let mut child = env.spawn_group(&mut process)?;
 
         let child_stdout = child.inner().stdout.take().ok_or_else(|| {
             ExecutorError::Io(std::io::Error::other("Codex app server missing stdout"))
@@ -826,6 +843,8 @@ impl Codex {
 
         Ok(SpawnedChild {
             child,
+            #[cfg(target_os = "linux")]
+            claude_lock: None,
             exit_signal: Some(exit_signal_rx),
             cancel: Some(cancel),
         })

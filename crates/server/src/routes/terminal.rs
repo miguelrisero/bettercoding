@@ -226,6 +226,41 @@ pub(super) async fn prepare_cli_launch_spec(
     Ok(spec)
 }
 
+/// Refuse a Claude pane resume while the conversation still has an archive or a recovery
+/// record: only the chat restore path decodes them. Other platforms keep the plain resume.
+pub(crate) async fn refuse_archived_claude_resume(
+    cwd: &Path,
+    native_id: &str,
+) -> Result<(), ApiError> {
+    #[cfg(target_os = "linux")]
+    {
+        const RESTORE_HINT: &str = "Send a chat message in this session to restore the transcript, then resume the CLI pane.";
+        let (cwd, native_id) = (cwd.to_path_buf(), native_id.to_owned());
+        let checked = tokio::task::spawn_blocking(move || {
+            utils::claude_transcript_restore::process_recovery_files_present(&cwd, &native_id)
+        })
+        .await;
+        let reason = match checked {
+            Ok(Ok(false)) => return Ok(()),
+            Ok(Ok(true)) => format!("this conversation has an archived transcript. {RESTORE_HINT}"),
+            Ok(Err(error)) => {
+                format!("could not check for an archived transcript ({error}). {RESTORE_HINT}")
+            }
+            Err(error) => {
+                format!("could not check for an archived transcript ({error}). {RESTORE_HINT}")
+            }
+        };
+        Err(ApiError::Executor(
+            executors::executors::ExecutorError::ClaudeTranscriptRestore(reason),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cwd, native_id);
+        Ok(())
+    }
+}
+
 /// The side-effect-free part of [`resolve_cli_launch_spec`]: the selected
 /// agent's interactive spec with model/effort folded in, before any hook
 /// settings are written. Its `program` is the binary CLI mode launches.
@@ -915,6 +950,12 @@ async fn prepare_cli_attach(
                 "CLI mode requires a BetterCoding session for this workspace".to_string(),
             )
         })?;
+        // A busy pane resumes the known ID later, so it takes the same check now.
+        if let Some(native_id) = known_claude_session_id.as_deref()
+            && resolve_cli_agent_spec(session.as_ref(), None, None, &dir).program == "claude"
+        {
+            refuse_archived_claude_resume(&dir, native_id).await?;
+        }
         if executor_active {
             remove_cli_resume_ready_file(workspace.id);
         }
