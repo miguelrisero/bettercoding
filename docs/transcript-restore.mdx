@@ -127,7 +127,7 @@ The scan is at `crates/utils/src/claude_transcript_restore.rs:633–676`.
 Pane launch calls the check at `crates/server/src/routes/terminal.rs:953–958`.
 **Restart** calls the check at `crates/server/src/routes/cli_agent.rs:283–287`.
 The handover fallback calls the check at `crates/server/src/routes/session_handover.rs:392–403`.
-The busy pane signal checks the store at `crates/services/src/services/cli_collab.rs:1387–1417`.
+The busy pane signal checks the store at `crates/services/src/services/cli_collab.rs:1391–1424`.
 The server maps the refusal to `409` at `crates/server/src/error.rs:512–516` and `:611–615`.
 Restore publishes the transcript, then removes the archive and then the record, at `crates/utils/src/claude_transcript_restore.rs:587–605`.
 
@@ -343,6 +343,6 @@ Git reads the target branch's tip commit before it creates the workspace branch 
 
     The archive test runs before the restore creates a file in `crates/utils/src/claude_transcript_restore.rs:1300–1308`.
     The executor reports a refused restore as `ClaudeTranscriptRestore` at `crates/executors/src/executors/claude.rs:1898–1903`.
-    A refused restore holds the queued prompt at `crates/services/src/services/cli_collab.rs:1014–1034`.
+    A refused restore holds the queued prompt at `crates/services/src/services/cli_collab.rs:1018–1038`.
   </Step>
 </Steps>

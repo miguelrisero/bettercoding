@@ -276,6 +276,9 @@ pub struct CliCollabService {
     ingest: Option<Arc<ClaudeTranscriptIngest>>,
     session_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     resume_signaled_bindings: Mutex<HashSet<Uuid>>,
+    /// Busy panes that already logged why they keep waiting for a restore.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    restore_wait_logged: Mutex<HashSet<Uuid>>,
     executor_claim_owner: String,
     paste_claim_owner: String,
     notify: Notify,
@@ -303,6 +306,7 @@ impl CliCollabService {
             ingest,
             session_locks: Mutex::new(HashMap::new()),
             resume_signaled_bindings: Mutex::new(HashSet::new()),
+            restore_wait_logged: Mutex::new(HashSet::new()),
             executor_claim_owner: Uuid::new_v4().to_string(),
             paste_claim_owner: Uuid::new_v4().to_string(),
             notify: Notify::new(),
@@ -1384,9 +1388,9 @@ impl CliCollabService {
             );
             return Ok(true);
         }
-        // A resume beside an archive or recovery record would start an empty transcript.
+        // A Claude resume beside an archive or recovery record would start an empty transcript.
         #[cfg(target_os = "linux")]
-        {
+        if !db::models::cli_pane_binding::is_codex_thread_id(&sid) {
             let cwd = effective_dir_for_session(&self.db, session).await?;
             let check_sid = sid.clone();
             let checked = tokio::task::spawn_blocking(move || {
@@ -1405,15 +1409,18 @@ impl CliCollabService {
                 Err(error) => Some(error.to_string()),
             };
             if let Some(reason) = reason {
-                tracing::warn!(
-                    session_id = %session.id,
-                    workspace_id = %session.workspace_id,
-                    claude_session_id = %sid,
-                    reason,
-                    "busy CLI pane keeps waiting instead of resuming"
-                );
+                if self.restore_wait_logged.lock().await.insert(binding.id) {
+                    tracing::warn!(
+                        session_id = %session.id,
+                        workspace_id = %session.workspace_id,
+                        claude_session_id = %sid,
+                        reason,
+                        "busy CLI pane keeps waiting instead of resuming"
+                    );
+                }
                 return Ok(true);
             }
+            self.restore_wait_logged.lock().await.remove(&binding.id);
         }
 
         self.signal_resume_ready_with_retry(session.workspace_id, &sid)
@@ -2267,6 +2274,7 @@ mod tests {
                 ingest: None,
                 session_locks: Mutex::new(HashMap::new()),
                 resume_signaled_bindings: Mutex::new(HashSet::new()),
+                restore_wait_logged: Mutex::new(HashSet::new()),
                 executor_claim_owner: Uuid::new_v4().to_string(),
                 paste_claim_owner: Uuid::new_v4().to_string(),
                 notify: Notify::new(),
@@ -3232,6 +3240,55 @@ mod tests {
         for (path, bytes) in &files {
             assert_eq!(std::fs::read_to_string(path).unwrap(), *bytes);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn busy_codex_pane_resumes_without_reading_the_claude_store() {
+        let (db, workspace, session) = fixture().await;
+        let sid = "0190a5e0-1111-7111-8111-111111111111";
+        assert!(db::models::cli_pane_binding::is_codex_thread_id(sid));
+        let execution = create_running_executor(&db, session.id, "codex turn").await;
+        bind_confirmed_cli(&db, &workspace, &session, sid).await;
+        ExecutionProcess::update_completion(
+            &db.pool,
+            execution.id,
+            ExecutionProcessStatus::Completed,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        // A regular file where `projects` belongs makes every Claude store scan fail.
+        let store = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")).unwrap();
+        std::fs::write(store.path().join("projects"), b"not a directory").unwrap();
+        // SAFETY: a Codex pane skips the store, so another test's value cannot change the result.
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", store.path()) };
+        assert!(
+            utils::claude_transcript_restore::recovery_files_present(
+                store.path(),
+                Some(store.path()),
+                store.path(),
+                "28282828-2828-4282-8282-282828282828"
+            )
+            .is_err()
+        );
+        let transport_state = Arc::new(StdMutex::new(ResumeTransportState::default()));
+        let transport = Arc::new(ResumeRecordingTransport {
+            state: transport_state.clone(),
+        });
+        let (service, _) = service_with_components(
+            db,
+            report(false, Some(false), SidEvidence::Unknown),
+            transport,
+            Arc::new(NeverDispatcher),
+        );
+
+        service.drain_all().await;
+
+        assert_eq!(
+            transport_state.lock().unwrap().signals,
+            [(workspace.id, sid.to_string())]
+        );
     }
 
     #[cfg(target_os = "linux")]
