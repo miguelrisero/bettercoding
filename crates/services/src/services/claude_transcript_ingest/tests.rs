@@ -1132,7 +1132,7 @@ async fn large_backfill_imports_across_bounded_line_batches() {
 }
 
 #[tokio::test]
-async fn publisher_prunes_outbox_rows_for_a_previous_session_owner() {
+async fn prune_removes_outbox_rows_for_a_previous_session_owner() {
     let temp = TempDir::new().unwrap();
     let workspace_root = temp.path().join("worktree");
     let projects_dir = temp.path().join("projects");
@@ -2786,8 +2786,8 @@ async fn cli_launch_link_move_invalidates_both_feeds_at_once() {
     );
 }
 
-/// The outbox prune holds the write lock for a full-table scan, so the
-/// pruner runs it once at start and then only after a link moves.
+/// The prune walks the whole outbox, so the pruner runs it once at start and
+/// then only after rows may be superseded.
 #[tokio::test]
 async fn outbox_prune_runs_only_when_rows_may_be_superseded() {
     let db = test_db().await;
@@ -2856,7 +2856,7 @@ async fn publisher_delivers_updates_while_an_outbox_prune_is_pending() {
         .unwrap();
     import_chained(&db, file.id, sid, 0..3).await;
     let service = Arc::new(ClaudeTranscriptIngest::new(db, temp.path().into()));
-    // A new service starts with a prune pending.
+    // Without a pending prune, the final assertion proves nothing.
     assert!(service.outbox_prune_pending.load(Ordering::Relaxed));
 
     let mut updates = service.subscribe();
@@ -2883,6 +2883,63 @@ async fn publisher_delivers_updates_while_an_outbox_prune_is_pending() {
         service.outbox_prune_pending.load(Ordering::Relaxed),
         "the publisher must leave the prune to the pruner task"
     );
+}
+
+#[tokio::test]
+async fn pruner_task_removes_superseded_rows_and_stops_on_shutdown() {
+    let db = test_db().await;
+    let temp = TempDir::new().unwrap();
+    let (workspace, previous_session) = create_workspace_and_session(&db, temp.path()).await;
+    let current_session = create_session(&db, workspace.id).await;
+    let sid = "69696969-6969-4969-8969-696969696969";
+    let file = register_native_file(&db, workspace.id, sid).await;
+    ClaudeSessionLink::assign_manual(
+        &db.pool,
+        sid,
+        previous_session.id,
+        "/tmp/native-import-test",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    import_chained(&db, file.id, sid, 0..3).await;
+    ClaudeSessionLink::assign_manual(&db.pool, sid, current_session.id, "/tmp/native-import-test")
+        .await
+        .unwrap()
+        .unwrap();
+    let outbox_rows = |session_id: Uuid| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM cli_ingest_outbox WHERE session_id = ?",
+            )
+            .bind(session_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(outbox_rows(previous_session.id).await, 3);
+    assert_eq!(outbox_rows(current_session.id).await, 3);
+
+    // A new service starts with a prune pending.
+    let service = Arc::new(ClaudeTranscriptIngest::new(db.clone(), temp.path().into()));
+    let shutdown = CancellationToken::new();
+    let pruner = tokio::spawn(service.clone().run_outbox_pruner(shutdown.child_token()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while outbox_rows(previous_session.id).await > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("pruner did not remove the superseded rows");
+    assert_eq!(outbox_rows(current_session.id).await, 3);
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), pruner)
+        .await
+        .expect("pruner did not stop on shutdown")
+        .unwrap();
 }
 
 #[tokio::test]

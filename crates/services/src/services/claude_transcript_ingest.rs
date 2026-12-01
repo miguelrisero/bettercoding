@@ -77,6 +77,7 @@ use crate::services::{
 
 const REGISTRY_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const OUTBOX_SAFETY_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const OUTBOX_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 const IMPORT_BATCH_LINE_LIMIT: usize = 256;
 /// Import batches committed at once across every watched directory. SQLite
 /// has one writer, so more permits only queue on its lock and starve API
@@ -1993,7 +1994,7 @@ impl ClaudeTranscriptIngest {
     }
 
     async fn run_outbox_pruner(self: Arc<Self>, shutdown: CancellationToken) {
-        let mut interval = tokio::time::interval(OUTBOX_SAFETY_POLL_INTERVAL);
+        let mut interval = tokio::time::interval(OUTBOX_PRUNE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
