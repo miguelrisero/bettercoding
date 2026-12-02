@@ -488,8 +488,13 @@ export function XTermInstance({
       className="w-full h-full flex flex-col px-2 py-1 overscroll-contain"
       style={{ background: TERMINAL_BACKGROUND }}
     >
-      <div className="relative flex-1 min-h-0">
-        <div ref={containerRef} className="w-full h-full" />
+      {/* Phones stack the touch controls in a row above the terminal; the
+          container takes the remaining height and the observer refits. */}
+      <div className="relative flex-1 min-h-0 max-md:flex max-md:flex-col">
+        <div
+          ref={containerRef}
+          className="w-full h-full max-md:min-h-0 max-md:flex-1"
+        />
         <TerminalMobileControls terminal={liveTerminal} refit={fitTerminal} />
       </div>
       {footer}
