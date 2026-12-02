@@ -6109,6 +6109,133 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn supervisor_stops_when_confirmed_claude_execs() {
+        check_confirmed_supervisor(
+            "pty::tests::supervisor_stops_when_confirmed_claude_execs",
+            true,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_keeps_confirmed_claude_past_deadline() {
+        check_confirmed_supervisor(
+            "pty::tests::supervisor_keeps_confirmed_claude_past_deadline",
+            false,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_confirmed_supervisor(name: &str, loses_identity: bool) {
+        use std::{
+            cell::{Cell, RefCell},
+            io::Write,
+            process::{Command, Stdio},
+            sync::mpsc,
+            time::Duration,
+        };
+
+        const NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
+        // The supervisor signals and reaps children of its process, so it runs alone.
+        if std::env::var("BC_CONFIRMED_CLAUDE_TEST").as_deref() != Ok(name) {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--test-threads=1"])
+                .env("BC_CONFIRMED_CLAUDE_TEST", name)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let launcher = Cell::new(0);
+        let release = RefCell::new(None);
+        let release_at = Cell::new(Instant::now());
+        let (result, released) = thread::scope(|scope| {
+            let (done, receiver) = mpsc::channel::<()>();
+            let mut receiver = Some(receiver);
+            let mut watchdog = None;
+            let result = supervise_claude_child(
+                &[],
+                NATIVE_ID,
+                true,
+                false,
+                |_| {
+                    let script = if loses_identity {
+                        "printf claude > /proc/self/comm; read -r gate; exec /bin/sh -c 'read -r gate'"
+                    } else {
+                        "printf claude > /proc/self/comm; read -r gate"
+                    };
+                    let mut child = Command::new("/bin/sh")
+                        .args(["-ec", script, "fixture-launcher", "--resume", NATIVE_ID])
+                        .stdin(Stdio::piped())
+                        .spawn()?;
+                    launcher.set(child.id());
+                    release.replace(child.stdin.take());
+                    release_at
+                        .set(Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT + Duration::from_secs(3));
+                    Ok(child)
+                },
+                Ok,
+                || {
+                    let mut gate = release.borrow_mut().take().unwrap();
+                    if loses_identity {
+                        anyhow::ensure!(is_native_claude(launcher.get(), NATIVE_ID));
+                        writeln!(gate)?;
+                        let comm = format!("/proc/{}/comm", launcher.get());
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !std::fs::read_to_string(&comm).is_ok_and(|comm| comm == "sh\n") {
+                            anyhow::ensure!(
+                                Instant::now() < deadline,
+                                "fixture launcher did not exec"
+                            );
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    let receiver = receiver.take().unwrap();
+                    let release_at = release_at.get();
+                    watchdog = Some(scope.spawn(move || -> std::io::Result<bool> {
+                        let released = receiver
+                            .recv_timeout(release_at.saturating_duration_since(Instant::now()))
+                            == Err(mpsc::RecvTimeoutError::Timeout);
+                        if released {
+                            writeln!(gate)?;
+                        }
+                        Ok(released)
+                    }));
+                    Ok(())
+                },
+            );
+            drop(done);
+            let released = watchdog
+                .unwrap_or_else(|| panic!("fixture never confirmed: {result:?}"))
+                .join()
+                .unwrap()
+                .unwrap();
+            (result, released)
+        });
+        if loses_identity {
+            assert!(
+                !released,
+                "supervisor kept running past the identity deadline"
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Claude identity lost after confirmation"
+            );
+        } else {
+            assert!(released, "supervisor stopped a matching Claude: {result:?}");
+            assert!(result.unwrap().success());
+        }
+        assert!(!Path::new(&format!("/proc/{}", launcher.get())).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn native_exit_collection_retries_interrupts_and_fails_permanent_errors() {
         let failing = |errno| {
             let calls = std::cell::Cell::new(0);

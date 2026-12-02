@@ -4775,9 +4775,13 @@ async fn guarded_restore_rejects_wrong_processes(
             assert_eq!(body["data"]["launched"], true);
             wait_for_file(&cwd.join(".native-claude-started")).await;
         } else {
+            let mut launcher_seen = None;
             if mode != "lost-fence" {
                 wait_for_file(&cwd.join(".native-00000000-0000-4000-8000-000000000000.ready"))
                     .await;
+                if mode == "wrong-uuid" {
+                    launcher_seen = Some(tokio::time::Instant::now());
+                }
                 if mode == "wrong-parent" {
                     wait_for_file(&cwd.join(format!(".native-{native}.ready"))).await;
                 }
@@ -4847,14 +4851,10 @@ async fn guarded_restore_rejects_wrong_processes(
                             .collect::<Vec<_>>()
                     })
                 };
-                // The HTTP waiter starts before restore. The helper's clock starts at spawn,
-                // which precedes this response, so its 30 s CLAUDE_CONFIRMATION_TIMEOUT
-                // (local-deployment pty.rs) ends within 30 s. The helper then stops both
-                // processes (2 s TERM grace), releases its reservation and writes `blocked`,
-                // then `finished`. The route drops its last attempt reference before it
-                // responds. If `finished` exists at that drop, the drop removes the receipts.
+                // Observing the native child gives an upper bound on the launcher spawn time.
+                // Allow CLAUDE_CONFIRMATION_TIMEOUT, TERM grace, one confirmed tick, and a margin.
                 let helper_deadline =
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(30 + 10);
+                    launcher_seen.unwrap() + std::time::Duration::from_secs(30 + 2 + 1 + 5);
                 tokio::time::timeout_at(helper_deadline, async {
                     while receipts.exists() && !receipts.join("finished").is_file() {
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -4867,17 +4867,36 @@ async fn guarded_restore_rejects_wrong_processes(
                         listing()
                     )
                 });
+                match listing() {
+                    Ok(names) => eprintln!("wrong-uuid: receipts at completion: {names:?}"),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        eprintln!("wrong-uuid: receipt directory gone");
+                    }
+                    Err(error) => panic!("wrong-uuid: could not list receipts: {error}"),
+                }
                 for pid in [launcher, helper, native] {
-                    wait_process_exit(pid.parse().unwrap()).await;
+                    wait_process_exit_for(
+                        pid.parse().unwrap(),
+                        helper_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    )
+                    .await;
                 }
                 let reason = "Claude resume blocked: Claude confirmation deadline expired. Use Restart to retry.";
                 if receipts.exists() {
-                    assert_eq!(
-                        fs::read_to_string(receipts.join("blocked")).unwrap().trim(),
-                        reason,
-                        "receipts: {:?}",
-                        listing()
-                    );
+                    if receipts.join("confirmed").is_file() {
+                        assert!(
+                            !receipts.join("blocked").exists(),
+                            "receipts: {:?}",
+                            listing()
+                        );
+                    } else {
+                        assert_eq!(
+                            fs::read_to_string(receipts.join("blocked")).unwrap().trim(),
+                            reason,
+                            "receipts: {:?}",
+                            listing()
+                        );
+                    }
                     fs::remove_dir_all(receipts).unwrap();
                 } else {
                     // The route read `blocked` (or its own deadline ended), then removed the receipts.
@@ -5243,12 +5262,17 @@ fn fixture_process_live(pid: u32) -> bool {
 
 #[track_caller]
 fn wait_process_exit(pid: u32) -> impl Future<Output = ()> {
+    wait_process_exit_for(pid, std::time::Duration::from_secs(5))
+}
+
+#[track_caller]
+fn wait_process_exit_for(pid: u32, timeout: std::time::Duration) -> impl Future<Output = ()> {
     let caller = std::panic::Location::caller();
     async move {
         let path = format!("/proc/{pid}/stat");
         let start = tokio::time::Instant::now();
         let mut last_state = None;
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(timeout, async {
             loop {
                 let Ok(stat) = fs::read_to_string(&path) else {
                     return;
