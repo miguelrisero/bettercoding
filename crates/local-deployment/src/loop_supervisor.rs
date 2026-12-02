@@ -13,9 +13,10 @@
 //!    parsed reset time for a usage-window limit.
 //!
 //! Enabled by default per workspace. Kill-switch: `DISABLE_LOOP_AUTOMATION`.
-//! Idle-only re-prompting falls out of the design: a limit-kind wake-up is only
-//! delivered while the limit banner is still present, so a manually-resumed
-//! agent is never interrupted.
+//! An automatic retry is scheduled and sent only while the agent waits on that
+//! limit with an empty prompt: the limit banner starts a pane line, the agent's
+//! last hook report is an API-error stop, and no client typed or attached since.
+//! Agents without those hook reports get no automatic retries.
 
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ use db::{
     models::{
         loop_automation::{LoopAutomation, ScheduledWakeup, WakeupKind, retry_gate},
         session::Session,
+        workspace_cli_activity::{CliPhase, WorkspaceCliActivity},
     },
 };
 use uuid::Uuid;
@@ -135,54 +137,51 @@ fn local_offset() -> FixedOffset {
     Local::now().offset().fix()
 }
 
-/// Classify a CLI pane's visible content. Rate-limit is checked first because
-/// the provider's rate-limit banner explicitly says "(not your usage limit)",
-/// which would otherwise trip the usage-limit matcher.
+/// Provider limit messages, matched at the start of a pane line. Claude Code
+/// 2.1.334 prints its API errors as `API Error: <message>` with these rate-limit
+/// and 529 messages, and its own usage-limit check matches lines that start
+/// with "You've hit your". "API Error: 529 Overloaded" and "You've reached your
+/// usage limit" are the forms in this module's fixtures.
+const RATE_LIMIT_BANNERS: &[&str] = &[
+    "API Error: Server is temporarily limiting requests (not your usage limit)",
+    "API Error: Request rejected (429)",
+];
+const OVERLOAD_BANNERS: &[&str] = &[
+    "API Error: Repeated 529 Overloaded errors",
+    "API Error: 529 Overloaded",
+];
+const USAGE_BANNERS: &[&str] = &["You've hit your ", "You've reached your usage limit"];
+
+/// A pane line without the spaces and glyphs Claude Code draws in front of a
+/// message. A `>` (the user's own prompt) is kept, so typed text never matches.
+fn banner_text(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '⎿' | '⏺' | '●' | '│'))
+}
+
+/// Classify a CLI pane's visible content by its newest limit banner line.
 pub fn detect_limit(pane: &str) -> Option<LimitSignal> {
     detect_limit_at(pane, Utc::now(), local_offset())
 }
 
+/// Classify a CLI pane by its newest limit banner line: the newest one
+/// describes the agent's current state, so a stale 529 line above a current
+/// usage banner wakes once at the reset.
 fn detect_limit_at(pane: &str, now: DateTime<Utc>, default_tz: FixedOffset) -> Option<LimitSignal> {
-    let lower = pane.to_lowercase();
-
-    // Transient rate limit — the user's exact phrasing: "Server is temporarily
-    // limiting requests (not your usage limit) · Rate limited".
-    if lower.contains("temporarily limiting requests") || lower.contains("rate limited") {
-        return Some(LimitSignal::RateLimited);
-    }
-
-    // Usage-/session-window limit (5-hour / weekly / session). Checked before the
-    // 529 case: a pane can show a stale "overloaded" line above a current
-    // usage/session banner, and the window limit (with its concrete reset time)
-    // must win over a transient retry — otherwise we'd hammer a hard-capped agent
-    // every few minutes instead of waking once at its reset. "session limit" is
-    // narrowed to the actual banner phrasing ("hit your session limit") so it
-    // can't match chatter.
-    if lower.contains("usage limit")
-        || lower.contains("hit your session limit")
-        || lower.contains("limit reached")
-        || lower.contains("limit will reset")
-        || lower.contains("5-hour limit")
-        || lower.contains("weekly limit")
-        || lower.contains("out of usage")
-    {
-        return Some(LimitSignal::UsageLimited {
-            reset_at: parse_reset_at(pane, now, default_tz),
-        });
-    }
-
-    // Transient "API Error: 529 Overloaded" — a server-side blip, not a usage
-    // cap. Require the 529 code and the word on the SAME line so ordinary pane
-    // text (code, logs, docs) that merely mentions either in passing isn't
-    // misread as a provider error.
-    if lower
-        .lines()
-        .any(|line| line.contains("overloaded") && line.contains("529"))
-    {
-        return Some(LimitSignal::Overloaded);
-    }
-
-    None
+    pane.lines().rev().find_map(|line| {
+        let text = banner_text(line);
+        let starts_with_any = |forms: &[&str]| forms.iter().any(|form| text.starts_with(form));
+        if starts_with_any(RATE_LIMIT_BANNERS) {
+            Some(LimitSignal::RateLimited)
+        } else if starts_with_any(OVERLOAD_BANNERS) {
+            Some(LimitSignal::Overloaded)
+        } else if starts_with_any(USAGE_BANNERS) {
+            Some(LimitSignal::UsageLimited {
+                reset_at: parse_reset_at(text, now, default_tz),
+            })
+        } else {
+            None
+        }
+    })
 }
 
 /// Best-effort parse of a reset time ("resets at 3:45pm", "limit will reset at
@@ -467,7 +466,7 @@ async fn deliver_wakeup<P: Panes>(
 }
 
 /// Send an automatic retry at most once, and only while retries are allowed
-/// and the same limit still shows.
+/// and the agent still waits on the same limit with an empty prompt.
 async fn deliver_retry<P: Panes>(
     pool: &sqlx::SqlitePool,
     panes: &P,
@@ -497,7 +496,8 @@ async fn deliver_retry<P: Panes>(
         tracing::warn!("loop: pane capture failed for due wake-up on workspace {wid}");
         return Ok(());
     };
-    if !detect_limit(&pane).is_some_and(|sig| sig.wakeup_kind() == wakeup.kind) {
+    let same_limit = detect_limit(&pane).is_some_and(|sig| sig.wakeup_kind() == wakeup.kind);
+    if !same_limit || !agent_waits_on_limit(pool, panes, wid, Some(wakeup.created_at)).await? {
         ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
         return Ok(());
     }
@@ -595,6 +595,32 @@ async fn deliver_manual<P: Panes>(
     }
     ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
     Ok(())
+}
+
+/// Whether the agent waits on a limit with an empty prompt. Its last hook
+/// report must be an API-error stop (Claude's `StopFailure`), and no client may
+/// have typed or attached after `since` or the stop, whichever is earlier. An
+/// unknown input time counts as input. The raw phase is used without the
+/// display TTL, because a usage limit can outlast that TTL.
+async fn agent_waits_on_limit<P: Panes>(
+    pool: &sqlx::SqlitePool,
+    panes: &P,
+    wid: Uuid,
+    since: Option<DateTime<Utc>>,
+) -> Result<bool, sqlx::Error> {
+    let Some(activity) = WorkspaceCliActivity::find_by_workspace_id(pool, wid).await? else {
+        return Ok(false);
+    };
+    let (Some(CliPhase::RateLimit | CliPhase::Error), Some(stopped_at)) =
+        (activity.phase, activity.hook_at)
+    else {
+        return Ok(false);
+    };
+    let since = since.map_or(stopped_at, |at| at.min(stopped_at));
+    Ok(panes
+        .last_input(wid)
+        .await
+        .is_some_and(|input| input < since.timestamp()))
 }
 
 /// "Parked prompt delivers first": a wake-up sent ahead of an undelivered
@@ -741,6 +767,9 @@ async fn schedule_retry<P: Panes>(
     let Some(signal) = detect_limit_at(&pane, now, local_offset()) else {
         return Ok(());
     };
+    if !agent_waits_on_limit(pool, panes, wid, None).await? {
+        return Ok(());
+    }
     let kind = signal.wakeup_kind();
 
     // Insert under the gate, after a re-check, so a detection that raced OFF
