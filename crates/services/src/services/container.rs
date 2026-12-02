@@ -821,7 +821,7 @@ pub trait ContainerService {
         &self,
         workspace: &Workspace,
         stats_only: bool,
-        extra_refusal: Option<fn(&str) -> bool>,
+        extra_refusal: Option<for<'a> fn(&'a str) -> bool>,
     ) -> Result<futures::stream::BoxStream<'static, Result<LogMsg, std::io::Error>>, ContainerError>;
 
     /// Fetch the MsgStore for a given execution ID, panicking if missing.
