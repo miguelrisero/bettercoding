@@ -71,6 +71,18 @@ fn refuse_segment<'a>(parent: &mut Option<&'a str>, seg: &'a OsStr) -> Result<()
     Ok(())
 }
 
+/// Run [`refuse_segment`] over the named segments of `path`, skipping `.`,
+/// `..` and the root.
+fn refuse_segments(path: &Path) -> Result<(), ApiError> {
+    let mut parent = None;
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            refuse_segment(&mut parent, seg)?;
+        }
+    }
+    Ok(())
+}
+
 /// Validate a caller-supplied relative path string. Rejects absolute paths,
 /// `..`/root/prefix components, non-UTF-8 segments, and refused components
 /// (see [`is_refused`]). `.`/empty segments are ignored. Returns the cleaned
@@ -123,12 +135,7 @@ pub fn resolve_existing_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError
     let canonical_rel = canonical
         .strip_prefix(&canonical_base)
         .map_err(|_| ApiError::File(FileError::NotFound))?;
-    let mut parent = None;
-    for comp in canonical_rel.components() {
-        if let Component::Normal(seg) = comp {
-            refuse_segment(&mut parent, seg)?;
-        }
-    }
+    refuse_segments(canonical_rel)?;
 
     Ok(canonical)
 }
@@ -147,8 +154,9 @@ pub fn resolve_existing_dir(base: &Path, rel: &str) -> Result<PathBuf, ApiError>
 
 /// Reduce a multipart-supplied filename to a safe basename: strips any directory
 /// components, rejects empty/`..`/separators/NUL, over-long names, and names
-/// refused under the target folder named `parent` (see [`is_refused`]).
-pub fn safe_basename(parent: Option<&str>, raw: &str) -> Result<String, ApiError> {
+/// refused on their own or under any of `parents`, the names the target folder
+/// goes by (see [`is_refused`]).
+pub fn safe_basename(parents: &[&str], raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     let base = Path::new(trimmed)
         .file_name()
@@ -165,7 +173,7 @@ pub fn safe_basename(parent: Option<&str>, raw: &str) -> Result<String, ApiError
     {
         return Err(ApiError::BadRequest("Invalid file name".to_string()));
     }
-    if is_refused(parent, base) {
+    if is_refused(None, base) || parents.iter().any(|&parent| is_refused(Some(parent), base)) {
         return Err(refused_error());
     }
     Ok(base.to_string())
@@ -255,16 +263,28 @@ pub fn valid_input_slug(slug: &str) -> bool {
 /// Require a regular file, including for absolute agent-supplied link paths.
 /// An absolute path under `base` is stripped lexically, so the refusal check
 /// runs before any filesystem call and a refused name gets the same 403
-/// whether or not it exists. Only other absolute paths are canonicalized.
+/// whether or not it exists. A remainder with `..` gets the same name check
+/// and then resolves on disk, as do absolute paths outside `base`.
 pub fn resolve_link_path(base: &Path, path: &str) -> Result<PathBuf, ApiError> {
     let relative = if Path::new(path).is_absolute() {
         let inside = match Path::new(path).strip_prefix(base) {
-            Ok(inside) => inside.to_path_buf(),
-            Err(_) => std::fs::canonicalize(path)
-                .map_err(|_| ApiError::File(FileError::NotFound))?
-                .strip_prefix(base)
-                .map_err(|_| ApiError::BadRequest("Path is outside the workspace".to_string()))?
-                .to_path_buf(),
+            Ok(inside)
+                if !inside
+                    .components()
+                    .any(|comp| matches!(comp, Component::ParentDir)) =>
+            {
+                inside.to_path_buf()
+            }
+            stripped => {
+                if let Ok(inside) = stripped {
+                    refuse_segments(inside)?;
+                }
+                std::fs::canonicalize(path)
+                    .map_err(|_| ApiError::File(FileError::NotFound))?
+                    .strip_prefix(base)
+                    .map_err(|_| ApiError::BadRequest("Path is outside the workspace".to_string()))?
+                    .to_path_buf()
+            }
         };
         inside
             .to_str()
@@ -429,6 +449,12 @@ mod tests {
             absolute
         );
         assert_eq!(resolve_link_path(&base, "page.html").unwrap(), absolute);
+        fs::create_dir(base.join("sub")).unwrap();
+        let dotted = base.join("sub/../page.html");
+        assert_eq!(
+            resolve_link_path(&base, dotted.to_str().unwrap()).unwrap(),
+            absolute
+        );
         let outside = tempfile::NamedTempFile::new().unwrap();
         assert!(is_bad_request(
             &resolve_link_path(&base, outside.path().to_str().unwrap()).unwrap_err()
@@ -440,17 +466,20 @@ mod tests {
     fn absolute_link_refusal_does_not_depend_on_existence() {
         let dir = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(dir.path()).unwrap();
-        let absolute = base.join(".env");
+        fs::create_dir(base.join("sub")).unwrap();
         for exists in [false, true] {
             if exists {
-                fs::write(&absolute, b"x").unwrap();
+                fs::write(base.join(".env"), b"x").unwrap();
             }
-            let err = resolve_link_path(&base, absolute.to_str().unwrap()).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                refused_error().to_string(),
-                "exists={exists}"
-            );
+            for absolute in [base.join(".env"), base.join("sub/../.env")] {
+                let err = resolve_link_path(&base, absolute.to_str().unwrap()).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    refused_error().to_string(),
+                    "{} exists={exists}",
+                    absolute.display()
+                );
+            }
         }
     }
 
@@ -673,20 +702,20 @@ mod tests {
 
     #[test]
     fn safe_basename_strips_dirs_and_rejects_traversal() {
-        assert_eq!(safe_basename(None, "report.txt").unwrap(), "report.txt");
-        assert_eq!(safe_basename(None, "a/b/c.txt").unwrap(), "c.txt");
-        assert_eq!(safe_basename(None, "  spaced.bin  ").unwrap(), "spaced.bin");
+        assert_eq!(safe_basename(&[], "report.txt").unwrap(), "report.txt");
+        assert_eq!(safe_basename(&[], "a/b/c.txt").unwrap(), "c.txt");
+        assert_eq!(safe_basename(&[], "  spaced.bin  ").unwrap(), "spaced.bin");
         // Traversal components are stripped to a safe basename (lands in the
         // target dir, never escapes it), not rejected.
-        assert_eq!(safe_basename(None, "../escape").unwrap(), "escape");
-        assert_eq!(safe_basename(None, "../../etc/passwd").unwrap(), "passwd");
+        assert_eq!(safe_basename(&[], "../escape").unwrap(), "escape");
+        assert_eq!(safe_basename(&[], "../../etc/passwd").unwrap(), "passwd");
         // A path that reduces to nothing usable IS rejected.
-        assert!(safe_basename(None, "..").is_err());
-        assert!(safe_basename(None, "a/b/..").is_err());
-        assert!(safe_basename(None, "").is_err());
-        assert!(safe_basename(None, "a\\b.txt").is_err());
-        assert!(safe_basename(None, ".git").is_err());
-        assert!(safe_basename(None, &"x".repeat(MAX_FILENAME_LEN + 1)).is_err());
+        assert!(safe_basename(&[], "..").is_err());
+        assert!(safe_basename(&[], "a/b/..").is_err());
+        assert!(safe_basename(&[], "").is_err());
+        assert!(safe_basename(&[], "a\\b.txt").is_err());
+        assert!(safe_basename(&[], ".git").is_err());
+        assert!(safe_basename(&[], &"x".repeat(MAX_FILENAME_LEN + 1)).is_err());
     }
 
     #[test]
