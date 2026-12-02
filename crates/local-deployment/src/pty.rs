@@ -6059,11 +6059,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn replaced_executable_keeps_launching_the_pinned_build() {
-        use std::os::unix::{fs::MetadataExt, process::CommandExt};
+        use std::{
+            os::unix::{fs::MetadataExt, process::CommandExt},
+            process::Stdio,
+        };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server");
         // A symlink pins a real binary without writing an executable that a fork could hold open.
-        std::os::unix::fs::symlink("/bin/sleep", &path).unwrap();
+        std::os::unix::fs::symlink("/bin/cat", &path).unwrap();
         let executable = ResumeExecutable::open(path.clone(), &path).unwrap();
         assert_eq!(executable.launch_path(), path);
         let next = dir.path().join("server.next");
@@ -6072,8 +6075,8 @@ mod tests {
         let launch = executable.launch_path();
         assert_ne!(launch, path);
         let mut child = std::process::Command::new(&launch)
-            .arg0("sleep")
-            .arg("5")
+            .arg0("cat")
+            .stdin(Stdio::piped())
             .spawn()
             .unwrap();
         let pinned = executable.runs_in(child.id());
@@ -6089,14 +6092,14 @@ mod tests {
                  pinned dev/inode: {pinned_identity:?}; launch: {launch:?} -> {launch_target:?}"
             )
         });
-        let kill = child.kill();
+        drop(child.stdin.take());
+        let kill = (!pinned).then(|| child.kill());
         let status = child.wait();
         assert!(
             pinned,
             "the descriptor path must run the pinned build; wait: {status:?}; kill: {kill:?}; {}",
             details.as_deref().unwrap_or_default()
         );
-        kill.unwrap();
         status.unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(executable.launch_path(), launch);
@@ -6276,94 +6279,70 @@ mod tests {
             cell::{Cell, RefCell},
             io::Write,
             process::{Command, Stdio},
-            sync::mpsc,
             time::Duration,
         };
 
         const NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
-        let decision_bound = CLAUDE_CONFIRMATION_TIMEOUT + 2 * CONFIRMED_POLL_INTERVAL;
-        let cleanup_allowance = RESUME_TERM_GRACE + Duration::from_secs(3);
         if run_supervisor_fixture(name) {
             return;
         }
 
         let launcher = Cell::new(0);
         let release = RefCell::new(None);
-        let release_at = Cell::new(Instant::now());
-        let (result, released) = thread::scope(|scope| {
-            let (done, receiver) = mpsc::channel::<()>();
-            let mut receiver = Some(receiver);
-            let mut watchdog = None;
-            let result = supervise_claude_child(
-                &[],
-                NATIVE_ID,
-                true,
-                false,
-                |_| {
-                    let script = if loses_identity {
-                        "printf claude > /proc/self/comm; read -r gate; exec /bin/sh -c 'read -r gate'"
-                    } else {
-                        "printf claude > /proc/self/comm; read -r gate"
-                    };
-                    let mut child = Command::new("/bin/sh")
-                        .args(["-ec", script, "fixture-launcher", "--resume", NATIVE_ID])
-                        .stdin(Stdio::piped())
-                        .spawn()?;
-                    launcher.set(child.id());
-                    release.replace(child.stdin.take());
-                    release_at.set(Instant::now() + decision_bound + cleanup_allowance);
-                    Ok(child)
-                },
-                Ok,
-                || {
-                    let mut gate = release.borrow_mut().take().unwrap();
-                    if loses_identity {
-                        anyhow::ensure!(is_native_claude(launcher.get(), NATIVE_ID));
-                        writeln!(gate)?;
-                        let comm = format!("/proc/{}/comm", launcher.get());
-                        let deadline = Instant::now() + Duration::from_secs(5);
-                        while !std::fs::read_to_string(&comm).is_ok_and(|comm| comm == "sh\n") {
-                            anyhow::ensure!(
-                                Instant::now() < deadline,
-                                "fixture launcher did not exec"
-                            );
-                            thread::sleep(Duration::from_millis(5));
-                        }
+        let result = supervise_claude_child(
+            &[],
+            NATIVE_ID,
+            true,
+            false,
+            |_| {
+                let script = if loses_identity {
+                    "printf claude > /proc/self/comm; read -r gate; exec /bin/sh -c 'read -r gate'"
+                } else {
+                    r#"printf claude > /proc/self/comm; read -r gate; /bin/sleep "$1"; exit 23"#
+                };
+                let hold = CLAUDE_CONFIRMATION_TIMEOUT + 2 * CONFIRMED_POLL_INTERVAL;
+                let mut child = Command::new("/bin/sh")
+                    .args([
+                        "-ec",
+                        script,
+                        "fixture-launcher",
+                        &hold.as_secs().to_string(),
+                        "--resume",
+                        NATIVE_ID,
+                    ])
+                    .stdin(Stdio::piped())
+                    .spawn()?;
+                launcher.set(child.id());
+                release.replace(child.stdin.take());
+                Ok(child)
+            },
+            Ok,
+            || {
+                anyhow::ensure!(is_native_claude(launcher.get(), NATIVE_ID));
+                writeln!(release.borrow_mut().as_mut().unwrap())?;
+                if loses_identity {
+                    let comm = format!("/proc/{}/comm", launcher.get());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !std::fs::read_to_string(&comm).is_ok_and(|comm| comm == "sh\n") {
+                        anyhow::ensure!(Instant::now() < deadline, "fixture launcher did not exec");
+                        thread::sleep(Duration::from_millis(5));
                     }
-                    let receiver = receiver.take().unwrap();
-                    let release_at = release_at.get();
-                    watchdog = Some(scope.spawn(move || -> std::io::Result<bool> {
-                        let released = receiver
-                            .recv_timeout(release_at.saturating_duration_since(Instant::now()))
-                            == Err(mpsc::RecvTimeoutError::Timeout);
-                        if released {
-                            writeln!(gate)?;
-                        }
-                        Ok(released)
-                    }));
-                    Ok(())
-                },
-            );
-            drop(done);
-            let released = watchdog
-                .unwrap_or_else(|| panic!("fixture never confirmed: {result:?}"))
-                .join()
-                .unwrap()
-                .unwrap();
-            (result, released)
-        });
+                }
+                Ok(())
+            },
+        );
+        // Keep the re-exec blocked until the supervisor stops it or the outer fixture times out.
+        drop(release.into_inner());
         if loses_identity {
-            assert!(
-                !released,
-                "supervisor kept running past the identity deadline"
-            );
             assert_eq!(
                 result.unwrap_err().to_string(),
                 "Claude identity lost after confirmation"
             );
         } else {
-            assert!(released, "supervisor stopped a matching Claude: {result:?}");
-            assert!(result.unwrap().success());
+            assert_eq!(
+                result.expect("supervisor stopped a matching Claude").code(),
+                Some(23)
+            );
         }
         assert!(!Path::new(&format!("/proc/{}", launcher.get())).exists());
     }
