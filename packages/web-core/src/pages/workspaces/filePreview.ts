@@ -62,8 +62,12 @@ export async function readPreview(
   path: string,
   response: Response
 ): Promise<FilePreview> {
-  // The server answers a range request for an empty file with 416.
-  if (response.status === 416) {
+  const total = Number(
+    /\/(\d+)\s*$/.exec(response.headers.get('content-range') ?? '')?.[1]
+  );
+  // The server answers a range request for an empty file with 416, or with
+  // 206 and `bytes 0-0/0` plus a body that never arrives, so skip the body.
+  if (response.status === 416 || total === 0) {
     await response.body?.cancel();
     return {
       kind: MARKDOWN.test(path) ? 'markdown' : 'text',
@@ -86,9 +90,6 @@ export async function readPreview(
     await response.body?.cancel();
     return { kind, truncated: false };
   }
-  const total = Number(
-    /\/(\d+)\s*$/.exec(response.headers.get('content-range') ?? '')?.[1]
-  );
   return {
     kind,
     text: await response.text(),

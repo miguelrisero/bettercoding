@@ -25,6 +25,19 @@ describe('readPreview', () => {
     ).resolves.toEqual({ kind: 'text', text: '', truncated: false });
   });
 
+  it('shows an empty file without reading a body that never ends', async () => {
+    const response = new Response(new ReadableStream(), {
+      status: 206,
+      headers: { 'Content-Range': 'bytes 0-0/0' },
+    });
+    await expect(readPreview('empty.md', response)).resolves.toEqual({
+      kind: 'markdown',
+      text: '',
+      truncated: false,
+    });
+    expect(response.bodyUsed).toBe(true);
+  });
+
   it('throws the server message or the HTTP status', async () => {
     await expect(
       readPreview(
