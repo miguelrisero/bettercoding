@@ -189,7 +189,8 @@ Built-in browser for testing your application:
 - **Device modes**: Desktop, mobile, custom viewport
 - **Process logs**: View dev server output
 - **App ports refused**: The preview refuses the ports of the BetterCoding server and its preview proxy with HTTP 403 (Forbidden)
-- **Relayed requests**: A preview request that arrives through a paired host reaches the dev server with the `x-vk-webrtc-relayed: 1` header, so a BetterCoding server behind the preview keeps its relay refusals
+- **Direct connections**: The preview client connects directly to `localhost` or the configured backend address.
+- **Relayed requests**: BetterCoding's preview proxy sends `x-vk-webrtc-relayed: 1` upstream. A BetterCoding server applies the Files relay refusals when each forwarder keeps that header. BetterCoding's preview proxy and Vite's default proxy keep it.
 
 Toggle between views using the navbar buttons or the [command bar](/workspaces/command-bar).
 
@@ -252,9 +253,11 @@ The expandable notes section lets you document important information:
 The Files section is available only in a local deployment. It is hidden when you select a remote host.
 </Note>
 
-The expandable Files section lists every file and folder in the workspace. This includes dot files such as `.env` and `.gitignore`, gitignored files, and the `.git` and `node_modules` folders. Select a folder to open it, and use the breadcrumbs to return to a parent folder.
+For local requests, Files lists dot files such as `.env` and `.gitignore`, gitignored files, and folders such as `.git` and `node_modules`. Select a folder to open it. Use the breadcrumbs to return to a parent folder.
 
-Each folder list shows at most 2,000 entries. The limit counts the entries that remain after the list skips names, in file system order. A larger folder shows "Showing first 2000 (truncated)". The list skips names that are not valid UTF-8.
+The list, preview, download and zip routes are read-only. Workspace preparation can copy files and create configuration.
+
+Each folder list shows at most 2,000 entries. The limit counts eligible entries in file system order. A larger folder shows "Showing first 2000 (truncated)". The list includes only names with valid UTF-8.
 
 **Download folder as .zip** saves the regular files in the open folder and every folder below it. The zip skips each folder named `.git` or `node_modules` at every depth below the selected folder, names that are not valid UTF-8, symbolic links, and other special files. The download fails when the folder has more than 10,000 files or more than 2 GiB of uncompressed data. It also fails when packing takes more than 120 seconds. The zip checks the time before each entry, so one large file can take longer.
 
@@ -262,28 +265,27 @@ A Files request with a `path` value that is not valid UTF-8 after percent-decodi
 
 #### Requests through a paired host
 
-The open viewer applies to requests made on this machine. Requests that arrive through a paired host keep the refusals. These are requests through the relay tunnel, through the WebRTC relay, and through the preview proxy for one of those requests:
+Direct signed relay tunnel requests to Files get HTTP 403 (Forbidden). The WebRTC relay and marked preview hops of either relay apply these rules:
 
-- Every Files request through the relay tunnel gets HTTP 403 (Forbidden).
-- A request for a refused path gets HTTP 403 (Forbidden). Refused paths contain a secret-named file, the `.git` or `node_modules` folder, or a credential file or folder from the list below.
-- Folder lists and zips skip refused names, dot files and dot folders. Of the dot names, only a name that is exactly `.bettercoding-uploads` stays, at each folder level.
+- A request for a refused path gets HTTP 403. The rules cover secret names, `.git`, `node_modules`, and the credential names in the table.
+- Folder lists and zips omit refused names and dot names. The exact basename `.bettercoding-uploads` stays visible at each level.
 
-These credential files and folders are refused in any folder and in any letter case. A refused folder refuses everything in it.
+The credential rules match path components in any letter case. A refused folder blocks its entire subtree.
 
 | Kind | Names |
 |------|-------|
 | Folders | `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.config/gcloud` |
 | Registry and CLI tokens | `.docker/config.json`, `.dockercfg`, `gh/hosts.yml`, `.config/hub`, `.vault-token`, `.terraformrc`, `terraform.rc` |
-| Secrets and state | `.dev.vars*`, `*.tfvars`, `*.tfvars.json`, `*.tfstate`, `*.tfstate.backup`, `*.kdbx` |
-| Other credentials | `.my.cnf`, `.s3cfg`, `.boto`, `rclone.conf`, `kubeconfig*` |
-
-On this machine, the Files section opens these files.
+| Secrets and state | `.dev.vars*`, `*.tfvars`, `*.tfvars.json`, any name containing `.tfstate`, `*.kdbx` |
+| Other credentials | `.my.cnf`, `.s3cfg`, `.boto`, `rclone.conf`, `kubeconfig*`, `*.kubeconfig` |
 
 <Warning>
-The refusals bind only the Files routes. A paired client can open the terminal or the embedded SSH channel, and each gives it a shell. The refusals do not detect a hard link to a secret file under another name. A symbolic link can change between the containment check and the read.
+Relayed reads can open credential files whose paths fall outside the shared and relay-only refusal rules. A hard link can also expose a refused file under an allowed name. A symbolic link can change between the containment check and the read.
+
+A loopback forwarder that rebuilds requests from a header allow list can drop the relay marker. If it does, Files treats the forwarded request as local. A paired client can also get a shell through the terminal or the embedded SSH channel.
 </Warning>
 
-Uploads refuse secret file names, and they refuse the `.git` and `node_modules` folders as targets.
+Uploads refuse secret file names and targets inside `.git` and `node_modules`. Files checks that the resolved target stays inside the workspace root. An absolute `/link` path can contain `..` and still satisfy this containment check.
 
 On a phone, open the **Files** tab to see the same list. File rows are at least 44 pixels tall on touch screens, so they are easy to tap.
 
