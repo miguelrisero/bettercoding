@@ -74,7 +74,10 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     enabled: !isCreateMode && hasPrAttached,
   });
 
-  const { diffs } = useDiffStream(workspaceId ?? null, !isCreateMode);
+  const { diffs, isInitialized: isDiffsInitialized } = useDiffStream(
+    workspaceId ?? null,
+    !isCreateMode
+  );
 
   const diffPaths = useMemo(
     () =>
@@ -96,6 +99,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
 
   const latestDiffDataRef = useRef({
     diffs,
+    isDiffsInitialized,
     diffPaths,
     diffStats,
     gitHubComments,
@@ -109,6 +113,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   });
   latestDiffDataRef.current = {
     diffs,
+    isDiffsInitialized,
     diffPaths,
     diffStats,
     gitHubComments,
@@ -140,6 +145,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     };
   }, [
     diffs,
+    isDiffsInitialized,
     diffPaths,
     diffStats,
     gitHubComments,

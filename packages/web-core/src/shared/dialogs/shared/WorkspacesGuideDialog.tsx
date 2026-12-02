@@ -1,12 +1,15 @@
-import { useEffect, useCallback } from 'react';
+import { useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { create, useModal } from '@ebay/nice-modal-react';
 import { defineModal, type NoProps } from '@/shared/lib/modals';
+import { useUserSystem } from '@/shared/hooks/useUserSystem';
 import {
   GuideDialogShell,
   type GuideDialogTopic,
 } from '@bettercoding/ui/components/GuideDialogShell';
+
+export const WORKSPACES_GUIDE_ID = 'workspaces-guide';
 
 const TOPIC_IDS = [
   'welcome',
@@ -33,6 +36,23 @@ const TOPIC_IMAGES: Record<(typeof TOPIC_IDS)[number], string> = {
 const WorkspacesGuideDialogImpl = create<NoProps>(() => {
   const modal = useModal();
   const { t } = useTranslation('common');
+  const { config, updateAndSaveConfig } = useUserSystem();
+  const hasMarkedSeen = useRef(false);
+
+  // Every open (auto-show or the command bar action) marks the guide seen.
+  // The ref keeps a failed save from retrying in a loop.
+  useEffect(() => {
+    if (hasMarkedSeen.current || !config) return;
+    hasMarkedSeen.current = true;
+
+    const seenFeatures = config.showcases?.seen_features ?? [];
+    if (seenFeatures.includes(WORKSPACES_GUIDE_ID)) return;
+
+    void updateAndSaveConfig({
+      showcases: { seen_features: [...seenFeatures, WORKSPACES_GUIDE_ID] },
+    });
+  }, [config, updateAndSaveConfig]);
+
   const topics: GuideDialogTopic[] = TOPIC_IDS.map((topicId) => ({
     id: topicId,
     title: t(`workspacesGuide.${topicId}.title`),

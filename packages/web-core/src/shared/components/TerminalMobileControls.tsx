@@ -10,7 +10,7 @@ import {
 } from '@phosphor-icons/react';
 
 import { cn } from '@/shared/lib/utils';
-import { useIsTouchDevice } from '@/shared/hooks/useIsMobile';
+import { useIsMobile, useIsTouchDevice } from '@/shared/hooks/useIsMobile';
 import { extractViewportText } from '@/shared/lib/terminalViewportText';
 import {
   clampTerminalFontSize,
@@ -46,7 +46,8 @@ const BUTTON_CLASS =
  *
  * Mounted as a sibling of (NOT inside) the xterm element so taps never reach
  * xterm's focus/selection handling. Collapsible and pinned top-right so it
- * can't cover claude's bottom input. Every action gives explicit feedback
+ * can't cover claude's bottom input; on phones it is a row above the
+ * terminal so it covers no output. Every action gives explicit feedback
  * (mobile clipboard calls fail silently otherwise).
  */
 export function TerminalMobileControls({
@@ -54,6 +55,7 @@ export function TerminalMobileControls({
   refit,
 }: TerminalMobileControlsProps) {
   const isTouch = useIsTouchDevice();
+  const isMobile = useIsMobile();
   const [expanded, setExpanded] = useState(true);
   const [status, setStatus] = useState<string | null>(null);
   const statusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -157,11 +159,19 @@ export function TerminalMobileControls({
 
   return (
     <div
-      className="absolute top-1 right-1 z-10 flex items-center gap-1"
-      style={{
-        paddingTop: 'env(safe-area-inset-top, 0px)',
-        paddingRight: 'env(safe-area-inset-right, 0px)',
-      }}
+      className={
+        isMobile
+          ? 'relative flex shrink-0 items-center justify-end gap-1 pb-1'
+          : 'absolute top-1 right-1 z-10 flex items-center gap-1'
+      }
+      style={
+        isMobile
+          ? undefined
+          : {
+              paddingTop: 'env(safe-area-inset-top, 0px)',
+              paddingRight: 'env(safe-area-inset-right, 0px)',
+            }
+      }
       onPointerDown={stop}
       onTouchStart={stop}
       onMouseDown={stop}
@@ -171,7 +181,11 @@ export function TerminalMobileControls({
         <span
           role="status"
           aria-live="polite"
-          className="rounded bg-secondary border px-2 py-1 text-xs text-normal"
+          className={cn(
+            'rounded bg-secondary border px-2 py-1 text-xs text-normal',
+            // The phone row has no room left; float the brief status below it.
+            isMobile && 'pointer-events-none absolute right-0 top-full z-10'
+          )}
         >
           {status}
         </span>

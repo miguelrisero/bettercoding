@@ -272,7 +272,7 @@ export function LandingPage() {
   }
 
   return (
-    <div className="h-screen bg-primary flex items-center justify-center p-double">
+    <div className="h-screen bg-primary flex items-center justify-center p-double max-md:h-dvh">
       {isTauriApp() && (
         <div
           data-tauri-drag-region
@@ -293,6 +293,7 @@ export function LandingPage() {
                   value={link.label}
                   variant="tertiary"
                   actionIcon={link.icon}
+                  className="touch-target"
                   onClick={() => openExternalLink(link.href)}
                 />
               ))}
@@ -316,7 +317,7 @@ export function LandingPage() {
 
         {/* 3-column grid */}
         <div className="min-h-0 flex-1 overflow-y-auto px-double pb-double">
-          <div className="grid grid-cols-3 gap-double">
+          <div className="grid grid-cols-3 gap-double max-md:grid-cols-1">
             {/* Column 1: Coding Agent */}
             <section className="space-y-half">
               <h2 className="text-sm font-medium text-high">Coding Agent</h2>
@@ -330,7 +331,7 @@ export function LandingPage() {
                       type="button"
                       onClick={() => setSelectedAgent(agent)}
                       className={cn(
-                        'flex items-center gap-base rounded-sm border px-base py-half text-left',
+                        'touch-target flex items-center gap-base rounded-sm border px-base py-half text-left',
                         selected
                           ? 'border-brand bg-brand/10'
                           : 'border-border bg-panel hover:bg-primary'
@@ -368,7 +369,7 @@ export function LandingPage() {
                       type="button"
                       onClick={() => setEditorType(editor)}
                       className={cn(
-                        'flex items-center gap-base rounded-sm border px-base py-half text-left',
+                        'touch-target flex items-center gap-base rounded-sm border px-base py-half text-left',
                         selected
                           ? 'border-brand bg-brand/10'
                           : 'border-border bg-panel hover:bg-primary'
@@ -431,7 +432,7 @@ export function LandingPage() {
                       type="button"
                       onClick={() => handleSoundSelect(option.value)}
                       className={cn(
-                        'flex items-center gap-base rounded-sm border px-base py-half text-left',
+                        'touch-target flex items-center gap-base rounded-sm border px-base py-half text-left',
                         selected
                           ? 'border-brand bg-brand/10'
                           : 'border-border bg-panel hover:bg-primary'
@@ -460,7 +461,7 @@ export function LandingPage() {
                   type="button"
                   onClick={() => setSoundEnabled(false)}
                   className={cn(
-                    'flex items-center gap-base rounded-sm border px-base py-half text-left',
+                    'touch-target flex items-center gap-base rounded-sm border px-base py-half text-left',
                     !soundEnabled
                       ? 'border-brand bg-brand/10'
                       : 'border-border bg-panel hover:bg-primary'
@@ -492,6 +493,7 @@ export function LandingPage() {
             value={saving ? 'Saving...' : 'Continue'}
             onClick={handleContinue}
             disabled={!canContinue}
+            className="touch-target"
           />
         </div>
       </div>
