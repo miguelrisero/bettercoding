@@ -489,7 +489,10 @@ impl GitService {
             .into_iter()
             .flatten()
             .any(|path| {
-                is_refused_path(path) || extra_refusal.is_some_and(|refused| refused(path))
+                // A replacement character from lossy decoding can point to a different file.
+                path.contains('\u{FFFD}')
+                    || is_refused_path(path)
+                    || extra_refusal.is_some_and(|refused| refused(path))
             });
 
         // Decide if we should omit content by size (either side)

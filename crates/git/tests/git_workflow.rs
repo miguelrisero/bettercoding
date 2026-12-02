@@ -467,6 +467,32 @@ fn local_worktree_diff_hides_a_refused_path_with_a_quote() {
     assert!(readme.new_content.as_deref() == Some("After\n"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn worktree_diff_hides_contents_when_a_lossy_path_matches_a_sibling() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let td = TempDir::new().unwrap();
+    let repo_path = init_repo_main(&td);
+    let s = GitService::new();
+    let invalid_path = repo_path.join(OsStr::from_bytes(b"entry-\xff.txt"));
+    let decoded_path = "entry-\u{FFFD}.txt";
+    fs::write(&invalid_path, "fixture before\n").unwrap();
+    write_file(&repo_path, decoded_path, "sibling fixture\n");
+    assert!(s.commit(&repo_path, "baseline").unwrap());
+    let base_commit = s.get_head_commit(&repo_path).unwrap();
+
+    fs::write(&invalid_path, "fixture after\n").unwrap();
+    let diffs = s.get_diffs(&repo_path, &base_commit, None).unwrap();
+    assert_eq!(diffs.len(), 1);
+    let diff = &diffs[0];
+    assert_eq!(diff.old_path.as_deref(), Some(decoded_path));
+    assert_eq!(diff.new_path.as_deref(), Some(decoded_path));
+    assert!(diff.hidden && diff.content_omitted);
+    assert!(diff.old_content.is_none() && diff.new_content.is_none());
+    assert!(matches!(diff.change, DiffChangeKind::Modified));
+}
+
 #[test]
 fn filtered_worktree_diff_keeps_a_rename_from_a_secret_name_hidden() {
     let td = TempDir::new().unwrap();
