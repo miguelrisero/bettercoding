@@ -22,6 +22,7 @@ import { useScrollSyncStateMachine } from '@/shared/hooks/useScrollSyncStateMach
 import { useFileInViewStore } from '@/shared/stores/useFileInViewStore';
 import {
   useDiffs,
+  useIsDiffsInitialized,
   useShowGitHubComments,
   useGetGitHubCommentsForFile,
 } from '@/shared/stores/useWorkspaceDiffStore';
@@ -601,6 +602,7 @@ export const ChangesPanelContainer = memo(function ChangesPanelContainer({
   const { t } = useTranslation('common');
   const isMobile = useIsMobile();
   const diffs = useDiffs();
+  const isDiffsInitialized = useIsDiffsInitialized();
   const { registerScrollToFile } = useChangesView();
   const [processedPaths] = useState(() => new Set<string>());
   const [mountedCount, setMountedCount] = useState(0);
@@ -855,8 +857,8 @@ export const ChangesPanelContainer = memo(function ChangesPanelContainer({
   }, [registerScrollToFile, handleScrollToFile]);
 
   // Desktop shows "No changed files" in the sidebar; the phone tab has only
-  // this panel.
-  if (isMobile && diffItems.length === 0) {
+  // this panel. Before the first snapshot or on error, the panel stays empty.
+  if (isMobile && isDiffsInitialized && diffItems.length === 0) {
     return (
       <div className="w-full h-full bg-secondary flex items-center justify-center px-base text-low">
         <p className="text-sm">{t('empty.noChanges')}</p>
