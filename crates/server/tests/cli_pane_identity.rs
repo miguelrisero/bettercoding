@@ -4736,7 +4736,8 @@ async fn guarded_restore_rejects_wrong_processes(
                 .map(|entry| entry.unwrap().path())
                 .find(|path| !before.contains(path) && path.join("issued").is_file())
                 .unwrap();
-            // Preserve the receipt after the route drops its last attempt reference.
+            // Keep the receipts from the helper's own cleanup. The route's drop still removes
+            // them when `finished` already exists.
             symlink("fixture-missing/marker", attempt.join("abandoned")).unwrap();
             Some(attempt)
         } else {
@@ -4830,33 +4831,60 @@ async fn guarded_restore_rejects_wrong_processes(
                 )
                 .unwrap();
                 let receipts = receipts.as_ref().unwrap();
+                let listing = || {
+                    fs::read_dir(receipts).map(|entries| {
+                        entries
+                            .flatten()
+                            .map(|entry| entry.file_name())
+                            .collect::<Vec<_>>()
+                    })
+                };
                 // The HTTP waiter starts before restore. The helper's clock starts at spawn,
                 // which precedes this response, so its 30 s CLAUDE_CONFIRMATION_TIMEOUT
-                // (local-deployment pty.rs) ends within 30 s. The receipt follows the helper's
-                // cleanup of both processes (2 s TERM grace) and its reservation release.
+                // (local-deployment pty.rs) ends within 30 s. The helper then stops both
+                // processes (2 s TERM grace), releases its reservation and writes `blocked`,
+                // then `finished`. The route drops its last attempt reference before it
+                // responds. If `finished` exists at that drop, the drop removes the receipts.
                 let helper_deadline =
                     tokio::time::Instant::now() + std::time::Duration::from_secs(30 + 10);
                 tokio::time::timeout_at(helper_deadline, async {
-                    while !receipts.join("finished").is_file() {
+                    while receipts.exists() && !receipts.join("finished").is_file() {
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
                 })
                 .await
-                .expect("wrong-uuid: helper did not publish its completion receipt");
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "wrong-uuid: helper did not publish its completion receipt; body: {body}; receipts: {:?}",
+                        listing()
+                    )
+                });
+                // `.launcher-ready` holds the launcher and its parent, the helper.
                 for pid in launcher.split_whitespace().chain(native.split_whitespace()) {
                     wait_process_exit(pid.parse().unwrap()).await;
                 }
-                assert_eq!(
-                    fs::read_to_string(receipts.join("blocked")).unwrap().trim(),
-                    "Claude resume blocked: Claude confirmation deadline expired. Use Restart to retry."
-                );
+                let reason = "Claude resume blocked: Claude confirmation deadline expired. Use Restart to retry.";
+                if receipts.exists() {
+                    assert_eq!(
+                        fs::read_to_string(receipts.join("blocked")).unwrap().trim(),
+                        reason,
+                        "receipts: {:?}",
+                        listing()
+                    );
+                    fs::remove_dir_all(receipts).unwrap();
+                } else {
+                    // The route read `blocked` (or its own deadline ended), then removed the receipts.
+                    assert!(
+                        body.contains(reason) || body.contains("Claude resume pending"),
+                        "{body}"
+                    );
+                }
                 assert!(
                     WorkspaceSpawnReservation::find(pool, workspace)
                         .await
                         .unwrap()
                         .is_none()
                 );
-                fs::remove_dir_all(receipts).unwrap();
             } else {
                 assert!(
                     body.contains("Claude resume pending")

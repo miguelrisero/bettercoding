@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useDropzone } from 'react-dropzone';
 import {
@@ -19,6 +19,8 @@ import {
 import { ApiError, workspaceFilesApi } from '@/shared/lib/api';
 import { cn, formatFileSize } from '@/shared/lib/utils';
 import type { WorkspaceFileEntry } from 'shared/types';
+import { WorkspaceFileViewer } from './WorkspaceFileViewer';
+import { clearStaleFileHash, closeFileViewer } from './filePreview';
 
 interface WorkspaceFilesPanelProps {
   workspaceId: string;
@@ -45,6 +47,27 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
     files: File[];
     targetPath: string | undefined;
   } | null>(null);
+  // File open in the viewer. A `#file` history entry lets Back close it.
+  const [viewing, setViewing] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      if (window.location.hash !== '#file') setViewing(null);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  const openFile = useCallback((filePath: string) => {
+    clearStaleFileHash();
+    window.location.hash = 'file';
+    setViewing(filePath);
+  }, []);
+
+  const closeFile = useCallback(
+    () => closeFileViewer(() => setViewing(null)),
+    []
+  );
 
   const {
     data: listing,
@@ -133,191 +156,204 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
       : `${DROP_FOLDER}/`;
 
   return (
-    <div
-      {...getRootProps()}
-      className="relative flex flex-col flex-1 min-h-0 w-full text-base"
-    >
-      <input {...getInputProps()} />
+    <>
+      <div
+        {...getRootProps()}
+        className="relative flex flex-col flex-1 min-h-0 w-full text-base"
+      >
+        <input {...getInputProps()} />
 
-      {/* Breadcrumbs */}
-      <div className="flex items-center gap-half flex-wrap px-base py-half border-b text-low">
-        <button
-          type="button"
-          onClick={() => navigateTo('')}
-          className={cn(
-            'flex items-center hover:text-normal touch-target',
-            path === '' && 'text-normal'
-          )}
-          title="Workspace root"
-        >
-          <HouseIcon className="size-icon-xs" weight="bold" />
-        </button>
-        {crumbs.map((crumb, index) => (
-          <span key={index} className="flex items-center gap-half min-w-0">
-            <CaretRightIcon className="size-icon-xs shrink-0" />
+        {/* Breadcrumbs */}
+        <div className="flex items-center gap-half flex-wrap px-base py-half border-b text-low">
+          <button
+            type="button"
+            onClick={() => navigateTo('')}
+            className={cn(
+              'flex items-center hover:text-normal touch-target',
+              path === '' && 'text-normal'
+            )}
+            title="Workspace root"
+          >
+            <HouseIcon className="size-icon-xs" weight="bold" />
+          </button>
+          {crumbs.map((crumb, index) => (
+            <span key={index} className="flex items-center gap-half min-w-0">
+              <CaretRightIcon className="size-icon-xs shrink-0" />
+              <button
+                type="button"
+                onClick={() => navigateTo(crumbTargetPath(index))}
+                className={cn(
+                  'truncate hover:text-normal touch-target',
+                  index === crumbs.length - 1 && 'text-normal'
+                )}
+                title={crumb}
+              >
+                {crumb}
+              </button>
+            </span>
+          ))}
+          <button
+            type="button"
+            onClick={() => refetch()}
+            className="ml-auto shrink-0 hover:text-normal touch-target"
+            title="Refresh"
+          >
+            <ArrowClockwiseIcon
+              className={cn('size-icon-xs', isFetching && 'animate-spin')}
+              weight="bold"
+            />
+          </button>
+        </div>
+
+        {/* Upload controls */}
+        <div className="flex items-center gap-half px-base py-half border-b">
+          <div className="flex items-center rounded border overflow-hidden text-xs">
             <button
               type="button"
-              onClick={() => navigateTo(crumbTargetPath(index))}
+              onClick={() => setUploadTarget('drop')}
               className={cn(
-                'truncate hover:text-normal touch-target',
-                index === crumbs.length - 1 && 'text-normal'
+                'px-base py-half touch-target',
+                uploadTarget === 'drop'
+                  ? 'bg-panel text-normal'
+                  : 'text-low hover:text-normal'
               )}
-              title={crumb}
+              title={`Upload into ${DROP_FOLDER}`}
             >
-              {crumb}
+              Drop folder
             </button>
-          </span>
-        ))}
-        <button
-          type="button"
-          onClick={() => refetch()}
-          className="ml-auto shrink-0 hover:text-normal touch-target"
-          title="Refresh"
-        >
-          <ArrowClockwiseIcon
-            className={cn('size-icon-xs', isFetching && 'animate-spin')}
-            weight="bold"
-          />
-        </button>
-      </div>
-
-      {/* Upload controls */}
-      <div className="flex items-center gap-half px-base py-half border-b">
-        <div className="flex items-center rounded border overflow-hidden text-xs">
+            <button
+              type="button"
+              onClick={() => setUploadTarget('current')}
+              className={cn(
+                'px-base py-half border-l touch-target',
+                uploadTarget === 'current'
+                  ? 'bg-panel text-normal'
+                  : 'text-low hover:text-normal'
+              )}
+              title="Upload into the current folder"
+            >
+              This folder
+            </button>
+          </div>
           <button
             type="button"
-            onClick={() => setUploadTarget('drop')}
-            className={cn(
-              'px-base py-half touch-target',
-              uploadTarget === 'drop'
-                ? 'bg-panel text-normal'
-                : 'text-low hover:text-normal'
-            )}
-            title={`Upload into ${DROP_FOLDER}`}
-          >
-            Drop folder
-          </button>
-          <button
-            type="button"
-            onClick={() => setUploadTarget('current')}
-            className={cn(
-              'px-base py-half border-l touch-target',
-              uploadTarget === 'current'
-                ? 'bg-panel text-normal'
-                : 'text-low hover:text-normal'
-            )}
-            title="Upload into the current folder"
-          >
-            This folder
-          </button>
-        </div>
-        <button
-          type="button"
-          onClick={open}
-          disabled={isUploading}
-          className="ml-auto flex items-center gap-half px-base py-half rounded border text-low hover:text-normal disabled:opacity-50"
-          title="Upload files"
-        >
-          {isUploading ? (
-            <SpinnerIcon className="size-icon-xs animate-spin" />
-          ) : (
-            <UploadSimpleIcon className="size-icon-xs" weight="bold" />
-          )}
-          <span>Upload</span>
-        </button>
-      </div>
-
-      {/* Conflict / error banners */}
-      {conflict && (
-        <div className="flex items-center gap-half px-base py-half border-b bg-panel text-normal">
-          <WarningIcon className="size-icon-xs shrink-0 text-brand" />
-          <span className="flex-1 truncate">File exists — replace?</span>
-          <button
-            type="button"
-            onClick={() => runUpload(conflict.files, conflict.targetPath, true)}
+            onClick={open}
             disabled={isUploading}
-            className="flex items-center gap-half text-brand hover:opacity-80 disabled:opacity-50"
+            className="ml-auto flex items-center gap-half px-base py-half rounded border text-low hover:text-normal disabled:opacity-50"
+            title="Upload files"
           >
-            <CheckIcon className="size-icon-xs" weight="bold" />
-            Replace
+            {isUploading ? (
+              <SpinnerIcon className="size-icon-xs animate-spin" />
+            ) : (
+              <UploadSimpleIcon className="size-icon-xs" weight="bold" />
+            )}
+            <span>Upload</span>
           </button>
-          <button
-            type="button"
-            onClick={() => setConflict(null)}
+        </div>
+
+        {/* Conflict / error banners */}
+        {conflict && (
+          <div className="flex items-center gap-half px-base py-half border-b bg-panel text-normal">
+            <WarningIcon className="size-icon-xs shrink-0 text-brand" />
+            <span className="flex-1 truncate">File exists — replace?</span>
+            <button
+              type="button"
+              onClick={() =>
+                runUpload(conflict.files, conflict.targetPath, true)
+              }
+              disabled={isUploading}
+              className="flex items-center gap-half text-brand hover:opacity-80 disabled:opacity-50"
+            >
+              <CheckIcon className="size-icon-xs" weight="bold" />
+              Replace
+            </button>
+            <button
+              type="button"
+              onClick={() => setConflict(null)}
+              className="flex items-center gap-half text-low hover:text-normal"
+            >
+              <XIcon className="size-icon-xs" weight="bold" />
+              Cancel
+            </button>
+          </div>
+        )}
+        {uploadError && (
+          <div className="flex items-center gap-half px-base py-half border-b text-error">
+            <WarningIcon className="size-icon-xs shrink-0" />
+            <span className="flex-1 truncate">{uploadError}</span>
+            <button
+              type="button"
+              onClick={() => setUploadError(null)}
+              className="hover:opacity-80"
+            >
+              <XIcon className="size-icon-xs" weight="bold" />
+            </button>
+          </div>
+        )}
+
+        {/* Listing */}
+        <div className="flex-1 min-h-0 overflow-y-auto">
+          {isLoading ? (
+            <div className="flex items-center justify-center py-double">
+              <SpinnerIcon className="size-icon-sm animate-spin text-low" />
+            </div>
+          ) : isError ? (
+            <div className="px-base py-base text-error text-sm">
+              {error instanceof Error ? error.message : 'Failed to load files'}
+            </div>
+          ) : !listing || listing.entries.length === 0 ? (
+            <div className="px-base py-base text-low text-sm">
+              This folder is empty.
+            </div>
+          ) : (
+            <ul>
+              {listing.entries.map((entry) => (
+                <FileRow
+                  key={entry.path}
+                  workspaceId={workspaceId}
+                  entry={entry}
+                  onOpenDir={() => navigateTo(joinPath(path, entry.name))}
+                  onOpenFile={() => openFile(entry.path)}
+                />
+              ))}
+            </ul>
+          )}
+          {listing?.truncated && (
+            <div className="px-base py-half text-low text-xs">
+              Showing first {listing.entries.length} (truncated)
+            </div>
+          )}
+        </div>
+
+        {/* Footer: download current folder as zip */}
+        <div className="flex items-center gap-half px-base py-half border-t">
+          <a
+            href={workspaceFilesApi.downloadZipUrl(workspaceId, path)}
+            download
             className="flex items-center gap-half text-low hover:text-normal"
+            title="Download this folder as a .zip"
           >
-            <XIcon className="size-icon-xs" weight="bold" />
-            Cancel
-          </button>
+            <FileZipIcon className="size-icon-xs" weight="bold" />
+            <span>Download folder as .zip</span>
+          </a>
         </div>
-      )}
-      {uploadError && (
-        <div className="flex items-center gap-half px-base py-half border-b text-error">
-          <WarningIcon className="size-icon-xs shrink-0" />
-          <span className="flex-1 truncate">{uploadError}</span>
-          <button
-            type="button"
-            onClick={() => setUploadError(null)}
-            className="hover:opacity-80"
-          >
-            <XIcon className="size-icon-xs" weight="bold" />
-          </button>
-        </div>
-      )}
 
-      {/* Listing */}
-      <div className="flex-1 min-h-0 overflow-y-auto">
-        {isLoading ? (
-          <div className="flex items-center justify-center py-double">
-            <SpinnerIcon className="size-icon-sm animate-spin text-low" />
-          </div>
-        ) : isError ? (
-          <div className="px-base py-base text-error text-sm">
-            {error instanceof Error ? error.message : 'Failed to load files'}
-          </div>
-        ) : !listing || listing.entries.length === 0 ? (
-          <div className="px-base py-base text-low text-sm">
-            This folder is empty.
-          </div>
-        ) : (
-          <ul>
-            {listing.entries.map((entry) => (
-              <FileRow
-                key={entry.path}
-                workspaceId={workspaceId}
-                entry={entry}
-                onOpenDir={() => navigateTo(joinPath(path, entry.name))}
-              />
-            ))}
-          </ul>
-        )}
-        {listing?.truncated && (
-          <div className="px-base py-half text-low text-xs">
-            Showing first {listing.entries.length} (truncated)
+        {/* Drag overlay */}
+        {isDragActive && (
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-primary/80 border-2 border-dashed border-brand pointer-events-none">
+            <span className="text-normal">Drop to upload to {targetLabel}</span>
           </div>
         )}
       </div>
-
-      {/* Footer: download current folder as zip */}
-      <div className="flex items-center gap-half px-base py-half border-t">
-        <a
-          href={workspaceFilesApi.downloadZipUrl(workspaceId, path)}
-          download
-          className="flex items-center gap-half text-low hover:text-normal"
-          title="Download this folder as a .zip"
-        >
-          <FileZipIcon className="size-icon-xs" weight="bold" />
-          <span>Download folder as .zip</span>
-        </a>
-      </div>
-
-      {/* Drag overlay */}
-      {isDragActive && (
-        <div className="absolute inset-0 z-10 flex items-center justify-center bg-primary/80 border-2 border-dashed border-brand pointer-events-none">
-          <span className="text-normal">Drop to upload to {targetLabel}</span>
-        </div>
+      {/* Outside the drop zone: React events bubble through the portal. */}
+      {viewing && (
+        <WorkspaceFileViewer
+          workspaceId={workspaceId}
+          path={viewing}
+          onClose={closeFile}
+        />
       )}
-    </div>
+    </>
   );
 }
 
@@ -325,9 +361,10 @@ interface FileRowProps {
   workspaceId: string;
   entry: WorkspaceFileEntry;
   onOpenDir: () => void;
+  onOpenFile: () => void;
 }
 
-function FileRow({ workspaceId, entry, onOpenDir }: FileRowProps) {
+function FileRow({ workspaceId, entry, onOpenDir, onOpenFile }: FileRowProps) {
   const Icon = entry.is_dir ? FolderSimpleIcon : FileIcon;
 
   return (
@@ -336,7 +373,7 @@ function FileRow({ workspaceId, entry, onOpenDir }: FileRowProps) {
         <button
           type="button"
           onClick={onOpenDir}
-          className="flex items-center gap-half min-w-0 flex-1 text-normal"
+          className="flex items-center gap-half min-w-0 flex-1 text-normal [@media(hover:none)]:min-h-11"
           title={entry.name}
         >
           <Icon className="size-icon-xs shrink-0 text-low" weight="bold" />
@@ -350,7 +387,20 @@ function FileRow({ workspaceId, entry, onOpenDir }: FileRowProps) {
           href={workspaceFilesApi.previewUrl(workspaceId, entry.path)}
           target="_blank"
           rel="noopener noreferrer"
-          className="flex items-center gap-half min-w-0 flex-1 text-normal rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand focus-visible:ring-inset"
+          onClick={(e) => {
+            // Modified clicks keep the browser default (new tab or window).
+            if (
+              e.button !== 0 ||
+              e.metaKey ||
+              e.ctrlKey ||
+              e.shiftKey ||
+              e.altKey
+            )
+              return;
+            e.preventDefault();
+            onOpenFile();
+          }}
+          className="flex items-center gap-half min-w-0 flex-1 text-normal rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand focus-visible:ring-inset [@media(hover:none)]:min-h-11"
           title={entry.name}
         >
           <Icon className="size-icon-xs shrink-0 text-low" weight="bold" />

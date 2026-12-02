@@ -31,6 +31,8 @@ const noopSetShowGitHubComments = () => {};
 
 interface WorkspaceDiffData {
   diffs: Diff[];
+  /** True after the diff stream delivers its first snapshot. */
+  isDiffsInitialized: boolean;
   diffPaths: Set<string>;
   diffStats: DiffStats;
   gitHubComments: UnifiedPrComment[];
@@ -52,6 +54,7 @@ interface WorkspaceDiffState extends WorkspaceDiffData {
 
 const DEFAULT_DATA: WorkspaceDiffData = {
   diffs: EMPTY_DIFFS,
+  isDiffsInitialized: false,
   diffPaths: EMPTY_DIFF_PATHS,
   diffStats: EMPTY_DIFF_STATS,
   gitHubComments: EMPTY_COMMENTS,
@@ -81,6 +84,9 @@ export const useWorkspaceDiffStore = create<WorkspaceDiffState>()((set) => ({
 // ---------------------------------------------------------------------------
 
 export const useDiffs = () => useWorkspaceDiffStore((s) => s.diffs);
+
+export const useIsDiffsInitialized = () =>
+  useWorkspaceDiffStore((s) => s.isDiffsInitialized);
 
 export const useDiffPaths = () => useWorkspaceDiffStore((s) => s.diffPaths);
 
