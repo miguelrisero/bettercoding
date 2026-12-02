@@ -6061,7 +6061,8 @@ mod tests {
     fn replaced_executable_keeps_launching_the_pinned_build() {
         use std::{
             os::unix::{fs::MetadataExt, process::CommandExt},
-            process::Stdio,
+            process::{Command, Stdio},
+            time::Duration,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server");
@@ -6074,14 +6075,16 @@ mod tests {
         std::fs::rename(&next, &path).unwrap();
         let launch = executable.launch_path();
         assert_ne!(launch, path);
-        let mut child = std::process::Command::new(&launch)
-            .arg0("cat")
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pinned = executable.runs_in(child.id());
-        let details = (!pinned).then(|| {
-            let proc_exe = format!("/proc/{}/exe", child.id());
+        let mut command = Command::new(&launch);
+        command.arg0("cat").stdin(Stdio::piped());
+        // Force the fork path so spawn waits for exec via the CLOEXEC error pipe.
+        unsafe { command.pre_exec(|| Ok(())) };
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        let start = process_start(pid);
+        let pinned = executable.runs_in(pid);
+        let diagnostics = |pid| {
+            let proc_exe = format!("/proc/{pid}/exe");
             let identity = |info: std::fs::Metadata| (info.dev(), info.ino());
             let proc_identity = std::fs::metadata(&proc_exe).map(identity);
             let proc_target = std::fs::read_link(&proc_exe);
@@ -6091,19 +6094,57 @@ mod tests {
                 "{proc_exe}: {proc_identity:?} -> {proc_target:?}; \
                  pinned dev/inode: {pinned_identity:?}; launch: {launch:?} -> {launch_target:?}"
             )
-        });
+        };
+        let mut details = (!pinned).then(|| diagnostics(pid));
         drop(child.stdin.take());
-        let kill = (!pinned).then(|| child.kill());
-        let status = child.wait();
+        let mut deadline = Instant::now() + Duration::from_secs(10);
+        let mut term = None;
+        let mut kill = None;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Ok(status);
+            }
+            if Instant::now() >= deadline {
+                let details = details.get_or_insert_with(|| diagnostics(pid));
+                assert!(
+                    start.is_some() && process_start(pid) == start,
+                    "cannot verify the pinned build child before cleanup; {details}"
+                );
+                if term.is_some() {
+                    kill = Some(child.kill());
+                    break child.wait();
+                }
+                // The unreaped direct child pins this PID until wait completes.
+                term = Some(if unsafe { libc::kill(pid as i32, libc::SIGTERM) } == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                });
+                deadline = Instant::now() + RESUME_TERM_GRACE;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let details = details.as_deref().unwrap_or_default();
+        assert!(
+            term.is_none(),
+            "the pinned build child did not exit after EOF; wait: {status:?}; \
+             TERM error: {term:?}; kill: {kill:?}; {details}"
+        );
         assert!(
             pinned,
-            "the descriptor path must run the pinned build; wait: {status:?}; kill: {kill:?}; {}",
-            details.as_deref().unwrap_or_default()
+            "the descriptor path must run the pinned build; wait: {status:?}; {details}"
         );
         status.unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(executable.launch_path(), launch);
     }
+
+    #[cfg(target_os = "linux")]
+    const CONFIRMED_FIXTURE_HOLD: std::time::Duration = std::time::Duration::from_secs(
+        CLAUDE_CONFIRMATION_TIMEOUT.as_secs() + 2 * CONFIRMED_POLL_INTERVAL.as_secs(),
+    );
+    #[cfg(target_os = "linux")]
+    const NORMAL_EXIT_OBSERVATION_GAP: std::time::Duration = std::time::Duration::from_secs(5);
 
     #[cfg(target_os = "linux")]
     fn run_supervisor_fixture(name: &str) -> bool {
@@ -6130,7 +6171,13 @@ mod tests {
             .unwrap();
         let pid = child.id();
         let start = process_start(pid).expect("fixture process start time");
-        let deadline = Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT + Duration::from_secs(15);
+        let cleanup_allowance = RESUME_TERM_GRACE + Duration::from_secs(5);
+        // Budget for the normal-exit case, which includes the longest post-confirmation hold.
+        let deadline = Instant::now()
+            + CLAUDE_CONFIRMATION_TIMEOUT
+            + CONFIRMED_FIXTURE_HOLD
+            + NORMAL_EXIT_OBSERVATION_GAP
+            + cleanup_allowance;
         let (status, timed_out) = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break (status, false);
@@ -6300,13 +6347,12 @@ mod tests {
                 } else {
                     r#"printf claude > /proc/self/comm; read -r gate; /bin/sleep "$1"; exit 23"#
                 };
-                let hold = CLAUDE_CONFIRMATION_TIMEOUT + 2 * CONFIRMED_POLL_INTERVAL;
                 let mut child = Command::new("/bin/sh")
                     .args([
                         "-ec",
                         script,
                         "fixture-launcher",
-                        &hold.as_secs().to_string(),
+                        &CONFIRMED_FIXTURE_HOLD.as_secs().to_string(),
                         "--resume",
                         NATIVE_ID,
                     ])
@@ -6374,12 +6420,13 @@ mod tests {
                         "-ec",
                         r#"
                         /bin/sh -ec 'printf claude > /proc/self/comm; read -r gate; /bin/sleep "$1"; exit 0' fixture-claude "$1" --resume "$2"
-                        /bin/sleep 2
+                        /bin/sleep "$3"
                         exit 7
                         "#,
                         "fixture-launcher",
-                        &(CLAUDE_CONFIRMATION_TIMEOUT.as_secs() + 1).to_string(),
+                        &CONFIRMED_FIXTURE_HOLD.as_secs().to_string(),
                         NATIVE_ID,
+                        &NORMAL_EXIT_OBSERVATION_GAP.as_secs().to_string(),
                     ])
                     .stdin(Stdio::piped())
                     .spawn()?;
