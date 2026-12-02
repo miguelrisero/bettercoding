@@ -60,6 +60,9 @@ pub struct CreateWakeupRequest {
 
 /// Lower bound on the retry interval so a misconfiguration can't hammer the pane.
 const MIN_RETRY_INTERVAL_SECS: i64 = 60;
+/// Upper bound on the retry interval (one week), so the supervisor's time math
+/// stays in range.
+const MAX_RETRY_INTERVAL_SECS: i64 = 7 * 24 * 60 * 60;
 
 async fn status_for(
     deployment: &DeploymentImpl,
@@ -102,7 +105,7 @@ async fn apply_upsert(
     let retry_interval_secs = payload
         .retry_interval_secs
         .unwrap_or(LoopAutomation::DEFAULT_RETRY_INTERVAL_SECS)
-        .max(MIN_RETRY_INTERVAL_SECS);
+        .clamp(MIN_RETRY_INTERVAL_SECS, MAX_RETRY_INTERVAL_SECS);
     let continuation_prompt = payload
         .continuation_prompt
         .filter(|p| !p.trim().is_empty())

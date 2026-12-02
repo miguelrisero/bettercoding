@@ -903,14 +903,24 @@ async fn schedule_retry<P: Panes>(
     if ScheduledWakeup::has_pending(pool, wid, kind).await? {
         return Ok(());
     }
+    // Stored values may predate the API's bounds, so the time math is checked.
     let fire_at = match &signal {
         LimitSignal::RateLimited => {
-            now + chrono::Duration::seconds(policy.retry_interval_secs.max(1))
+            chrono::Duration::try_seconds(policy.retry_interval_secs.max(1))
+                .and_then(|interval| now.checked_add_signed(interval))
         }
-        LimitSignal::Overloaded => now + chrono::Duration::seconds(OVERLOAD_BACKOFF_SECS),
-        LimitSignal::UsageLimited { reset_at } => usage_wake_at(*reset_at, now),
+        LimitSignal::Overloaded => Some(now + chrono::Duration::seconds(OVERLOAD_BACKOFF_SECS)),
+        LimitSignal::UsageLimited { reset_at } => Some(usage_wake_at(*reset_at, now)),
     };
-    ScheduledWakeup::create(pool, wid, fire_at, kind, None, policy.attempts_used + 1).await?;
+    let Some(fire_at) = fire_at else {
+        tracing::warn!(
+            "loop: retry interval {}s for workspace {wid} is out of range; no retry queued",
+            policy.retry_interval_secs
+        );
+        return Ok(());
+    };
+    let attempt = policy.attempts_used.saturating_add(1);
+    ScheduledWakeup::create(pool, wid, fire_at, kind, None, attempt).await?;
     tracing::info!(
         "loop: {} on workspace {wid}; wake at {fire_at}",
         kind.as_str()
