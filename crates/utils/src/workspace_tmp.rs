@@ -55,15 +55,69 @@ fn validate_metadata(metadata: &std::fs::Metadata, owner: u32) -> io::Result<()>
 
 #[cfg(unix)]
 fn ensure_in(root: &Path, workspace_id: Uuid) -> io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    use nix::libc;
 
     let path = path_in(root, workspace_id);
     match std::fs::DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // A /tmp sweep plus `mkdir -p` under umask 002 leaves an owned 0775 directory.
+            let directory = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)?;
+            let metadata = directory.metadata()?;
+            let (euid, egid) = (nix::unistd::geteuid(), nix::unistd::getegid());
+            let facts = RepairFacts {
+                is_dir: metadata.is_dir(),
+                uid: metadata.uid(),
+                euid: euid.as_raw(),
+                mode: metadata.mode(),
+                gid: metadata.gid(),
+                egid: egid.as_raw(),
+            };
+            let lookup = || {
+                let group = nix::unistd::Group::from_gid(egid).ok().flatten()?;
+                let user = nix::unistd::User::from_uid(euid).ok().flatten()?;
+                Some((group.mem, group.name, user.name))
+            };
+            if may_repair(&facts, lookup) {
+                directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
         Err(error) => return Err(error),
     }
     validate_in(root, workspace_id)
+}
+
+#[cfg(unix)]
+struct RepairFacts {
+    is_dir: bool,
+    uid: u32,
+    euid: u32,
+    mode: u32,
+    gid: u32,
+    egid: u32,
+}
+
+/// `lookup` returns the effective group's members and name and the user's name, or `None`
+/// when a lookup fails. It runs only for a group-writable mode, so NSS stays off the 0700 path.
+#[cfg(unix)]
+fn may_repair(
+    facts: &RepairFacts,
+    lookup: impl FnOnce() -> Option<(Vec<String>, String, String)>,
+) -> bool {
+    let mode = facts.mode & 0o7777;
+    if !facts.is_dir || facts.uid != facts.euid || mode == 0o700 || mode & 0o002 != 0 {
+        return false;
+    }
+    // Only the user's own private group is trusted; any other member could plant content.
+    // shortcut: accounts whose primary gid is egid and POSIX ACL named users are not checked; upgrade if hosts share primary groups or set ACLs on /tmp
+    mode & 0o020 == 0
+        || (facts.gid == facts.egid
+            && matches!(lookup(), Some((members, group, user)) if members.is_empty() && group == user))
 }
 
 /// Validate under an explicit root so callers can use an isolated fixture.
@@ -252,10 +306,145 @@ mod tests {
         for mode in [0o755, 0o770, 0o1700] {
             std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(mode)).unwrap();
             assert!(validate_in(root.path(), id).is_err());
-            assert!(ensure_in(root.path(), id).is_err());
             assert!(remove_in(root.path(), id).is_err());
             assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, mode);
         }
+    }
+
+    fn facts(mode: u32) -> RepairFacts {
+        RepairFacts {
+            is_dir: true,
+            uid: 1000,
+            euid: 1000,
+            mode,
+            gid: 1000,
+            egid: 1000,
+        }
+    }
+
+    #[test]
+    fn repair_requires_the_users_private_group_for_group_write() {
+        let found = |members: &[&str], group: &str, user: &str| {
+            let members = members.iter().map(|member| member.to_string()).collect();
+            Some((members, group.to_string(), user.to_string()))
+        };
+        assert!(may_repair(&facts(0o40775), || found(&[], "alice", "alice")));
+        let repaired: Vec<&str> = [
+            ("group member", found(&["other"], "alice", "alice")),
+            ("group name differs", found(&[], "users", "alice")),
+            ("lookup failure", None),
+        ]
+        .into_iter()
+        .filter(|(_, result)| may_repair(&facts(0o40775), || result.clone()))
+        .map(|(case, _)| case)
+        .collect();
+        assert!(repaired.is_empty(), "repaired: {repaired:?}");
+        assert!(!may_repair(
+            &RepairFacts {
+                gid: 1001,
+                ..facts(0o40775)
+            },
+            || found(&[], "alice", "alice")
+        ));
+    }
+
+    #[test]
+    fn repair_runs_lookups_only_for_group_write() {
+        let no_lookup = || -> Option<(Vec<String>, String, String)> { panic!("lookup ran") };
+        assert!(!may_repair(&facts(0o40700), no_lookup));
+        assert!(may_repair(&facts(0o40755), no_lookup));
+        assert!(!may_repair(&facts(0o40757), no_lookup));
+        assert!(!may_repair(
+            &RepairFacts {
+                is_dir: false,
+                ..facts(0o40755)
+            },
+            no_lookup
+        ));
+        assert!(!may_repair(
+            &RepairFacts {
+                uid: 1001,
+                ..facts(0o40755)
+            },
+            no_lookup
+        ));
+    }
+
+    #[test]
+    fn ensure_repairs_the_mode_of_an_owned_directory() {
+        let egid = nix::unistd::getegid();
+        let group = nix::unistd::Group::from_gid(egid).ok().flatten();
+        let user = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .ok()
+            .flatten();
+        let mut modes = vec![0o755];
+        match (group, user) {
+            (Some(group), Some(user)) if group.mem.is_empty() && group.name == user.name => {
+                modes.push(0o775)
+            }
+            _ => eprintln!("skipped 0775: the effective group is not the user's private group"),
+        }
+        let root = TempDir::new().unwrap();
+        for mode in modes {
+            let id = Uuid::new_v4();
+            let owned = path_in(root.path(), id);
+            std::fs::create_dir(&owned).unwrap();
+            std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(std::fs::metadata(&owned).unwrap().gid(), egid.as_raw());
+            assert_eq!(ensure_in(root.path(), id).unwrap(), owned);
+            assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, 0o700);
+        }
+    }
+
+    #[test]
+    fn ensure_refuses_an_other_writable_directory() {
+        let root = TempDir::new().unwrap();
+        for mode in [0o777, 0o757] {
+            let id = Uuid::new_v4();
+            let owned = path_in(root.path(), id);
+            std::fs::create_dir(&owned).unwrap();
+            std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(ensure_in(root.path(), id).is_err());
+            assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, mode);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_refuses_a_directory_writable_by_a_shared_group() {
+        let egid = nix::unistd::getegid();
+        let Some(shared) = nix::unistd::getgroups()
+            .unwrap()
+            .into_iter()
+            .find(|gid| *gid != egid)
+        else {
+            eprintln!("skipped: the user has no supplementary group other than the effective gid");
+            return;
+        };
+        let root = TempDir::new().unwrap();
+        let id = Uuid::new_v4();
+        let owned = path_in(root.path(), id);
+        std::fs::create_dir(&owned).unwrap();
+        if let Err(error) = nix::unistd::chown(&owned, None, Some(shared)) {
+            eprintln!("skipped: cannot change the directory to a supplementary group: {error}");
+            return;
+        }
+        std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(ensure_in(root.path(), id).is_err());
+        assert_eq!(std::fs::metadata(&owned).unwrap().mode() & 0o7777, 0o770);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_refuses_a_symlink_and_keeps_the_target_mode() {
+        let root = TempDir::new().unwrap();
+        let id = Uuid::new_v4();
+        let external = root.path().join("external");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::set_permissions(&external, std::fs::Permissions::from_mode(0o775)).unwrap();
+        symlink(&external, path_in(root.path(), id)).unwrap();
+        assert!(ensure_in(root.path(), id).is_err());
+        assert_eq!(std::fs::metadata(&external).unwrap().mode() & 0o7777, 0o775);
     }
 
     #[cfg(target_os = "linux")]
@@ -318,8 +507,10 @@ mod tests {
         let file_id = Uuid::new_v4();
         let file = path_in(root.path(), file_id);
         std::fs::write(&file, "protected").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
         assert!(ensure_in(root.path(), file_id).is_err());
         assert!(remove_in(root.path(), file_id).is_err());
+        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o7777, 0o664);
         assert_eq!(std::fs::read_to_string(file).unwrap(), "protected");
 
         let directory_id = Uuid::new_v4();
