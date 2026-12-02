@@ -61,6 +61,46 @@ pub fn is_hidden(name: &str) -> bool {
     name.starts_with('.') && name != UPLOADS_DIR
 }
 
+/// [`is_refused`] plus credential files that only relayed requests (tunnel,
+/// WebRTC and their preview-proxy hops) refuse; local reads open them. A
+/// refused directory refuses its whole subtree. Case-insensitive, as
+/// [`is_refused`].
+pub fn is_refused_remote(parent: Option<&str>, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let parent = parent.map(str::to_ascii_lowercase);
+    is_refused(parent.as_deref(), name)
+        || matches!(
+            lower.as_str(),
+            // Folders: SSH keys under any name and host config, GnuPG keyrings,
+            // AWS and Azure CLI credentials and token caches, kubeconfigs.
+            ".ssh" | ".gnupg" | ".aws" | ".azure" | ".kube"
+            // Terraform CLI, Vault, MySQL, s3cmd, boto, legacy Docker and
+            // rclone credentials.
+                | ".terraformrc"
+                | "terraform.rc"
+                | ".vault-token"
+                | ".my.cnf"
+                | ".s3cfg"
+                | ".boto"
+                | ".dockercfg"
+                | "rclone.conf"
+        )
+        // Wrangler local secrets and kubeconfigs outside `.kube`.
+        || lower.starts_with(".dev.vars")
+        || lower.starts_with("kubeconfig")
+        // Terraform variables and state (plain-text secrets), KeePass databases.
+        || [".tfvars", ".tfvars.json", ".tfstate", ".tfstate.backup", ".kdbx"]
+            .iter()
+            .any(|extension| lower.ends_with(extension))
+        // Docker registry auths, GitHub CLI tokens, the gcloud folder, hub token.
+        || matches!(
+            (parent.as_deref(), lower.as_str()),
+            (Some(".docker"), "config.json")
+                | (Some("gh"), "hosts.yml")
+                | (Some(".config"), "gcloud" | "hub")
+        )
+}
+
 /// Decides whether the component `name` under `parent` is refused.
 type Refusal = fn(Option<&str>, &str) -> bool;
 
@@ -141,6 +181,12 @@ pub fn resolve_existing_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError
 /// [`resolve_existing_path`], with no name refusal.
 pub fn resolve_viewer_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError> {
     resolve_contained(base, rel, refuse_nothing)
+}
+
+/// Resolve `rel` under `base` for a relayed viewer read: the checks of
+/// [`resolve_existing_path`] with [`is_refused_remote`].
+pub fn resolve_remote_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError> {
+    resolve_contained(base, rel, is_refused_remote)
 }
 
 fn resolve_contained(base: &Path, rel: &str, refused: Refusal) -> Result<PathBuf, ApiError> {
@@ -398,6 +444,63 @@ mod tests {
                 is_refused_target(base, rel, Path::new(served)),
                 refused,
                 "{rel} -> {served}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_refusal_matches_credential_paths_by_segment() {
+        for path in [
+            "a/.kube/config",
+            ".KUBE/cache/x",
+            ".docker/config.json",
+            "a/.config/gh/hosts.yml",
+            ".ssh/config",
+            ".ssh/deploy",
+            ".dev.vars",
+            ".dev.vars.production",
+            "infra/prod.tfvars",
+            "PROD.TFVARS.JSON",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            ".aws/credentials",
+            ".aws/sso/cache/token.json",
+            ".config/gcloud/x/y",
+            ".Config/GCloud/access_tokens.db",
+            ".config/hub",
+            ".terraformrc",
+            "terraform.rc",
+            "vault.KDBX",
+            ".gnupg/pubring.kbx",
+            ".azure/msal_token_cache.json",
+            ".vault-token",
+            ".my.cnf",
+            ".s3cfg",
+            ".boto",
+            ".dockercfg",
+            "rclone.conf",
+            "kubeconfig.yaml",
+            // The relay keeps every local refusal.
+            "docs/.env",
+            ".git/config",
+        ] {
+            assert!(
+                refuse_segments(is_refused_remote, Path::new(path)).is_err(),
+                "{path}"
+            );
+        }
+        for path in [
+            "README.md",
+            "docs/config",
+            "docker/config.json",
+            ".config/gh/config.yml",
+            "gcloud/notes.md",
+            "kube/config",
+            "dev.vars.md",
+        ] {
+            assert!(
+                refuse_segments(is_refused_remote, Path::new(path)).is_ok(),
+                "{path}"
             );
         }
     }

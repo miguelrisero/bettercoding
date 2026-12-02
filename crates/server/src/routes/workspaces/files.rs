@@ -9,10 +9,11 @@
 //! The viewer reads (list, preview, download, zip) open every name inside the
 //! worktree root, including dot files, gitignored paths, `.git`, `node_modules`
 //! and secret file names; the zip skips `.git` and `node_modules` folders for
-//! size. Viewer reads through the WebRTC host relay keep the refusing rules:
-//! refused names give 403, and the list and zip skip dot files and refused
-//! names. Upload, inputs, input images and share links keep refusing secret
-//! names and the denied folders.
+//! size. Viewer reads through the WebRTC host relay refuse the names that
+//! `file_policy::is_refused_remote` matches (secret names, the denied folders
+//! and more credential files): they give 403, and the list and zip skip them
+//! and dot files. Upload, inputs, input images and share links keep refusing
+//! secret names and the denied folders.
 
 use std::{
     collections::HashMap,
@@ -167,11 +168,11 @@ async fn canonical_workspace(
 #[derive(Clone, Copy, Debug)]
 pub struct HostRelayed(pub bool);
 
-/// Resolve a viewer read: host-relay requests keep the refusing resolver.
+/// Resolve a viewer read: host-relay requests use the relay refusals.
 #[allow(clippy::result_large_err)]
 fn resolve_read_path(base: &Path, relative: &str, relayed: bool) -> Result<PathBuf, ApiError> {
     if relayed {
-        file_policy::resolve_existing_path(base, relative)
+        file_policy::resolve_remote_path(base, relative)
     } else {
         file_policy::resolve_viewer_path(base, relative)
     }
@@ -229,7 +230,9 @@ async fn list_dir(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if relayed && (file_policy::is_hidden(&name) || file_policy::is_refused(parent, &name)) {
+        if relayed
+            && (file_policy::is_hidden(&name) || file_policy::is_refused_remote(parent, &name))
+        {
             continue;
         }
         if entries.len() >= MAX_LIST_ENTRIES {
@@ -647,7 +650,8 @@ fn build_zip(root: &Path, relayed: bool) -> Result<std::fs::File, ApiError> {
                 .parent()
                 .and_then(Path::file_name)
                 .map(|parent| parent.to_string_lossy());
-            !(file_policy::is_refused(parent.as_deref(), name) || file_policy::is_hidden(name))
+            !(file_policy::is_refused_remote(parent.as_deref(), name)
+                || file_policy::is_hidden(name))
         });
 
     for entry in walker {
