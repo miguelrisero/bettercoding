@@ -506,7 +506,7 @@ async fn deliver_due_wakeups<P: Panes>(
     panes: &P,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    for wakeup in ScheduledWakeup::list_due(&db.pool).await? {
+    for wakeup in ScheduledWakeup::list_due(&db.pool, now).await? {
         // One wake-up's error must not stop the others or the supervisor.
         if let Err(e) = deliver_wakeup(&db.pool, panes, &wakeup, now).await {
             tracing::warn!(

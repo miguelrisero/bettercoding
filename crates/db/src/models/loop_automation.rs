@@ -286,8 +286,9 @@ impl ScheduledWakeup {
         }))
     }
 
-    /// Pending wake-ups whose fire time has passed (the supervisor's deliver set).
-    pub async fn list_due(pool: &SqlitePool) -> Result<Vec<Self>, sqlx::Error> {
+    /// Pending wake-ups whose fire time is at or before `now` (the supervisor's
+    /// deliver set).
+    pub async fn list_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<Self>, sqlx::Error> {
         let rows = sqlx::query!(
             r#"SELECT
                  id as "id!: Uuid",
@@ -299,8 +300,9 @@ impl ScheduledWakeup {
                  fired_at as "fired_at?: DateTime<Utc>",
                  created_at as "created_at!: DateTime<Utc>"
                FROM scheduled_wakeups
-               WHERE fired_at IS NULL AND datetime(fire_at) <= datetime('now')
-               ORDER BY fire_at ASC"#
+               WHERE fired_at IS NULL AND datetime(fire_at) <= datetime($1)
+               ORDER BY fire_at ASC"#,
+            now
         )
         .fetch_all(pool)
         .await?;
