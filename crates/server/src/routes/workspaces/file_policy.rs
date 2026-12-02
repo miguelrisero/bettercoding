@@ -14,7 +14,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use services::services::file::FileError;
-use utils::path::ALWAYS_SKIP_DIRS;
+// The refused-name rule is shared with the workspace diff stream (crates/git).
+pub use utils::path::{is_denied_component, is_refused, is_secret_name};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -40,41 +41,6 @@ pub const MAX_FILENAME_LEN: usize = 255;
 pub const MAX_ZIP_ENTRIES: usize = 10_000;
 /// Max total uncompressed bytes in a generated zip before it fails loudly.
 pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
-/// True if a path component must never be traversed/listed/written
-/// (`.git`, `node_modules`, …). Reuses the shared worktree denylist.
-///
-/// Matched case-insensitively: on macOS/Windows default (case-insensitive)
-/// filesystems `.Git` resolves to `.git`, so an exact match would be bypassable.
-pub fn is_denied_component(name: &str) -> bool {
-    ALWAYS_SKIP_DIRS
-        .iter()
-        .any(|denied| denied.eq_ignore_ascii_case(name))
-}
-
-/// Case-insensitive secret-file names: secrets are never served by the Files browser.
-pub fn is_secret_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with(".env")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || (name.starts_with("id_") && (!name.contains('.') || name.ends_with(".pub")))
-        || name.starts_with("credentials")
-        || matches!(
-            name.as_str(),
-            ".npmrc" | ".netrc" | "auth.json" | ".mcp.json"
-        )
-}
-
-/// True if the Files routes must refuse the component `name` whose parent
-/// component is `parent`: denied directories, secret names, and Claude's
-/// `.claude/settings.local.json`.
-pub fn is_refused(parent: Option<&str>, name: &str) -> bool {
-    is_denied_component(name)
-        || is_secret_name(name)
-        || (name.eq_ignore_ascii_case("settings.local.json")
-            && parent.is_some_and(|parent| parent.eq_ignore_ascii_case(".claude")))
-}
 
 /// The 403 for a refused name. The text is fixed so a symlink never reveals
 /// the name it resolves to.
@@ -491,6 +457,31 @@ mod tests {
             "auth.json",
             ".mcp.json",
             ".NPMRC",
+            "id_rsa.bak",
+            "id_rsa.old",
+            "id_dsa.orig",
+            "id_ecdsa.backup",
+            "id_ed25519-old",
+            "ID_ED25519.BAK",
+            "client.p12",
+            "client.pfx",
+            "putty.ppk",
+            "release.jks",
+            "debug.keystore",
+            "Store.KEYSTORE",
+            ".git-credentials",
+            ".credentials.json",
+            "application_default_credentials.json",
+            ".pypirc",
+            ".pgpass",
+            ".htpasswd",
+            ".HTPASSWD",
+            "service-account.json",
+            "service-account-prod.json",
+            "Service-Account-Key.JSON",
+            "secrets.yaml",
+            "secrets.json",
+            "Secrets.env",
         ] {
             assert!(is_secret_name(name), "{name}");
         }
@@ -505,6 +496,12 @@ mod tests {
             "settings.local.json",
             "npmrc",
             "auth.json.md",
+            "secrets-guide.md",
+            "secrets",
+            "service-account.md",
+            "keystore.rs",
+            "p12.md",
+            "git-credentials.md",
         ] {
             assert!(!is_secret_name(name), "{name}");
         }
