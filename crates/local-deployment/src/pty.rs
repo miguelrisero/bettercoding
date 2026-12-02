@@ -291,6 +291,15 @@ const CLAUDE_RESUME_COMMAND: &str = "claude-resume";
 const CLAUDE_RESUME_BLOCKED: i32 = 125;
 #[cfg(target_os = "linux")]
 const CLAUDE_CONFIRMATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(target_os = "linux")]
+const CONFIRMED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const RESUME_TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Error)]
+#[error("Claude identity lost after confirmation")]
+struct ClaudeIdentityLost;
 
 /// The server's absolute `zstd` for the resume helper, or an empty path that refuses a restore.
 /// The lookup reads the server `PATH` only; a found path is cached for the process.
@@ -965,6 +974,11 @@ fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
         match run_claude_resume(&args) {
             Ok(status) => std::process::exit(status),
             Err(error) => {
+                if error.is::<ClaudeIdentityLost>() {
+                    // The confirmed attempt may already be cleaned up. Do not write another receipt.
+                    eprintln!("{error}. Use Restart to retry.");
+                    std::process::exit(CLAUDE_RESUME_BLOCKED);
+                }
                 let message = format!("Claude resume blocked: {error}. Use Restart to retry.");
                 eprintln!("{message}");
                 if let Some(result) =
@@ -1418,13 +1432,20 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
     if !confirmed && let Err(error) = release() {
         tracing::warn!(%error, "could not release the Claude helper reservation");
     }
-    let status = run?;
-    if confirmed && permit.is_some() {
+    // Handover writes `finished` at exit, including when a confirmed Claude loses its identity.
+    if confirmed
+        && permit.is_some()
+        && (run.is_ok()
+            || run
+                .as_ref()
+                .is_err_and(|error| error.is::<ClaudeIdentityLost>()))
+    {
         let attempt_dir = Path::new(result)
             .parent()
             .expect("validated attempt directory");
         finish_resume_receipts(attempt_dir);
     }
+    let status = run?;
     anyhow::ensure!(
         confirmed || diagnostic,
         "the helper exited before confirming Claude in the pane"
@@ -1613,17 +1634,17 @@ fn supervise_claude_child(
 
     let mut native = HashMap::new();
     let mut native_status = None;
+    let mut mismatch_since: Option<Instant> = None;
     let result = (|| loop {
         anyhow::ensure!(
             PENDING.load(Ordering::Relaxed) & (1 << libc::SIGUSR1) == 0,
             "handover launch permit revoked"
         );
         let launcher_status = child.try_wait()?;
-        for pid in descendant_pids(std::process::id())
-            .into_iter()
-            .filter(|pid| is_native_claude(*pid, native_id))
-        {
-            if let std::collections::hash_map::Entry::Vacant(entry) = native.entry(pid) {
+        for pid in descendant_pids(std::process::id()) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = native.entry(pid)
+                && is_native_claude(pid, native_id)
+            {
                 let fd = match open_pidfd(pid) {
                     Ok(fd) => fd,
                     Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
@@ -1652,12 +1673,21 @@ fn supervise_claude_child(
             }
         }
         let mut live_native = false;
+        let mut live_mismatch = false;
+        let mut live_unknown = false;
         // Exited natives that another parent must still collect. Their pidfds stay readable.
         let mut uncollected = HashSet::new();
         let mut wait_error = None;
+        let scan_start = Instant::now();
         native.retain(|pid, fd| {
+            let identity = read_resume_identity(*pid, native_id);
+            // Reject a /proc result if the pinned process exited during the read.
             if !pidfd_exited(fd) {
-                live_native = true;
+                match identity {
+                    ResumeIdentity::Claude => live_native = true,
+                    ResumeIdentity::NotClaude => live_mismatch = true,
+                    ResumeIdentity::Unknown => live_unknown = true,
+                }
                 return true;
             }
             if *pid == launcher_pid {
@@ -1690,6 +1720,13 @@ fn supervise_claude_child(
                 }
             }
         });
+        // Measure persistence from the end of one scan to the start of a later scan.
+        let mismatch = live_mismatch && !live_native;
+        if mismatch {
+            mismatch_since.get_or_insert_with(Instant::now);
+        } else if live_native || !live_unknown {
+            mismatch_since = None;
+        }
         // A permanent wait error would keep the lock forever. End supervision and reap instead.
         if let Some(error) = wait_error {
             return Err(error).context("could not collect native Claude");
@@ -1716,12 +1753,29 @@ fn supervise_claude_child(
         {
             return Ok(native_status.unwrap_or(status));
         }
+        if confirmed
+            && launcher_status.is_none()
+            && mismatch
+            && scan_start >= confirmation_deadline
+            && mismatch_since.is_some_and(|since| {
+                scan_start.saturating_duration_since(since) >= CONFIRMED_POLL_INTERVAL
+            })
+        {
+            if child.try_wait()?.is_some() {
+                continue;
+            }
+            return Err(ClaudeIdentityLost.into());
+        }
         // A signal during ppoll interrupts it. A signal just before ppoll waits at most one tick.
         // A launcher or native exit wakes it at once, so the lock follows Claude's exit.
-        let interval = if confirmed { 1_000_000_000 } else { 25_000_000 };
+        let interval = if confirmed {
+            CONFIRMED_POLL_INTERVAL
+        } else {
+            std::time::Duration::from_millis(25)
+        };
         let timeout = libc::timespec {
-            tv_sec: interval / 1_000_000_000,
-            tv_nsec: interval % 1_000_000_000,
+            tv_sec: interval.as_secs() as libc::time_t,
+            tv_nsec: interval.subsec_nanos() as _,
         };
         let mut exits = native
             .iter()
@@ -1865,16 +1919,56 @@ fn direct_children(pid: u32) -> impl Iterator<Item = u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn is_native_claude(pid: u32, native_id: &str) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
+#[derive(Debug, PartialEq, Eq)]
+enum ResumeIdentity {
+    Claude,
+    NotClaude,
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+fn classify_resume_identity(
+    comm: Option<&str>,
+    argv: Option<&[String]>,
+    native_id: &str,
+) -> ResumeIdentity {
+    match (comm, argv) {
+        (None, _) | (_, None | Some([])) => ResumeIdentity::Unknown,
+        (Some(comm), _) if comm != "claude" => ResumeIdentity::NotClaude,
+        (_, Some([.., flag, id])) if flag == "--resume" => {
+            if id == native_id {
+                ResumeIdentity::Claude
+            } else {
+                ResumeIdentity::NotClaude
+            }
+        }
+        _ => ResumeIdentity::Unknown,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resume_comm(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(&stat).map(|(_, comm)| comm)
+}
+
+#[cfg(target_os = "linux")]
+fn read_resume_identity(pid: u32, native_id: &str) -> ResumeIdentity {
+    let Some(comm) = resume_comm(pid) else {
+        return ResumeIdentity::Unknown;
     };
-    parse_proc_stat(&stat).is_some_and(|(_, comm)| comm == "claude")
-        && process_argv(pid).is_some_and(|argv| {
-            argv.windows(2)
-                .last()
-                .is_some_and(|pair| pair == ["--resume", native_id])
-        })
+    classify_resume_identity(Some(&comm), process_argv(pid).as_deref(), native_id)
+}
+
+#[cfg(target_os = "linux")]
+fn is_native_claude(pid: u32, native_id: &str) -> bool {
+    resume_comm(pid).is_some_and(|comm| {
+        comm == "claude"
+            && process_argv(pid).is_some_and(|argv| {
+                classify_resume_identity(Some(&comm), Some(&argv), native_id)
+                    == ResumeIdentity::Claude
+            })
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1968,7 +2062,7 @@ fn signal_resume_descendants(root: u32, signal: i32) {
 #[cfg(target_os = "linux")]
 fn reap_failed_resume() {
     // Kill from the leaves up. The subreaper catches children that fork or detach.
-    let grace = Instant::now() + std::time::Duration::from_secs(2);
+    let grace = Instant::now() + RESUME_TERM_GRACE;
     loop {
         signal_resume_descendants(
             std::process::id(),
@@ -5965,11 +6059,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn replaced_executable_keeps_launching_the_pinned_build() {
-        use std::os::unix::process::CommandExt;
+        use std::{
+            os::unix::{fs::MetadataExt, process::CommandExt},
+            process::{Command, Stdio},
+            time::Duration,
+        };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server");
         // A symlink pins a real binary without writing an executable that a fork could hold open.
-        std::os::unix::fs::symlink("/bin/sleep", &path).unwrap();
+        std::os::unix::fs::symlink("/bin/cat", &path).unwrap();
         let executable = ResumeExecutable::open(path.clone(), &path).unwrap();
         assert_eq!(executable.launch_path(), path);
         let next = dir.path().join("server.next");
@@ -5977,36 +6075,146 @@ mod tests {
         std::fs::rename(&next, &path).unwrap();
         let launch = executable.launch_path();
         assert_ne!(launch, path);
-        let mut child = std::process::Command::new(&launch)
-            .arg0("sleep")
-            .arg("5")
-            .spawn()
-            .unwrap();
-        let pinned = executable.runs_in(child.id());
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(pinned, "the descriptor path must run the pinned build");
+        let mut command = Command::new(&launch);
+        command.arg0("cat").stdin(Stdio::piped());
+        // Force the fork path so spawn waits for exec via the CLOEXEC error pipe.
+        unsafe { command.pre_exec(|| Ok(())) };
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        let start = process_start(pid);
+        let pinned = executable.runs_in(pid);
+        let diagnostics = |pid| {
+            let proc_exe = format!("/proc/{pid}/exe");
+            let identity = |info: std::fs::Metadata| (info.dev(), info.ino());
+            let proc_identity = std::fs::metadata(&proc_exe).map(identity);
+            let proc_target = std::fs::read_link(&proc_exe);
+            let pinned_identity = executable.image.metadata().map(identity);
+            let launch_target = std::fs::read_link(&launch);
+            format!(
+                "{proc_exe}: {proc_identity:?} -> {proc_target:?}; \
+                 pinned dev/inode: {pinned_identity:?}; launch: {launch:?} -> {launch_target:?}"
+            )
+        };
+        let mut details = (!pinned).then(|| diagnostics(pid));
+        drop(child.stdin.take());
+        let mut deadline = Instant::now() + Duration::from_secs(10);
+        let mut term = None;
+        let mut kill = None;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Ok(status);
+            }
+            if Instant::now() >= deadline {
+                let details = details.get_or_insert_with(|| diagnostics(pid));
+                assert!(
+                    start.is_some() && process_start(pid) == start,
+                    "cannot verify the pinned build child before cleanup; {details}"
+                );
+                if term.is_some() {
+                    kill = Some(child.kill());
+                    break child.wait();
+                }
+                // The unreaped direct child pins this PID until wait completes.
+                term = Some(if unsafe { libc::kill(pid as i32, libc::SIGTERM) } == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                });
+                deadline = Instant::now() + RESUME_TERM_GRACE;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let details = details.as_deref().unwrap_or_default();
+        assert!(
+            term.is_none(),
+            "the pinned build child did not exit after EOF; wait: {status:?}; \
+             TERM error: {term:?}; kill: {kill:?}; {details}"
+        );
+        assert!(
+            pinned,
+            "the descriptor path must run the pinned build; wait: {status:?}; {details}"
+        );
+        status.unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(executable.launch_path(), launch);
     }
 
     #[cfg(target_os = "linux")]
+    const CONFIRMED_FIXTURE_HOLD: std::time::Duration = std::time::Duration::from_secs(
+        CLAUDE_CONFIRMATION_TIMEOUT.as_secs() + 2 * CONFIRMED_POLL_INTERVAL.as_secs(),
+    );
+    #[cfg(target_os = "linux")]
+    const NORMAL_EXIT_OBSERVATION_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[cfg(target_os = "linux")]
+    fn run_supervisor_fixture(name: &str) -> bool {
+        use std::{
+            io::{Read, Seek},
+            os::unix::process::CommandExt,
+            process::Command,
+            time::Duration,
+        };
+
+        const FIXTURE: &str = "BC_SUPERVISOR_FIXTURE";
+        if std::env::var(FIXTURE).as_deref() == Ok(name) {
+            return false;
+        }
+        // The supervisor signals and reaps children of its process, so it runs alone.
+        let mut output = tempfile::tempfile_in(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1"])
+            .env(FIXTURE, name)
+            .process_group(0)
+            .stdout(output.try_clone().unwrap())
+            .stderr(output.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = process_start(pid).expect("fixture process start time");
+        let cleanup_allowance = RESUME_TERM_GRACE + Duration::from_secs(5);
+        // Budget for the normal-exit case, which includes the longest post-confirmation hold.
+        let deadline = Instant::now()
+            + CLAUDE_CONFIRMATION_TIMEOUT
+            + CONFIRMED_FIXTURE_HOLD
+            + NORMAL_EXIT_OBSERVATION_GAP
+            + cleanup_allowance;
+        let (status, timed_out) = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break (status, false);
+            }
+            if Instant::now() >= deadline {
+                let signal_group = |signal| {
+                    assert_eq!(process_start(pid).as_deref(), Some(start.as_str()));
+                    assert_eq!(unsafe { libc::getpgid(pid as i32) }, pid as i32);
+                    // The unreaped direct child reserves the group ID during cleanup.
+                    let result = unsafe { libc::kill(-(pid as i32), signal) };
+                    if result != 0 {
+                        assert_eq!(
+                            std::io::Error::last_os_error().raw_os_error(),
+                            Some(libc::ESRCH)
+                        );
+                    }
+                };
+                signal_group(libc::SIGTERM);
+                thread::sleep(Duration::from_secs(2));
+                signal_group(libc::SIGKILL);
+                break (child.wait().unwrap(), true);
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        output.rewind().unwrap();
+        let mut log = Vec::new();
+        output.take(64 * 1024).read_to_end(&mut log).unwrap();
+        let log = String::from_utf8_lossy(&log);
+        assert!(!timed_out, "fixture {name} timed out:\n{log}");
+        assert!(status.success() && log.contains("1 passed"), "{log}");
+        true
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_returns_when_the_launcher_exits() {
-        const NAME: &str = "pty::tests::supervisor_returns_when_the_launcher_exits";
-        // The supervisor reaps and signals children of its process, so it runs alone.
-        if std::env::var_os("BC_SUPERVISOR_WAKE_TEST").is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([NAME, "--exact", "--test-threads=1"])
-                .env("BC_SUPERVISOR_WAKE_TEST", "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if run_supervisor_fixture("pty::tests::supervisor_returns_when_the_launcher_exits") {
             return;
         }
         let start = Instant::now();
@@ -6034,6 +6242,211 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn supervisor_does_not_confirm_a_stale_claude_pin() {
+        use std::{
+            cell::{Cell, RefCell},
+            io::Write,
+            process::{Command, Stdio},
+            time::Duration,
+        };
+
+        const NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
+        if run_supervisor_fixture("pty::tests::supervisor_does_not_confirm_a_stale_claude_pin") {
+            return;
+        }
+
+        let launcher = Cell::new(0);
+        let release = RefCell::new(None);
+        let error = supervise_claude_child(
+            &[],
+            NATIVE_ID,
+            true,
+            false,
+            |_| {
+                let mut child = Command::new("/bin/sh")
+                    .args([
+                        "-ec",
+                        "printf claude > /proc/self/comm; read -r gate; exec /bin/sleep 60",
+                        "fixture-launcher",
+                        "--resume",
+                        NATIVE_ID,
+                    ])
+                    .stdin(Stdio::piped())
+                    .spawn()?;
+                launcher.set(child.id());
+                release.replace(child.stdin.take());
+                Ok(child)
+            },
+            |ready| {
+                if !ready {
+                    return Ok(false);
+                }
+                let Some(mut gate) = release.borrow_mut().take() else {
+                    return Ok(true);
+                };
+                // Defer confirmation on the pinning tick until the same PID crosses exec.
+                writeln!(gate)?;
+                let comm = format!("/proc/{}/comm", launcher.get());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !std::fs::read_to_string(&comm).is_ok_and(|comm| comm == "sleep\n") {
+                    anyhow::ensure!(Instant::now() < deadline, "fixture launcher did not exec");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(false)
+            },
+            || anyhow::bail!("confirmed a stale Claude pin"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Claude confirmation deadline expired");
+        assert!(release.into_inner().is_none(), "launcher never matched");
+        assert!(!Path::new(&format!("/proc/{}", launcher.get())).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_stops_when_confirmed_claude_execs() {
+        check_confirmed_supervisor(
+            "pty::tests::supervisor_stops_when_confirmed_claude_execs",
+            true,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_keeps_confirmed_claude_past_deadline() {
+        check_confirmed_supervisor(
+            "pty::tests::supervisor_keeps_confirmed_claude_past_deadline",
+            false,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_confirmed_supervisor(name: &str, loses_identity: bool) {
+        use std::{
+            cell::{Cell, RefCell},
+            io::Write,
+            process::{Command, Stdio},
+            time::Duration,
+        };
+
+        const NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
+        if run_supervisor_fixture(name) {
+            return;
+        }
+
+        let launcher = Cell::new(0);
+        let release = RefCell::new(None);
+        let result = supervise_claude_child(
+            &[],
+            NATIVE_ID,
+            true,
+            false,
+            |_| {
+                let script = if loses_identity {
+                    "printf claude > /proc/self/comm; read -r gate; exec /bin/sh -c 'read -r gate'"
+                } else {
+                    r#"printf claude > /proc/self/comm; read -r gate; /bin/sleep "$1"; exit 23"#
+                };
+                let mut child = Command::new("/bin/sh")
+                    .args([
+                        "-ec",
+                        script,
+                        "fixture-launcher",
+                        &CONFIRMED_FIXTURE_HOLD.as_secs().to_string(),
+                        "--resume",
+                        NATIVE_ID,
+                    ])
+                    .stdin(Stdio::piped())
+                    .spawn()?;
+                launcher.set(child.id());
+                release.replace(child.stdin.take());
+                Ok(child)
+            },
+            Ok,
+            || {
+                anyhow::ensure!(is_native_claude(launcher.get(), NATIVE_ID));
+                writeln!(release.borrow_mut().as_mut().unwrap())?;
+                if loses_identity {
+                    let comm = format!("/proc/{}/comm", launcher.get());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !std::fs::read_to_string(&comm).is_ok_and(|comm| comm == "sh\n") {
+                        anyhow::ensure!(Instant::now() < deadline, "fixture launcher did not exec");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                Ok(())
+            },
+        );
+        // Keep the re-exec blocked until the supervisor stops it or the outer fixture times out.
+        drop(release.into_inner());
+        if loses_identity {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Claude identity lost after confirmation"
+            );
+        } else {
+            assert_eq!(
+                result.expect("supervisor stopped a matching Claude").code(),
+                Some(23)
+            );
+        }
+        assert!(!Path::new(&format!("/proc/{}", launcher.get())).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_preserves_normal_exit_after_confirmation_deadline() {
+        use std::{
+            cell::RefCell,
+            io::Write,
+            process::{Command, Stdio},
+        };
+
+        if run_supervisor_fixture(
+            "pty::tests::supervisor_preserves_normal_exit_after_confirmation_deadline",
+        ) {
+            return;
+        }
+        const NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
+        let release = RefCell::new(None);
+        let status = supervise_claude_child(
+            &[],
+            NATIVE_ID,
+            true,
+            false,
+            |_| {
+                let mut child = Command::new("/bin/sh")
+                    .args([
+                        "-ec",
+                        r#"
+                        /bin/sh -ec 'printf claude > /proc/self/comm; read -r gate; /bin/sleep "$1"; exit 0' fixture-claude "$1" --resume "$2"
+                        /bin/sleep "$3"
+                        exit 7
+                        "#,
+                        "fixture-launcher",
+                        &CONFIRMED_FIXTURE_HOLD.as_secs().to_string(),
+                        NATIVE_ID,
+                        &NORMAL_EXIT_OBSERVATION_GAP.as_secs().to_string(),
+                    ])
+                    .stdin(Stdio::piped())
+                    .spawn()?;
+                release.replace(child.stdin.take());
+                Ok(child)
+            },
+            Ok,
+            || {
+                // Start the Claude timer only after the supervisor pins the matching process.
+                writeln!(release.borrow_mut().take().unwrap())?;
+                Ok(())
+            },
+        )
+        .expect("a normal Claude exit must not lose identity");
+        // The launcher reaps Claude, so the supervisor returns the launcher's status.
+        assert_eq!(status.code(), Some(7));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn native_exit_collection_retries_interrupts_and_fails_permanent_errors() {
         let failing = |errno| {
             let calls = std::cell::Cell::new(0);
@@ -6051,6 +6464,33 @@ mod tests {
         let (permanent, calls) = failing(libc::EINVAL);
         assert_eq!(permanent.unwrap_err().raw_os_error(), Some(libc::EINVAL));
         assert_eq!(calls, 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resume_identity_requires_unambiguous_evidence() {
+        use ResumeIdentity::{Claude, NotClaude, Unknown};
+
+        let resume = ["claude", "--resume", "fixture"].map(str::to_owned);
+        let other_resume = ["claude", "--resume", "other"].map(str::to_owned);
+        let title = ["claude: running"].map(str::to_owned);
+        let shell = ["/bin/sh", "-c", "read -r gate"].map(str::to_owned);
+        for (comm, argv, expected) in [
+            (Some("claude"), Some(resume.as_slice()), Claude),
+            (Some("claude"), Some(other_resume.as_slice()), NotClaude),
+            (Some("claude"), Some(title.as_slice()), Unknown),
+            (Some("claude"), Some(shell.as_slice()), Unknown),
+            (Some("sh"), Some(resume.as_slice()), NotClaude),
+            (Some("sh"), Some(&[]), Unknown),
+            (Some("sh"), None, Unknown),
+            (None, Some(other_resume.as_slice()), Unknown),
+        ] {
+            assert_eq!(
+                classify_resume_identity(comm, argv, "fixture"),
+                expected,
+                "comm: {comm:?}; argv: {argv:?}"
+            );
+        }
     }
 
     #[test]
