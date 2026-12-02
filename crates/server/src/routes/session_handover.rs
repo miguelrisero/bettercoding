@@ -352,14 +352,14 @@ async fn begin(
     result
 }
 
-async fn native_agent_alive(workspace_id: Uuid, flag: &str, native_id: &str) -> bool {
+async fn native_agent_alive(workspace_id: Uuid, native_id: &str) -> bool {
     cli_pane_agent_processes(workspace_id, &["claude"])
         .await
         .is_some_and(|(_, processes)| {
             processes.iter().any(|process| {
                 process.argv.as_ref().is_some_and(|argv| {
                     argv.windows(2)
-                        .any(|pair| pair[0] == flag && pair[1] == native_id)
+                        .any(|pair| pair[0] == "--session-id" && pair[1] == native_id)
                 })
             })
         })
@@ -377,13 +377,13 @@ async fn respawn(
     respawn_cli_tmux_pane(op.workspace_id, &claim, "claude", cwd, bootstrap)
         .await
         .map_err(|e| ApiError::BadGateway(e.to_string()))?;
-    let (flag, native_id) = ("--session-id", op.successor_native_session_id.as_str());
+    let native_id = op.successor_native_session_id.as_str();
     let mut ready = false;
     for _ in 0..30 {
         if exit_file.exists() {
             break;
         }
-        if native_agent_alive(op.workspace_id, flag, native_id).await {
+        if native_agent_alive(op.workspace_id, native_id).await {
             ready = true;
             break;
         }
@@ -512,7 +512,7 @@ fn fallback_policy(op: &SessionHandover, launch: &mut Launch) -> Result<(), ApiE
                 ("BC_HANDOVER_OPERATION_ID", ""),
             ],
         )?;
-        if canonical != *legacy || !launch.cwd.is_absolute() || !launch.cwd.is_dir() {
+        if canonical != *legacy {
             return Err(refused());
         }
         launch.fallback = Some(fallback);
@@ -1150,12 +1150,7 @@ async fn confirm(
             || op.rollback_started
             || Utc::now() >= op.deadline_at
             || launch.successor_exit.exists()
-            || !native_agent_alive(
-                op.workspace_id,
-                "--session-id",
-                &op.successor_native_session_id,
-            )
-            .await
+            || !native_agent_alive(op.workspace_id, &op.successor_native_session_id).await
         {
             return Err(ApiError::Conflict(
                 "Handover is not eligible for confirmation".into(),

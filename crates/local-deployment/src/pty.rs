@@ -707,25 +707,7 @@ impl ClaudeResumeAttempt {
         pane_id: &str,
         helper_pid: u32,
     ) -> bool {
-        let Ok(output) = run_cli_tmux(&[
-            "-L",
-            socket,
-            "display-message",
-            "-p",
-            "-t",
-            pane_id,
-            "#{session_name}\t#{pane_id}\t#{pane_pid}",
-        ])
-        .await
-        else {
-            return false;
-        };
-        let output = String::from_utf8_lossy(&output.stdout);
-        let mut fields = output.trim_end().split('\t');
-        if fields.next() != Some(session) || fields.next() != Some(pane_id) {
-            return false;
-        }
-        let Some(pane_pid) = fields.next().and_then(|pid| pid.parse().ok()) else {
+        let Some(pane_pid) = exact_cli_pane_pid(socket, session, pane_id).await else {
             return false;
         };
         let Some(listing) = process_listing().await else {
@@ -1666,16 +1648,7 @@ fn supervise_claude_child(
                 unsafe { libc::kill(child.id() as i32, signal) };
             }
             for fd in native.values() {
-                use std::os::fd::AsRawFd;
-                unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        fd.as_raw_fd(),
-                        signal,
-                        std::ptr::null::<libc::siginfo_t>(),
-                        0,
-                    )
-                };
+                pidfd_signal(fd, signal);
             }
         }
         let mut live_native = false;

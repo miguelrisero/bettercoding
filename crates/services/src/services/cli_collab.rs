@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -2116,20 +2116,6 @@ enum PreparedSlot {
     Conflict(QueueStatus),
 }
 
-/// Build the executor's effective cwd without importing deployment code.
-pub async fn effective_dir_for_session(
-    db: &DBService,
-    session: &Session,
-) -> Result<Option<PathBuf>, sqlx::Error> {
-    let Some(workspace) = Workspace::find_by_id(&db.pool, session.workspace_id).await? else {
-        return Ok(None);
-    };
-    Ok(workspace
-        .container_ref
-        .as_deref()
-        .and_then(|root| session.effective_working_dir(Path::new(root))))
-}
-
 /// Kept here so local dispatcher implementations and server validation use the
 /// same run reason without restating its storage spelling.
 pub const COLLAB_RUN_REASON: ExecutionProcessRunReason = ExecutionProcessRunReason::CodingAgent;
@@ -2447,7 +2433,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     struct LockCheckingDispatcher {
         db: DBService,
-        home: PathBuf,
+        home: std::path::PathBuf,
         sid: String,
         uid: u32,
     }

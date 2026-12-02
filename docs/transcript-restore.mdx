@@ -146,12 +146,12 @@ Otherwise the pane stays blocked, and a queued message shows this reason:
 "The CLI pane runs a Claude resume from an earlier BetterCoding build. Exit Claude in the pane, then use Restart."
 
 The pane bootstrap selects the helper at `crates/local-deployment/src/pty.rs:199–200`.
-A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5415–5417`.
+A busy pane selects the queued helper at `crates/local-deployment/src/pty.rs:5388–5390`.
 Terminal launch creates the helper attempt at `crates/server/src/routes/terminal.rs:1374–1382`.
 **Restart** creates the helper attempt at `crates/server/src/routes/cli_agent.rs:342–352`.
 The handover fallback creates the helper attempt at `crates/server/src/routes/session_handover.rs:689–696`.
-The helper restores the transcript at `crates/local-deployment/src/pty.rs:1313–1318`.
-The helper starts Claude at `crates/local-deployment/src/pty.rs:1605–1606`.
+The helper restores the transcript at `crates/local-deployment/src/pty.rs:1295–1300`.
+The helper starts Claude at `crates/local-deployment/src/pty.rs:1587–1588`.
 
 ## Transcript import after restore
 
@@ -224,9 +224,9 @@ Use a clean environment that includes these values.
 | --- | --- | --- |
 | `BC_DATA_DIR` | Private data directory | `crates/utils/src/assets.rs:23–33` |
 | `HOME` | Private home directory | `crates/services/src/services/claude_transcript_ingest.rs:408–414`; `crates/executors/src/executors/claude.rs:1823–1832` |
-| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/local-deployment/src/pty.rs:1244` |
+| `CLAUDE_CONFIG_DIR` | `$HOME/.claude` under the private home | `crates/executors/src/executors/claude.rs:1823–1832`; `crates/local-deployment/src/pty.rs:1226` |
 | `BC_WORKTREE_BASE` | Private worktree directory | `crates/utils/src/path.rs:141–145` |
-| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3457–3465` |
+| `BC_CLI_TMUX_SOCKET` | Unique private socket name | `crates/local-deployment/src/pty.rs:3430–3438` |
 | `DISABLE_CLI_SESSION_REAP` | `1` | `crates/local-deployment/src/container.rs:578–580` |
 | `DISABLE_WORKTREE_CLEANUP` | `1` | `crates/local-deployment/src/container.rs:499–504` |
 | `TMPDIR` | Private directory for `$TMPDIR/bettercoding/bettercoding.port` | `crates/utils/src/port_file.rs:28–29` |
@@ -310,9 +310,9 @@ Git reads the target branch's tip commit before it creates the workspace branch 
     Exec the real Claude binary through an absolute path whose final component is claude.
     ```
 
-    The pane helper restores the transcript before launch (`crates/local-deployment/src/pty.rs:1313–1318`).
-    The helper launches `claude` by name (`crates/local-deployment/src/pty.rs:1605–1606`).
-    The helper checks the process name `claude` and the final `--resume <id>` pair (`crates/local-deployment/src/pty.rs:1895–1905`).
+    The pane helper restores the transcript before launch (`crates/local-deployment/src/pty.rs:1295–1300`).
+    The helper launches `claude` by name (`crates/local-deployment/src/pty.rs:1587–1588`).
+    The helper checks the process name `claude` and the final `--resume <id>` pair (`crates/local-deployment/src/pty.rs:1868–1878`).
   </Step>
   <Step title="Resume in the pane and verify one turn">
     Open the Claude pane for the assigned session.
