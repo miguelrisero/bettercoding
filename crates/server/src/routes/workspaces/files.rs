@@ -1150,6 +1150,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preview_resolves_the_served_path_once() {
+        let tempdir = tempfile::tempdir().unwrap();
+        fs::write(tempdir.path().join("secrets.js"), "fixture").unwrap();
+        let app = preview_app(tempdir.path().to_path_buf());
+        file_policy::RESOLUTION_COUNT.set(0);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/workspaces/{}/files/preview/secrets.js",
+                        Uuid::nil()
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(file_policy::RESOLUTION_COUNT.get(), 1);
+    }
+
+    #[tokio::test]
     async fn preview_headers_and_ranges_through_compression() {
         let tempdir = tempfile::tempdir().unwrap();
         let base = tempdir.path();
