@@ -107,23 +107,24 @@ impl LoopAutomation {
     }
 
     /// Create or replace a workspace's policy. Editing the settings re-arms the
-    /// loop (attempts_used reset to 0).
+    /// loop (attempts_used reset to 0). `enabled: None` keeps the stored switch
+    /// (ON for a new row), so a settings save never overwrites the toggle.
     pub async fn upsert(
         pool: &SqlitePool,
         workspace_id: Uuid,
-        enabled: bool,
+        enabled: Option<bool>,
         retry_interval_secs: i64,
         continuation_prompt: &str,
         max_attempts: i64,
     ) -> Result<Self, sqlx::Error> {
-        let enabled_i = i64::from(enabled);
+        let enabled_i = enabled.map(i64::from);
         sqlx::query!(
             r#"INSERT INTO loop_automations
                  (workspace_id, enabled, retry_interval_secs, continuation_prompt,
                   max_attempts, attempts_used, updated_at)
-               VALUES ($1, $2, $3, $4, $5, 0, datetime('now', 'subsec'))
+               VALUES ($1, COALESCE($2, 1), $3, $4, $5, 0, datetime('now', 'subsec'))
                ON CONFLICT(workspace_id) DO UPDATE SET
-                 enabled = excluded.enabled,
+                 enabled = COALESCE($2, loop_automations.enabled),
                  retry_interval_secs = excluded.retry_interval_secs,
                  continuation_prompt = excluded.continuation_prompt,
                  max_attempts = excluded.max_attempts,
@@ -410,7 +411,7 @@ mod tests {
         assert!(policy.enabled);
         assert_eq!(policy.attempts_used, 1);
 
-        LoopAutomation::upsert(&pool, id, false, 600, "Continue.", 50)
+        LoopAutomation::upsert(&pool, id, Some(false), 600, "Continue.", 50)
             .await
             .unwrap();
         let policy = LoopAutomation::get(&pool, id).await.unwrap().unwrap();

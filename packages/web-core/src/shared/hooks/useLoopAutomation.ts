@@ -19,7 +19,8 @@ export const loopAutomationKeys = {
  * `as unknown as bigint` convention).
  */
 export interface UpdateLoopPolicyInput {
-  enabled: boolean;
+  /** Omit to keep the stored switch. Only the toggle sends it. */
+  enabled?: boolean;
   retryIntervalSecs?: number | null;
   continuationPrompt?: string | null;
   maxAttempts?: number | null;
@@ -52,7 +53,7 @@ export function useLoopAutomation(workspaceId: string | undefined) {
   const updatePolicy = useMutation({
     mutationFn: (input: UpdateLoopPolicyInput) => {
       const body: UpsertLoopAutomationRequest = {
-        enabled: input.enabled,
+        enabled: input.enabled ?? null,
         retry_interval_secs: toBigint(input.retryIntervalSecs),
         continuation_prompt: input.continuationPrompt ?? null,
         max_attempts: toBigint(input.maxAttempts),

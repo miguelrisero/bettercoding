@@ -30,7 +30,10 @@ pub struct LoopAutomationStatus {
 #[derive(Debug, Deserialize, TS)]
 #[ts(export)]
 pub struct UpsertLoopAutomationRequest {
-    pub enabled: bool,
+    /// The Keep going switch. Omit it to save the other settings and keep the
+    /// stored switch; only the toggle sends it.
+    #[serde(default)]
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub retry_interval_secs: Option<i64>,
     #[serde(default)]
@@ -107,7 +110,7 @@ pub async fn upsert_policy(
 
     // Disabling the loop clears any pending auto-retries so a stale wake-up
     // doesn't poke the agent after the user turned it off.
-    if !payload.enabled {
+    if payload.enabled == Some(false) {
         ScheduledWakeup::delete_pending_for_workspace(pool, workspace_id).await?;
     }
 

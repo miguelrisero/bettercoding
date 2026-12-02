@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO loop_automations\n                 (workspace_id, enabled, retry_interval_secs, continuation_prompt,\n                  max_attempts, attempts_used, updated_at)\n               VALUES ($1, COALESCE($2, 1), $3, $4, $5, 0, datetime('now', 'subsec'))\n               ON CONFLICT(workspace_id) DO UPDATE SET\n                 enabled = COALESCE($2, loop_automations.enabled),\n                 retry_interval_secs = excluded.retry_interval_secs,\n                 continuation_prompt = excluded.continuation_prompt,\n                 max_attempts = excluded.max_attempts,\n                 attempts_used = 0,\n                 updated_at = excluded.updated_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "7b4ecea5e4605c62e593c962115d87e82891ca08bb08845b424e289c0b55d4c5"
+}

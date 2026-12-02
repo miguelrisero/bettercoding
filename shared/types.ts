@@ -466,7 +466,12 @@ export type LoopAutomationStatus = {
  */
 policy: LoopAutomation | null, pending_wakeups: Array<ScheduledWakeup>, };
 
-export type UpsertLoopAutomationRequest = { enabled: boolean, retry_interval_secs: bigint | null, continuation_prompt: string | null, max_attempts: bigint | null, };
+export type UpsertLoopAutomationRequest = { 
+/**
+ * The Keep going switch. Omit it to save the other settings and keep the
+ * stored switch; only the toggle sends it.
+ */
+enabled: boolean | null, retry_interval_secs: bigint | null, continuation_prompt: string | null, max_attempts: bigint | null, };
 
 export type CreateWakeupRequest = { 
 /**

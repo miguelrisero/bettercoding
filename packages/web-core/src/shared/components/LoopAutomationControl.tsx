@@ -114,7 +114,6 @@ export function LoopAutomationControl({
     const attempts = Math.max(0, Math.round(Number(maxAttempts) || 0));
     updatePolicy.mutate(
       {
-        enabled: true,
         retryIntervalSecs: minutes * 60,
         continuationPrompt: continuationPrompt.trim()
           ? continuationPrompt
