@@ -188,6 +188,9 @@ Built-in browser for testing your application:
 - **Dev server tabs**: Multiple dev servers supported
 - **Device modes**: Desktop, mobile, custom viewport
 - **Process logs**: View dev server output
+- **App ports refused**: The preview refuses the ports of the BetterCoding server and its preview proxy with HTTP 403 (Forbidden)
+- **Direct connections**: The preview client connects directly to `localhost` or the configured backend address.
+- **Relayed requests**: BetterCoding's preview proxy sends `x-vk-webrtc-relayed: 1` upstream. A BetterCoding server applies the Files relay refusals when each forwarder keeps that header. BetterCoding's preview proxy and Vite's default proxy keep it.
 
 Toggle between views using the navbar buttons or the [command bar](/workspaces/command-bar).
 
@@ -250,7 +253,42 @@ The expandable notes section lets you document important information:
 The Files section is available only in a local deployment. It is hidden when you select a remote host.
 </Note>
 
-The expandable Files section lists the files and folders in the workspace. Select a folder to open it, and use the breadcrumbs to return to a parent folder. Dot files and dot folders, such as `.gitignore`, are not listed. The `.bettercoding-uploads` upload folder is the only exception.
+For local requests, Files lists dot files such as `.env` and `.gitignore`, gitignored files, and folders such as `.git` and `node_modules`. Select a folder to open it. Use the breadcrumbs to return to a parent folder.
+
+The list, preview, download and zip routes are read-only. Workspace preparation can copy files and create configuration.
+
+Each folder list shows at most 2,000 entries. The limit counts eligible entries in file system order. A larger folder shows "Showing first 2000 (truncated)". The list includes only names with valid UTF-8.
+
+**Download folder as .zip** saves the regular files in the open folder and every folder below it. The zip skips each folder named `.git` or `node_modules` at every depth below the selected folder, names that are not valid UTF-8, symbolic links, and other special files. The download fails when the folder has more than 10,000 files or more than 2 GiB of uncompressed data. It also fails when packing takes more than 120 seconds. The zip checks the time before each entry, so one large file can take longer.
+
+A Files request with a `path` value that is not valid UTF-8 after percent-decoding gets HTTP 400 (Bad Request).
+
+#### Requests through a paired host
+
+Direct signed relay tunnel requests to Files get HTTP 403 (Forbidden). The WebRTC relay and marked preview hops of either relay apply these rules:
+
+- A request for a refused path gets HTTP 403. The rules cover secret names, `.git`, `node_modules`, and the credential names in the table.
+- Folder lists and zips omit refused names and dot names. The exact basename `.bettercoding-uploads` stays visible at each level.
+
+The credential rules match path components in any letter case. A refused folder blocks its entire subtree.
+
+| Kind | Names |
+|------|-------|
+| Folders | `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.config/gcloud` |
+| Registry and CLI tokens | `.docker/config.json`, `.dockercfg`, `gh/hosts.yml`, `.config/hub`, `.vault-token`, `.terraformrc`, `terraform.rc` |
+| Wrangler secrets | Names starting with `.dev.vars` |
+| Kubernetes configuration | Names containing `kubeconfig` or `kube_config` |
+| Terraform variables, state and plans | Names containing `.tfvars` or `.tfstate`, names ending in `.tfplan`, and the exact name `tfplan` |
+| KeePass databases | Names containing `.kdbx` or ending in `.kdb` |
+| Other credentials | `.my.cnf`, `.s3cfg`, `.boto`, `rclone.conf` |
+
+<Warning>
+Relayed reads can open credential files whose paths fall outside the shared and relay-only refusal rules. A hard link can also expose a refused file under an allowed name. A symbolic link can change between the containment check and the read.
+
+A loopback forwarder that rebuilds requests from a header allow list can drop the relay marker. If it does, Files treats the forwarded request as local. A paired client can also get a shell through the terminal or the embedded SSH channel.
+</Warning>
+
+Uploads refuse secret file names and targets inside `.git` and `node_modules`. Files checks that the resolved target stays inside the workspace root. An absolute `/link` path can contain `..` and still satisfy this containment check.
 
 On a phone, open the **Files** tab to see the same list. File rows are at least 44 pixels tall on touch screens, so they are easy to tap.
 
@@ -259,11 +297,13 @@ Select a file to open it in a full-screen viewer. The viewer shows each type of 
 | File type | What the viewer shows |
 |-----------|-----------------------|
 | Markdown (`.md`, `.markdown`) | Formatted text in the current theme |
-| HTML and SVG | The rendered page in a sandbox, so its scripts cannot reach the app |
-| Other text, code and JSON, such as `.txt`, `.log`, `.ts` and `.json` | Plain text in a monospace font, with long lines wrapped |
+| HTML and SVG | The rendered page |
+| Other text, code and JSON, such as `.txt`, `.log`, `.ts` and `.json`, and dot files without a known extension, such as `.env` and `.gitignore` | Plain text in a monospace font, with long lines wrapped |
 | Images | The image, scaled down to fit the width of the viewer |
 | PDF, video and audio | The browser's built-in viewer or player |
 | Fonts and all other types | "No preview for this file type." and a **Download** button |
+
+The server sends a secret-named file, a file in the `.git` or `node_modules` folders, or a link to one of these files as `text/plain; charset=utf-8` inline with `X-Content-Type-Options: nosniff`, whatever its extension. It sends HTML and SVG files with a sandboxing `Content-Security-Policy`. It sends a dot file without a known extension as `text/plain; charset=utf-8` inline, and other unknown types as attachments. **Download** always sends `application/octet-stream` as an attachment.
 
 For text and Markdown files, the viewer shows the first 1 MB. A larger file shows "Showing the first 1 MB." and a **Download** button for the full file. If the file cannot be read, the viewer shows the error message from the server.
 

@@ -2,6 +2,9 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use tokio::sync::{Mutex, mpsc};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, handshake::client::Request as ClientRequest,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use webrtc::{
@@ -15,7 +18,7 @@ use webrtc::{
         sdp::session_description::RTCSessionDescription,
     },
 };
-use ws_bridge::{bridge_tungstenite_ws, connect_upstream_ws};
+use ws_bridge::{UpstreamWsConnectError, bridge_tungstenite_ws, connect_upstream_ws};
 
 use crate::{
     WebRtcError, fragment,
@@ -97,6 +100,14 @@ pub async fn accept_offer(
     Ok((answer_sdp, peer_connection))
 }
 
+fn backend_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("failed to build WebRTC backend HTTP client")
+}
+
 /// Run the server-side peer.
 ///
 /// Registers callbacks on the peer connection to handle incoming data channel
@@ -107,7 +118,7 @@ pub async fn run_peer(
     peer_connection: Arc<RTCPeerConnection>,
     config: PeerConfig,
 ) -> Result<(), WebRtcError> {
-    let http_client = reqwest::Client::new();
+    let http_client = backend_http_client();
 
     // Channel for the data channel writer task.
     let (dc_send_tx, dc_send_rx) = mpsc::channel::<Vec<u8>>(64);
@@ -291,12 +302,57 @@ pub async fn run_peer(
 // HTTP proxy
 // ---------------------------------------------------------------------------
 
+/// Marker the peer sets on every request it proxies to the local backend, so
+/// the backend can tell host-relay requests from local ones. Any copy the
+/// client sends is dropped first.
+pub const WEBRTC_RELAY_HEADER: &str = "x-vk-webrtc-relayed";
+
+fn forward_headers(
+    mut builder: reqwest::RequestBuilder,
+    headers: &HashMap<String, Vec<String>>,
+) -> reqwest::RequestBuilder {
+    for (key, values) in headers {
+        let k = key.to_ascii_lowercase();
+        if k == "origin" || k == "host" || k == "x-vk-relayed" || k == WEBRTC_RELAY_HEADER {
+            continue;
+        }
+        for value in values {
+            builder = builder.header(key.as_str(), value.as_str());
+        }
+    }
+    builder.header(WEBRTC_RELAY_HEADER, "1")
+}
+
+/// The backend URI for a client-supplied `path`. The path must start with `/`
+/// and the URI is built from parts, so the path never changes the backend host
+/// or port.
+fn backend_uri(scheme: &str, local_backend_addr: SocketAddr, path: &str) -> Option<http::Uri> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    http::Uri::builder()
+        .scheme(scheme)
+        .authority(local_backend_addr.to_string())
+        .path_and_query(path)
+        .build()
+        .ok()
+}
+
 async fn proxy_request(
     http_client: &reqwest::Client,
     local_backend_addr: SocketAddr,
     request: DataChannelRequest,
 ) -> DataChannelResponse {
-    let url = format!("http://{}{}", local_backend_addr, request.path);
+    let Some(url) = backend_uri("http", local_backend_addr, &request.path) else {
+        tracing::warn!("Invalid path in data channel request");
+        return DataChannelResponse {
+            id: request.id,
+            status: 400,
+            headers: Default::default(),
+            body_b64: None,
+        };
+    };
+    let url = url.to_string();
 
     let method = match request.method.to_uppercase().as_str() {
         "GET" => reqwest::Method::GET,
@@ -317,17 +373,7 @@ async fn proxy_request(
         }
     };
 
-    let mut req_builder = http_client.request(method, &url);
-
-    for (key, values) in &request.headers {
-        let k = key.to_ascii_lowercase();
-        if k == "origin" || k == "host" || k == "x-vk-relayed" {
-            continue;
-        }
-        for value in values {
-            req_builder = req_builder.header(key.as_str(), value.as_str());
-        }
-    }
+    let mut req_builder = forward_headers(http_client.request(method, &url), &request.headers);
 
     if let Some(body_b64) = &request.body_b64 {
         use base64::Engine as _;
@@ -428,6 +474,23 @@ async fn handle_ws_open(
 // WS bridge using ws_copy_bidirectional
 // ---------------------------------------------------------------------------
 
+/// The handshake for a WebSocket the peer opens on the local backend. It
+/// carries the same marker as proxied HTTP requests.
+#[allow(clippy::result_large_err)]
+fn upstream_ws_request(
+    local_backend_addr: SocketAddr,
+    path: &str,
+) -> Result<ClientRequest, WebRtcError> {
+    let uri = backend_uri("ws", local_backend_addr, path).ok_or(WebRtcError::InvalidRequestPath)?;
+    let mut request = uri
+        .into_client_request()
+        .map_err(UpstreamWsConnectError::from)?;
+    request
+        .headers_mut()
+        .insert(WEBRTC_RELAY_HEADER, http::HeaderValue::from_static("1"));
+    Ok(request)
+}
+
 async fn run_ws_bridge(
     ws_open: WsOpen,
     local_backend_addr: SocketAddr,
@@ -435,9 +498,9 @@ async fn run_ws_bridge(
     dc_tx: &mpsc::Sender<Vec<u8>>,
 ) -> Result<(), WebRtcError> {
     let conn_id = ws_open.conn_id;
-    let url = format!("ws://{}{}", local_backend_addr, ws_open.path);
+    let request = upstream_ws_request(local_backend_addr, &ws_open.path)?;
     let (ws_stream, selected_protocol) =
-        connect_upstream_ws(url, ws_open.protocols.as_deref()).await?;
+        connect_upstream_ws(request, ws_open.protocols.as_deref()).await?;
 
     let opened_msg = DataChannelMessage::WsOpened(WsOpened {
         conn_id,
@@ -458,4 +521,140 @@ async fn run_ws_bridge(
     bridge_tungstenite_ws(ws_stream, bridge)
         .await
         .map_err(WebRtcError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_replaces_client_sent_marker() {
+        let headers = HashMap::from([
+            (
+                "X-VK-WebRTC-Relayed".to_string(),
+                vec!["0".to_string(), "spoofed".to_string()],
+            ),
+            ("x-vk-relayed".to_string(), vec!["1".to_string()]),
+            ("accept".to_string(), vec!["text/plain".to_string()]),
+        ]);
+        let request = forward_headers(
+            reqwest::Client::new().get("http://127.0.0.1:1/api"),
+            &headers,
+        )
+        .build()
+        .unwrap();
+        let markers: Vec<_> = request
+            .headers()
+            .get_all(WEBRTC_RELAY_HEADER)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(markers, ["1"]);
+        assert!(!request.headers().contains_key("x-vk-relayed"));
+        assert_eq!(request.headers()["accept"], "text/plain");
+    }
+
+    #[test]
+    fn ws_handshake_carries_marker() {
+        let request =
+            upstream_ws_request(SocketAddr::from(([127, 0, 0, 1], 1)), "/api/files?x=1").unwrap();
+        assert_eq!(request.uri(), "ws://127.0.0.1:1/api/files?x=1");
+        assert_eq!(request.headers()[WEBRTC_RELAY_HEADER], "1");
+    }
+
+    #[test]
+    fn backend_uri_keeps_the_backend_host_and_port() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        for path in ["@127.0.0.1:5173/x", "127.0.0.1:5173/x", "", "x"] {
+            assert!(backend_uri("http", addr, path).is_none(), "{path}");
+            assert!(upstream_ws_request(addr, path).is_err(), "{path}");
+        }
+        for path in ["/api/x?y=1", "//127.0.0.1:5173/x", "/@127.0.0.1:5173/x"] {
+            let uri = backend_uri("http", addr, path).unwrap().to_string();
+            let url = reqwest::Url::parse(&uri).unwrap();
+            assert_eq!(
+                (url.host_str(), url.port()),
+                (Some("127.0.0.1"), Some(1)),
+                "{path}"
+            );
+            assert_eq!(&uri["http://127.0.0.1:1".len()..], path);
+        }
+    }
+
+    fn get_request(path: &str) -> DataChannelRequest {
+        DataChannelRequest {
+            id: Uuid::nil(),
+            method: "GET".to_string(),
+            path: path.to_owned(),
+            headers: HashMap::new(),
+            body_b64: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_request_path_gets_400() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = backend_http_client();
+        let request = proxy_request(
+            &client,
+            backend.local_addr().unwrap(),
+            get_request("?check=1"),
+        );
+        tokio::select! {
+            biased;
+            _ = backend.accept() => panic!("the peer contacted the backend"),
+            response = tokio::time::timeout(Duration::from_secs(5), request) => {
+                assert_eq!(response.unwrap().status, 400);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_returns_redirect_without_contacting_its_destination() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+            time::timeout,
+        };
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/destination", destination.local_addr().unwrap());
+        let addr = backend.local_addr().unwrap();
+        let serve = async {
+            let (socket, _) = backend.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            socket
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        };
+        let client = backend_http_client();
+        let request = proxy_request(&client, addr, get_request("/"));
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                _ = destination.accept() => panic!("the peer followed the redirect"),
+                ((), response) = async { tokio::join!(serve, request) } => {
+                    assert_eq!(response.status, 302);
+                    assert_eq!(response.headers["location"], [location.as_str()]);
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
 }

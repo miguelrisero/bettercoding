@@ -12,7 +12,10 @@ use ws_bridge::{bridge_axum_ws, connect_upstream_ws};
 
 use crate::{
     PreviewProxyService,
-    proxy_common::{build_local_upstream_url, extract_ws_protocols, should_forward_request_header},
+    proxy_common::{
+        UpstreamWsUrl, WEBRTC_RELAY_HEADER, build_local_upstream_url, extract_ws_protocols,
+        is_relayed, should_forward_request_header,
+    },
 };
 
 type MaybeWsUpgrade = Result<WebSocketUpgrade, WebSocketUpgradeRejection>;
@@ -55,6 +58,9 @@ async fn forward_http(
             req_builder = req_builder.header(name.as_str(), v);
         }
     }
+    if is_relayed(&headers) {
+        req_builder = req_builder.header(WEBRTC_RELAY_HEADER, "1");
+    }
 
     req_builder = req_builder.header("Accept-Encoding", "identity");
 
@@ -88,7 +94,10 @@ async fn forward_ws(
     ws_upgrade: WebSocketUpgrade,
 ) -> Response {
     let query = request.uri().query().unwrap_or_default();
-    let ws_url = build_local_upstream_url("ws", target_port, &tail, query);
+    let ws_url = UpstreamWsUrl {
+        url: build_local_upstream_url("ws", target_port, &tail, query),
+        relayed: is_relayed(request.headers()),
+    };
     let protocols = extract_ws_protocols(request.headers());
 
     let (upstream_ws, selected_protocol) =

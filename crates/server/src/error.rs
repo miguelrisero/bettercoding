@@ -612,6 +612,7 @@ impl IntoResponse for ApiError {
                 WebRtcError::IceGatheringTimedOut
                 | WebRtcError::IceGatheringChannelDropped
                 | WebRtcError::NoLocalDescription
+                | WebRtcError::InvalidRequestPath
                 | WebRtcError::WebRtc(_) => ErrorInfo::bad_request("WebRtcError", err.to_string()),
                 WebRtcError::ConnectUpstreamWs(_)
                 | WebRtcError::DataChannelSendQueueClosed

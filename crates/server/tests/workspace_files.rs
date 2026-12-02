@@ -193,6 +193,55 @@ async fn workspace_files_routes_preserve_paths_conditionals_and_input_limits() {
         }
     }
 
+    // A `path` query that is not UTF-8 never decodes to a U+FFFD name.
+    fs::write(base.join("a\u{FFFD}b"), b"replacement character").unwrap();
+    for uri in [
+        format!("{prefix}/list?path=%FF"),
+        format!("{prefix}/download?path=a%FFb"),
+        format!("{prefix}/download-zip?path=%FF"),
+        format!("{prefix}/link?path=a%FFb"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("{prefix}/download?path=a%EF%BF%BDb"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let upload_dir = base.join("a\u{FFFD}dir");
+    fs::create_dir(&upload_dir).unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("{prefix}/upload?path=a%FFdir"))
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=fixture",
+                )
+                .body(Body::from(concat!(
+                    "--fixture\r\n",
+                    "Content-Disposition: form-data; name=\"files\"; filename=\"sample.txt\"\r\n",
+                    "\r\nsample\r\n",
+                    "--fixture--\r\n",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(fs::read_dir(upload_dir).unwrap().next().is_none());
+
     let body = format!("\"{}\"", "a".repeat(256 * 1024 - 2));
     let response = app
         .clone()

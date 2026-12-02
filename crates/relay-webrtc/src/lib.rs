@@ -9,6 +9,7 @@ pub mod signaling;
 pub use client::{WebRtcClient, WebRtcClientError, WsConnection, WsOpenResult};
 pub use error::WebRtcError;
 pub use host::WebRtcHost;
+pub use peer::WEBRTC_RELAY_HEADER;
 pub use proxy::{
     DataChannelMessage, DataChannelRequest, DataChannelResponse, DataChannelWsStream, WsClose,
     WsError, WsFrame, WsOpen, WsOpened,

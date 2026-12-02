@@ -19,8 +19,9 @@ use reqwest::Client;
 use uuid::Uuid;
 use ws_bridge::{UpstreamWsConnectError, WsBridgeError, bridge_axum_ws, connect_upstream_ws};
 
+pub use crate::proxy_common::{UpstreamWsUrl, WEBRTC_RELAY_HEADER, is_relayed};
 use crate::proxy_common::{
-    build_local_upstream_url, extract_ws_protocols, normalized_proxy_path,
+    build_local_upstream_url, extract_ws_protocols, has_dot_segment, normalized_proxy_path,
     should_forward_request_header,
 };
 
@@ -40,8 +41,10 @@ impl Default for PreviewProxyService {
 
 impl PreviewProxyService {
     pub fn new() -> Self {
+        // Every upstream is a loopback address, so a system proxy must not see it.
         let http_client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .expect("failed to build preview proxy HTTP client");
         Self { http_client }
@@ -50,6 +53,14 @@ impl PreviewProxyService {
     pub(crate) fn http_client(&self) -> &Client {
         &self.http_client
     }
+}
+
+/// Refuse a preview of one of this app's own listeners (`own_ports`). The
+/// proxy drops the relay markers, so the app would serve the request as local.
+pub fn refuse_own_listener(target_port: u16, own_ports: [Option<u16>; 2]) -> Option<Response> {
+    own_ports
+        .contains(&Some(target_port))
+        .then(|| (StatusCode::FORBIDDEN, "Preview cannot target this app").into_response())
 }
 
 fn env_flag_enabled(value: &str) -> bool {
@@ -391,6 +402,16 @@ pub async fn proxy_subdomain_request(
             return (StatusCode::BAD_REQUEST, "No valid port in Host subdomain").into_response();
         }
     };
+    // A relay-host target is a port on that host, which applies its own check.
+    if target.relay_host_id.is_none()
+        && let Some(refused) =
+            refuse_own_listener(target.port, [Some(backend_addr.port()), Some(proxy_port)])
+    {
+        return refused;
+    }
+    if has_dot_segment(request.uri().path()) {
+        return (StatusCode::BAD_REQUEST, "Invalid preview path").into_response();
+    }
 
     let path = normalized_proxy_path(request.uri().path()).to_string();
 
@@ -412,6 +433,7 @@ async fn proxy_impl(
     // Sec-WebSocket-Protocol: vite-hmr before accepting the upgrade.
     let query_string = parts.uri.query().map(|q| q.to_string());
     let ws_protocols: Option<String> = extract_ws_protocols(&parts.headers);
+    let relayed = is_relayed(&parts.headers);
 
     if let Ok(ws) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         tracing::debug!(
@@ -437,6 +459,7 @@ async fn proxy_impl(
                     path_str,
                     query_string,
                     ws_protocols,
+                    relayed,
                 )
                 .await
                 {
@@ -502,6 +525,9 @@ async fn http_proxy_handler(
         {
             req_builder = req_builder.header(name.as_str(), v);
         }
+    }
+    if is_relayed(&headers) {
+        req_builder = req_builder.header(WEBRTC_RELAY_HEADER, "1");
     }
 
     if let Some(host) = headers.get(header::HOST)
@@ -726,6 +752,7 @@ async fn handle_ws_proxy(
     path: String,
     query_string: Option<String>,
     ws_protocols: Option<String>,
+    relayed: bool,
 ) -> Result<(), PreviewWsBridgeError> {
     let normalized_path = normalized_proxy_path(&path);
     let query = query_string.as_deref().unwrap_or_default();
@@ -743,6 +770,10 @@ async fn handle_ws_proxy(
     };
     tracing::debug!("Connecting to dev server WebSocket: {}", ws_url);
 
+    let ws_url = UpstreamWsUrl {
+        url: ws_url,
+        relayed,
+    };
     let (dev_server_ws, _selected_protocol) =
         connect_upstream_ws(ws_url, ws_protocols.as_deref()).await?;
     tracing::debug!("Connected to dev server WebSocket");
@@ -830,12 +861,332 @@ fn detect_rsc_redirect_in_body(body: &[u8]) -> Option<RscRedirectInfo> {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::header::{
-        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, LOCATION, SET_COOKIE,
+    use std::{future::Future, time::Duration};
+
+    use axum::{
+        extract::ws::{Message, rejection::WebSocketUpgradeRejection},
+        http::header::{
+            CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, LOCATION, SET_COOKIE,
+        },
     };
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use uuid::Uuid;
 
     use super::*;
+
+    const TUNNEL_SIGNING_HEADERS: [&str; 4] = [
+        "x-vk-sig-session",
+        "x-vk-sig-ts",
+        "x-vk-sig-nonce",
+        "x-vk-sig-signature",
+    ];
+
+    async fn network_deadline<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), future)
+            .await
+            .expect("network operation timed out")
+    }
+
+    /// Serve `app` on a new loopback port.
+    async fn serve(app: axum::Router) -> u16 {
+        let listener = network_deadline(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    /// Serve `text` on a new loopback port.
+    async fn text_server(text: &'static str) -> u16 {
+        serve(axum::Router::new().fallback(move || async move { text })).await
+    }
+
+    /// Report the exact relay marker set that reaches the upstream.
+    async fn marker_server() -> u16 {
+        serve(axum::Router::new().fallback(
+            |headers: HeaderMap, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
+                let marker = if headers.contains_key("x-vk-relayed")
+                    || TUNNEL_SIGNING_HEADERS.iter().any(|name| headers.contains_key(*name))
+                {
+                    "unexpected tunnel headers"
+                } else {
+                    let mut values = headers.get_all(WEBRTC_RELAY_HEADER).iter();
+                    match (values.next(), values.next()) {
+                        (None, None) => "none",
+                        (Some(value), None) if value == "1" => "1",
+                        _ => "unexpected WebRTC headers",
+                    }
+                };
+                match ws {
+                    Ok(ws) => ws
+                        .on_upgrade(move |mut socket| async move {
+                            let _ = network_deadline(socket.send(Message::Text(marker.into()))).await;
+                        })
+                        .into_response(),
+                    Err(_) => marker.into_response(),
+                }
+            },
+        ))
+        .await
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = network_deadline(axum::body::to_bytes(response.into_body(), 1024))
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// Open a WebSocket through the proxy on `port` and return its first text
+    /// message.
+    async fn first_ws_message(
+        port: u16,
+        host: Option<String>,
+        marker: Option<(&'static str, &'static str)>,
+    ) -> String {
+        let mut request = format!("ws://127.0.0.1:{port}/hmr")
+            .into_client_request()
+            .unwrap();
+        if let Some(host) = host {
+            request
+                .headers_mut()
+                .insert(header::HOST, host.parse().unwrap());
+        }
+        if let Some((name, value)) = marker {
+            request.headers_mut().insert(name, value.parse().unwrap());
+            for name in TUNNEL_SIGNING_HEADERS {
+                request
+                    .headers_mut()
+                    .insert(name, HeaderValue::from_static("fixture"));
+            }
+        }
+        let (mut socket, _) = network_deadline(tokio_tungstenite::connect_async(request))
+            .await
+            .unwrap();
+        let message = network_deadline(socket.next()).await.unwrap().unwrap();
+        message.into_text().unwrap().as_str().to_owned()
+    }
+
+    #[tokio::test]
+    async fn relayed_requests_carry_the_marker_upstream() {
+        let dev = marker_server().await;
+        let service = PreviewProxyService::new();
+        let api_service = service.clone();
+        let api_proxy =
+            serve(
+                axum::Router::new().fallback(
+                    move |ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+                          request: Request| {
+                        let service = api_service.clone();
+                        async move {
+                            api::proxy_api_request(&service, dev, "hmr".into(), ws, request).await
+                        }
+                    },
+                ),
+            )
+            .await;
+        // Neither port is `dev`, so the own-listener check passes.
+        let backend_addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let subdomain_service = service.clone();
+        let subdomain_proxy = serve(axum::Router::new().fallback(move |request: Request| {
+            let service = subdomain_service.clone();
+            async move { proxy_subdomain_request(&service, backend_addr, 2, request).await }
+        }))
+        .await;
+        let dev_host = format!("{dev}.localhost");
+
+        for (marker, expected) in [
+            (Some(("x-vk-relayed", "1")), "1"),
+            (Some((WEBRTC_RELAY_HEADER, "spoofed")), "1"),
+            (None, "none"),
+        ] {
+            let request = |host: &str| {
+                let mut request = Request::builder().uri("/hmr").header(header::HOST, host);
+                if let Some((name, value)) = marker {
+                    request = request.header(name, value);
+                    for name in TUNNEL_SIGNING_HEADERS {
+                        request = request.header(name, "fixture");
+                    }
+                }
+                request.body(Body::empty()).unwrap()
+            };
+            let (mut parts, body) = request("localhost").into_parts();
+            let not_ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
+                .await
+                .unwrap_err();
+            let response = network_deadline(api::proxy_api_request(
+                &service,
+                dev,
+                "hmr".into(),
+                Err(not_ws),
+                Request::from_parts(parts, body),
+            ))
+            .await;
+            assert_eq!(body_text(response).await, expected, "api {marker:?}");
+            let response = network_deadline(proxy_subdomain_request(
+                &service,
+                backend_addr,
+                2,
+                request(&dev_host),
+            ))
+            .await;
+            assert_eq!(body_text(response).await, expected, "subdomain {marker:?}");
+            assert_eq!(
+                first_ws_message(api_proxy, None, marker).await,
+                expected,
+                "api ws {marker:?}"
+            );
+            assert_eq!(
+                first_ws_message(subdomain_proxy, Some(dev_host.clone()), marker).await,
+                expected,
+                "subdomain ws {marker:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_http_client_ignores_system_proxy() {
+        const CHILD: &str = "BC_TEST_PREVIEW_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dev = text_server("direct").await;
+            let service = PreviewProxyService::new();
+            let response = network_deadline(
+                service
+                    .http_client()
+                    .get(format!("http://127.0.0.1:{dev}/"))
+                    .send(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(network_deadline(response.text()).await.unwrap(), "direct");
+            return;
+        }
+
+        let proxy = network_deadline(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .await
+            .unwrap()
+            .into_std()
+            .unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        // Only this test's child inherits the fake proxy environment.
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::preview_http_client_ignores_system_proxy",
+                    "--format",
+                    "pretty",
+                    "--color",
+                    "never",
+                ])
+                .env(CHILD, "1")
+                .env("HTTP_PROXY", &proxy_url)
+                .env("ALL_PROXY", &proxy_url)
+                .env("NO_PROXY", "")
+                .env_remove("REQUEST_METHOD")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("proxy test child timed out")
+        .unwrap();
+        assert!(matches!(
+            proxy.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && stdout.lines().any(|line| {
+                    line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
+                }),
+            "expected one passing child test\n{stdout}\n{stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn subdomain_proxy_refuses_own_listeners_and_forwards_dev_servers() {
+        let backend = text_server("backend").await;
+        let proxy = text_server("proxy").await;
+        let dev = text_server("dev").await;
+        let service = PreviewProxyService::new();
+        let backend_addr = SocketAddr::from(([127, 0, 0, 1], backend));
+        for (port, status, text) in [
+            (
+                backend,
+                StatusCode::FORBIDDEN,
+                "Preview cannot target this app",
+            ),
+            (
+                proxy,
+                StatusCode::FORBIDDEN,
+                "Preview cannot target this app",
+            ),
+            (dev, StatusCode::OK, "dev"),
+        ] {
+            let request = Request::builder()
+                .uri("/api/workspaces/files/download?path=.env")
+                .header(header::HOST, format!("{port}.localhost:{proxy}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = network_deadline(proxy_subdomain_request(
+                &service,
+                backend_addr,
+                proxy,
+                request,
+            ))
+            .await;
+            assert_eq!(response.status(), status, "{port}");
+            assert_eq!(body_text(response).await, text, "{port}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subdomain_proxy_refuses_dot_segments() {
+        let dev = text_server("dev").await;
+        let service = PreviewProxyService::new();
+        let backend_addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let relay_host = format!("{dev}--{}.localhost", Uuid::nil());
+        for (host, path, status) in [
+            (
+                format!("{dev}.localhost"),
+                "/a/../b",
+                StatusCode::BAD_REQUEST,
+            ),
+            (format!("{dev}.localhost"), "/./b", StatusCode::BAD_REQUEST),
+            (format!("{dev}.localhost"), r"/a\b", StatusCode::BAD_REQUEST),
+            (
+                format!("{dev}.localhost"),
+                "/a/%2E%2e/b",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("{dev}.localhost"),
+                "/a/.%2e",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                relay_host.clone(),
+                "/../../workspaces",
+                StatusCode::BAD_REQUEST,
+            ),
+            (relay_host, "/%2e%2e/workspaces", StatusCode::BAD_REQUEST),
+            (format!("{dev}.localhost"), "/a/..b/.c", StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .uri(path)
+                .header(header::HOST, &host)
+                .body(Body::empty())
+                .unwrap();
+            let response =
+                network_deadline(proxy_subdomain_request(&service, backend_addr, 2, request)).await;
+            assert_eq!(response.status(), status, "{host}{path}");
+        }
+    }
 
     #[test]
     fn collect_response_headers_preserves_multiple_set_cookie_values() {
