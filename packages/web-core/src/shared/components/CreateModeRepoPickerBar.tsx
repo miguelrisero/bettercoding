@@ -317,7 +317,8 @@ export function CreateModeRepoPickerBar({
               recentInlineControlButtonClassName,
               repos.length > 0
                 ? 'text-normal hover:text-high'
-                : 'text-brand hover:text-brand-hover'
+                : 'text-brand hover:text-brand-hover',
+              isMobile && 'touch-target'
             )}
           >
             {pendingAction === 'choose' ? (
@@ -334,7 +335,10 @@ export function CreateModeRepoPickerBar({
             type="button"
             onClick={handleBrowseRepo}
             disabled={isBusy}
-            className={inlineControlButtonClassName}
+            className={cn(
+              inlineControlButtonClassName,
+              isMobile && 'touch-target'
+            )}
           >
             {pendingAction === 'browse' ? (
               <SpinnerIcon className="size-icon-xs animate-spin" />
@@ -347,7 +351,10 @@ export function CreateModeRepoPickerBar({
             type="button"
             onClick={handleCreateRepo}
             disabled={isBusy}
-            className={inlineControlButtonClassName}
+            className={cn(
+              inlineControlButtonClassName,
+              isMobile && 'touch-target'
+            )}
           >
             {pendingAction === 'create' ? (
               <SpinnerIcon className="size-icon-xs animate-spin" />

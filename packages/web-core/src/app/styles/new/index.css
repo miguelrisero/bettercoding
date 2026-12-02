@@ -483,9 +483,10 @@ html {
   }
 }
 
-/* Touch: a 44px minimum hit area for small controls. Components add this
-   class only in the phone layout (useIsMobile). */
-@media (pointer: coarse) {
+/* Touch phones: a 44px minimum hit area for small controls. The max-width
+   matches MOBILE_BREAKPOINT in useIsMobile.ts, so components without the hook
+   (packages/ui) can add the class unconditionally. */
+@media (pointer: coarse) and (max-width: 767px) {
   .touch-target {
     min-width: 44px;
     min-height: 44px;

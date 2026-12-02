@@ -198,7 +198,8 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
               'px-base py-half',
               uploadTarget === 'drop'
                 ? 'bg-panel text-normal'
-                : 'text-low hover:text-normal'
+                : 'text-low hover:text-normal',
+              isMobile && 'touch-target'
             )}
             title={`Upload into ${DROP_FOLDER}`}
           >
@@ -211,7 +212,8 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
               'px-base py-half border-l',
               uploadTarget === 'current'
                 ? 'bg-panel text-normal'
-                : 'text-low hover:text-normal'
+                : 'text-low hover:text-normal',
+              isMobile && 'touch-target'
             )}
             title="Upload into the current folder"
           >
