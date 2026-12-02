@@ -5234,27 +5234,35 @@ fn fixture_process_live(pid: u32) -> bool {
         })
 }
 
-async fn wait_process_exit(pid: u32) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
-            if stat.is_err()
-                || stat
-                    .unwrap()
-                    .rsplit_once(')')
-                    .unwrap()
-                    .1
-                    .split_whitespace()
-                    .next()
-                    == Some("Z")
-            {
-                return;
+#[track_caller]
+fn wait_process_exit(pid: u32) -> impl Future<Output = ()> {
+    let caller = std::panic::Location::caller();
+    async move {
+        let path = format!("/proc/{pid}/stat");
+        let start = tokio::time::Instant::now();
+        let mut last_state = None;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let Ok(stat) = fs::read_to_string(&path) else {
+                    return;
+                };
+                let state = stat.rsplit_once(')').unwrap().1.split_whitespace().next();
+                if state == Some("Z") {
+                    return;
+                }
+                last_state = state.and_then(|state| state.chars().next());
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let state = last_state.unwrap_or('?');
+            panic!(
+                "{caller}: PID {pid} did not exit after {:?}; last /proc state: {state}",
+                start.elapsed()
+            );
+        });
+    }
 }
 
 async fn escaped_native_is_reaped(
