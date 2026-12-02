@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
 use utils::{
-    diff::{Diff, DiffChangeKind},
+    diff::{Diff, DiffChangeKind, format_diff_path},
     path::is_refused_path,
 };
 
@@ -495,14 +496,8 @@ impl GitService {
                 if path.contains('\u{FFFD}') {
                     return true;
                 }
-                let prefixed;
-                let path = if let Some(prefix) = path_prefix {
-                    prefixed = format!("{prefix}/{path}");
-                    prefixed.as_str()
-                } else {
-                    path.as_str()
-                };
-                is_refused_path(path) || extra_refusal.is_some_and(|refused| refused(path))
+                let path = format_diff_path(Cow::Borrowed(path.as_str()), path_prefix);
+                is_refused_path(&path) || extra_refusal.is_some_and(|refused| refused(&path))
             });
 
         // Decide if we should omit content by size (either side)

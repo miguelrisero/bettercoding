@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
@@ -25,7 +26,10 @@ use sqlx::SqlitePool;
 use thiserror::Error;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_stream::wrappers::{IntervalStream, ReceiverStream};
-use utils::{diff::Diff, log_msg::LogMsg};
+use utils::{
+    diff::{Diff, format_diff_path},
+    log_msg::LogMsg,
+};
 use uuid::Uuid;
 
 use crate::services::filesystem_watcher::{self, FilesystemWatcherError};
@@ -340,12 +344,13 @@ impl DiffStreamManager {
                     .insert(raw_path.clone(), (mtime, meta.len()));
             }
 
-            if let Some(old) = diff.old_path {
-                diff.old_path = Some(prefix_path(old, self.args.path_prefix.as_deref()));
-            }
-            if let Some(new) = diff.new_path {
-                diff.new_path = Some(prefix_path(new, self.args.path_prefix.as_deref()));
-            }
+            let prefix = self.args.path_prefix.as_deref();
+            diff.old_path = diff
+                .old_path
+                .map(|path| format_diff_path(Cow::Owned(path), prefix).into_owned());
+            diff.new_path = diff
+                .new_path
+                .map(|path| format_diff_path(Cow::Owned(path), prefix).into_owned());
             diff.repo_id = Some(self.args.repo_id);
 
             entries.insert(raw_path, diff);
@@ -368,19 +373,17 @@ impl DiffStreamManager {
         let cumulative = self.cumulative.clone();
 
         tokio::task::spawn_blocking(move || {
-            let diffs = git.get_diffs_with_refusals(
+            let mut diffs = git.get_diffs_with_refusals(
                 &worktree,
                 &base,
                 None,
                 extra_refusal,
                 path_prefix.as_deref(),
             )?;
-            let mut processed_diffs = Vec::with_capacity(diffs.len());
-            for mut diff in diffs {
-                apply_stream_omit_policy(&mut diff, &cumulative, stats_only);
-                processed_diffs.push(diff);
+            for diff in &mut diffs {
+                apply_stream_omit_policy(diff, &cumulative, stats_only);
             }
-            Ok(processed_diffs)
+            Ok(diffs)
         })
         .await?
     }
@@ -640,13 +643,6 @@ impl DiffStreamManager {
     }
 }
 
-fn prefix_path(path: String, prefix: Option<&str>) -> String {
-    match prefix {
-        Some(p) => format!("{p}/{path}"),
-        None => path,
-    }
-}
-
 pub fn apply_stream_omit_policy(diff: &mut Diff, sent_bytes: &Arc<AtomicUsize>, stats_only: bool) {
     if stats_only {
         omit_diff_contents(diff);
@@ -751,12 +747,12 @@ fn process_file_changes(
 
         apply_stream_omit_policy(&mut diff, cumulative_bytes, stats_only);
 
-        if let Some(old) = diff.old_path {
-            diff.old_path = Some(prefix_path(old, path_prefix));
-        }
-        if let Some(new) = diff.new_path {
-            diff.new_path = Some(prefix_path(new, path_prefix));
-        }
+        diff.old_path = diff
+            .old_path
+            .map(|path| format_diff_path(Cow::Owned(path), path_prefix).into_owned());
+        diff.new_path = diff
+            .new_path
+            .map(|path| format_diff_path(Cow::Owned(path), path_prefix).into_owned());
         diff.repo_id = Some(repo_id);
 
         let repo_key = path_prefix.unwrap_or("_");
