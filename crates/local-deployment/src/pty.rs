@@ -1669,13 +1669,21 @@ fn supervise_claude_child(
             }
         }
         let mut live_native = false;
+        let mut live_mismatch = false;
         // Exited natives that another parent must still collect. Their pidfds stay readable.
         let mut uncollected = HashSet::new();
         let mut wait_error = None;
         native.retain(|pid, fd| {
             if !pidfd_exited(fd) {
-                live_native |= is_native_claude(*pid, native_id);
-                return true;
+                if is_native_claude(*pid, native_id) {
+                    live_native = true;
+                    return true;
+                }
+                // The process may have exited during the identity check.
+                if !pidfd_exited(fd) {
+                    live_mismatch = true;
+                    return true;
+                }
             }
             if *pid == launcher_pid {
                 return launcher_status.is_none();
@@ -1735,6 +1743,7 @@ fn supervise_claude_child(
         }
         if confirmed
             && launcher_status.is_none()
+            && live_mismatch
             && !live_native
             && Instant::now() >= confirmation_deadline
         {
