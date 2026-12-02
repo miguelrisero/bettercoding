@@ -63,7 +63,9 @@ export function LoopAutomationControl({
   const { status, updatePolicy, deleteWakeup } = useLoopAutomation(workspaceId);
 
   const policy = status?.policy ?? null;
-  const enabled = !!status && (policy?.enabled ?? true);
+  // Every host with default ON returns a policy; an older host returns none
+  // for an unset workspace and treats it as OFF.
+  const enabled = !!status && (policy?.enabled ?? false);
 
   const [open, setOpen] = useState(false);
   const [intervalMinutes, setIntervalMinutes] = useState(
@@ -100,6 +102,7 @@ export function LoopAutomationControl({
   const handleToggle = (next: boolean) => {
     updatePolicy.mutate({
       enabled: next,
+      toggled: true,
       retryIntervalSecs: policy ? Number(policy.retry_interval_secs) : null,
       continuationPrompt: policy ? policy.continuation_prompt : null,
       maxAttempts: policy ? Number(policy.max_attempts) : null,
@@ -114,6 +117,8 @@ export function LoopAutomationControl({
     const attempts = Math.max(0, Math.round(Number(maxAttempts) || 0));
     updatePolicy.mutate(
       {
+        enabled,
+        toggled: false,
         retryIntervalSecs: minutes * 60,
         continuationPrompt: continuationPrompt.trim()
           ? continuationPrompt

@@ -31,10 +31,14 @@ pub struct LoopAutomationStatus {
 #[derive(Debug, Deserialize, TS)]
 #[ts(export)]
 pub struct UpsertLoopAutomationRequest {
-    /// The Keep going switch. Omit it to save the other settings and keep the
-    /// stored switch; only the toggle sends it.
+    /// The Keep going switch as the client shows it. Hosts that predate
+    /// `toggled` require it on every save.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// `true` when the user flipped the switch, so `enabled` is applied.
+    /// `false` for a settings save, which keeps the stored switch.
+    #[serde(default)]
+    pub toggled: Option<bool>,
     #[serde(default)]
     pub retry_interval_secs: Option<i64>,
     #[serde(default)]
@@ -111,7 +115,7 @@ async fn apply_upsert(
     LoopAutomation::upsert(
         pool,
         workspace_id,
-        payload.enabled,
+        switch_change(payload.enabled, payload.toggled),
         retry_interval_secs,
         &continuation_prompt,
         max_attempts,
@@ -119,6 +123,17 @@ async fn apply_upsert(
     .await?;
 
     Ok(())
+}
+
+/// The switch value a save writes, or `None` to keep the stored one. A client
+/// that predates `toggled` sends `enabled: true` with every settings save, so
+/// only its `false` is applied: an explicit OFF survives its saves.
+fn switch_change(enabled: Option<bool>, toggled: Option<bool>) -> Option<bool> {
+    match toggled {
+        Some(true) => enabled,
+        Some(false) => None,
+        None => enabled.filter(|on| !on),
+    }
 }
 
 pub async fn create_wakeup(

@@ -19,8 +19,13 @@ export const loopAutomationKeys = {
  * `as unknown as bigint` convention).
  */
 export interface UpdateLoopPolicyInput {
-  /** Omit to keep the stored switch. Only the toggle sends it. */
-  enabled?: boolean;
+  /**
+   * The switch as shown, or the new value from the toggle. Hosts that predate
+   * `toggled` require it on every save.
+   */
+  enabled: boolean;
+  /** `true` only from the toggle. A settings save keeps the stored switch. */
+  toggled: boolean;
   retryIntervalSecs?: number | null;
   continuationPrompt?: string | null;
   maxAttempts?: number | null;
@@ -34,7 +39,8 @@ export function upsertBody(
   input: UpdateLoopPolicyInput
 ): UpsertLoopAutomationRequest {
   return {
-    enabled: input.enabled ?? null,
+    enabled: input.enabled,
+    toggled: input.toggled,
     retry_interval_secs: toBigint(input.retryIntervalSecs),
     continuation_prompt: input.continuationPrompt ?? null,
     max_attempts: toBigint(input.maxAttempts),

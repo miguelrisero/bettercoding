@@ -468,10 +468,15 @@ policy: LoopAutomation | null, pending_wakeups: Array<ScheduledWakeup>, };
 
 export type UpsertLoopAutomationRequest = { 
 /**
- * The Keep going switch. Omit it to save the other settings and keep the
- * stored switch; only the toggle sends it.
+ * The Keep going switch as the client shows it. Hosts that predate
+ * `toggled` require it on every save.
  */
-enabled: boolean | null, retry_interval_secs: bigint | null, continuation_prompt: string | null, max_attempts: bigint | null, };
+enabled: boolean | null, 
+/**
+ * `true` when the user flipped the switch, so `enabled` is applied.
+ * `false` for a settings save, which keeps the stored switch.
+ */
+toggled: boolean | null, retry_interval_secs: bigint | null, continuation_prompt: string | null, max_attempts: bigint | null, };
 
 export type CreateWakeupRequest = { 
 /**
