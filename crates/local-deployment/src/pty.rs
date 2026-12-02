@@ -2772,6 +2772,8 @@ pub async fn wait_for_claude_restart_holder(
         match probe_restart_pane(other).await? {
             Some(false) => (),
             Some(true) => return Ok(None),
+            // A pane whose process has exited holds no agent, as in `probe_workspace_agent`.
+            None if !Path::new(&format!("/proc/{other}")).exists() => (),
             None => return Err(unreadable()),
         }
     }
