@@ -17,6 +17,7 @@ use db::models::{
     claude_session_link::{ClaudeSessionBoundVia, ClaudeSessionLink},
     cli_pane_binding::{CliPaneBinding, CliPaneBoundVia},
     execution_process::ExecutionProcess,
+    loop_automation::LoopAutomation,
     session::Session,
     workspace::Workspace,
     workspace_cli_activity::{
@@ -1195,7 +1196,29 @@ async fn prepare_cli_attach(
             Some(claim) => {
                 match Session::peek_pending_cli_prompt_for_workspace(pool, workspace.id).await {
                     Ok(Some((owning_session_id, prompt))) => {
-                        Some((prompt, claim, owning_session_id))
+                        // An earlier build parked automatic retry text here. It
+                        // stays parked, unsent, while Keep going is OFF or the
+                        // workspace is archived. A failed check also holds it.
+                        match LoopAutomation::holds_parked_prompt(pool, workspace.id, &prompt).await
+                        {
+                            Ok(false) => Some((prompt, claim, owning_session_id)),
+                            Ok(true) => {
+                                tracing::info!(
+                                    "Holding parked retry text for workspace {}: Keep going is \
+                                     OFF or the workspace is archived",
+                                    workspace.id
+                                );
+                                None
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Failed to check parked prompt for workspace {}: {}",
+                                    workspace.id,
+                                    e
+                                );
+                                None
+                            }
+                        }
                     }
                     // Nothing parked: release the claim (drop).
                     Ok(None) => None,

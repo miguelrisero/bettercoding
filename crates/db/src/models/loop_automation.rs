@@ -172,13 +172,21 @@ impl LoopAutomation {
     }
 
     /// Whether a terminal attach must hold a parked `prompt` instead of
-    /// sending it.
+    /// sending it. Earlier builds parked the automatic retry text as plain
+    /// session text, so that text waits while the loop is OFF or the workspace
+    /// is archived. It stays parked, and other parked text is unaffected.
     pub async fn holds_parked_prompt(
-        _pool: &SqlitePool,
-        _workspace_id: Uuid,
-        _prompt: &str,
+        pool: &SqlitePool,
+        workspace_id: Uuid,
+        prompt: &str,
     ) -> Result<bool, sqlx::Error> {
-        Ok(false)
+        let Some(policy) = Self::get(pool, workspace_id).await? else {
+            return Ok(false);
+        };
+        let text = prompt.trim();
+        let retry_text =
+            text == policy.continuation_prompt.trim() || text == Self::DEFAULT_CONTINUATION;
+        Ok(retry_text && (!policy.enabled || policy.workspace_archived))
     }
 
     /// Record one delivered automatic re-prompt; returns the new count.

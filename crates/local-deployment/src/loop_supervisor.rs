@@ -599,13 +599,17 @@ async fn deliver_manual<P: Panes>(
 
 /// "Parked prompt delivers first": a wake-up sent ahead of an undelivered
 /// parked prompt would reach the agent out of order. The wake-up stays pending
-/// until a terminal attach delivers the parked prompt.
+/// until a terminal attach delivers the parked prompt. A parked retry text that
+/// attach holds is never delivered, so it does not block the wake-up.
 async fn parked_prompt_waits(pool: &sqlx::SqlitePool, wid: Uuid) -> Result<bool, sqlx::Error> {
-    let parked = Session::peek_pending_cli_prompt_for_workspace(pool, wid).await?;
-    if parked.is_some() {
-        tracing::debug!("loop: workspace {wid} has a parked prompt; deferring wake-up");
+    let Some((_, parked)) = Session::peek_pending_cli_prompt_for_workspace(pool, wid).await? else {
+        return Ok(false);
+    };
+    if LoopAutomation::holds_parked_prompt(pool, wid, &parked).await? {
+        return Ok(false);
     }
-    Ok(parked.is_some())
+    tracing::debug!("loop: workspace {wid} has a parked prompt; deferring wake-up");
+    Ok(true)
 }
 
 /// Outcome of a [`repark_prompt`] attempt, so callers can decide whether to
