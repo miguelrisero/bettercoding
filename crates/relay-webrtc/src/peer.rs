@@ -100,6 +100,14 @@ pub async fn accept_offer(
     Ok((answer_sdp, peer_connection))
 }
 
+fn backend_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("failed to build WebRTC backend HTTP client")
+}
+
 /// Run the server-side peer.
 ///
 /// Registers callbacks on the peer connection to handle incoming data channel
@@ -110,7 +118,7 @@ pub async fn run_peer(
     peer_connection: Arc<RTCPeerConnection>,
     config: PeerConfig,
 ) -> Result<(), WebRtcError> {
-    let http_client = reqwest::Client::new();
+    let http_client = backend_http_client();
 
     // Channel for the data channel writer task.
     let (dc_send_tx, dc_send_rx) = mpsc::channel::<Vec<u8>>(64);
@@ -573,20 +581,80 @@ mod tests {
         }
     }
 
+    fn get_request(path: &str) -> DataChannelRequest {
+        DataChannelRequest {
+            id: Uuid::nil(),
+            method: "GET".to_string(),
+            path: path.to_owned(),
+            headers: HashMap::new(),
+            body_b64: None,
+        }
+    }
+
     #[tokio::test]
     async fn bad_request_path_gets_400() {
-        let response = proxy_request(
-            &reqwest::Client::new(),
-            SocketAddr::from(([127, 0, 0, 1], 1)),
-            DataChannelRequest {
-                id: Uuid::nil(),
-                method: "GET".to_string(),
-                path: "@127.0.0.1:5173/api/files".to_string(),
-                headers: HashMap::new(),
-                body_b64: None,
-            },
-        )
-        .await;
-        assert_eq!(response.status, 400);
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = backend_http_client();
+        let request = proxy_request(
+            &client,
+            backend.local_addr().unwrap(),
+            get_request("?check=1"),
+        );
+        tokio::select! {
+            biased;
+            _ = backend.accept() => panic!("the peer contacted the backend"),
+            response = tokio::time::timeout(Duration::from_secs(5), request) => {
+                assert_eq!(response.unwrap().status, 400);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_returns_redirect_without_contacting_its_destination() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+            time::timeout,
+        };
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/destination", destination.local_addr().unwrap());
+        let addr = backend.local_addr().unwrap();
+        let serve = async {
+            let (socket, _) = backend.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            socket
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        };
+        let client = backend_http_client();
+        let request = proxy_request(&client, addr, get_request("/"));
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                _ = destination.accept() => panic!("the peer followed the redirect"),
+                ((), response) = async { tokio::join!(serve, request) } => {
+                    assert_eq!(response.status, 302);
+                    assert_eq!(response.headers["location"], [location]);
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 }
