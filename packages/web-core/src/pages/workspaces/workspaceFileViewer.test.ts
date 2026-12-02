@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { PREVIEW_TEXT_BYTES, readPreview } from './workspaceFileViewer';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  PREVIEW_TEXT_BYTES,
+  clearStaleFileHash,
+  readPreview,
+} from './workspaceFileViewer';
 
 function preview(
   body: string | null,
@@ -123,5 +127,40 @@ describe('readPreview', () => {
       truncated: false,
     });
     expect(response.bodyUsed).toBe(true);
+  });
+});
+
+describe('clearStaleFileHash', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function stubWindow(href: string) {
+    const replaceState = vi.fn();
+    const state = { router: 1 };
+    vi.stubGlobal('window', {
+      location: { href, hash: new URL(href).hash },
+      history: { state, replaceState },
+    });
+    return { replaceState, state };
+  }
+
+  it('drops a stale #file hash and keeps the history state', () => {
+    const { replaceState, state } = stubWindow(
+      'http://localhost/workspaces/w?tab=files#file'
+    );
+    clearStaleFileHash();
+    expect(replaceState).toHaveBeenCalledOnce();
+    const [savedState, , url] = replaceState.mock.calls[0];
+    expect(savedState).toBe(state);
+    expect(String(url)).toBe('http://localhost/workspaces/w?tab=files');
+  });
+
+  it('leaves any other hash alone', () => {
+    const { replaceState } = stubWindow(
+      'http://localhost/workspaces/w#input=1'
+    );
+    clearStaleFileHash();
+    expect(replaceState).not.toHaveBeenCalled();
   });
 });

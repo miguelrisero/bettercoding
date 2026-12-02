@@ -119,9 +119,7 @@ export function WorkspaceFileViewer({
       <iframe
         src={previewUrl}
         title={name}
-        sandbox={
-          data.kind === 'sandbox' ? 'allow-scripts allow-modals' : undefined
-        }
+        sandbox={data.kind === 'sandbox' ? 'allow-scripts' : undefined}
         className="block size-full border-0 bg-white"
       />
     );

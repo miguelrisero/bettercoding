@@ -33,6 +33,17 @@ function previewKind(path: string, headers: Headers): FilePreviewKind {
   return 'frame';
 }
 
+/**
+ * Drop a `#file` hash left by a reload or an earlier viewer, without adding
+ * history. Setting an unchanged hash adds no entry, so Back would leave the page.
+ */
+export function clearStaleFileHash() {
+  if (window.location.hash !== '#file') return;
+  const url = new URL(window.location.href);
+  url.hash = '';
+  window.history.replaceState(window.history.state, '', url);
+}
+
 /** Classify a ranged preview response and read its text when it shows inline. */
 export async function readPreview(
   path: string,

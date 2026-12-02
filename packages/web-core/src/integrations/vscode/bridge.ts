@@ -316,6 +316,9 @@ type IframeMessage = {
 
 // Handle messages from the parent webview (clipboard, add-to input)
 window.addEventListener('message', (e: MessageEvent) => {
+  // Only the VS Code webview that hosts the app may drive it; a file preview
+  // frame inside the app must not type into its inputs.
+  if (!inIframe() || e.source !== window.parent) return;
   const data: unknown = e?.data;
   if (!data || typeof data !== 'object') return;
   const msg = data as IframeMessage;

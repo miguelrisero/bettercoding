@@ -20,6 +20,7 @@ import { ApiError, workspaceFilesApi } from '@/shared/lib/api';
 import { cn, formatFileSize } from '@/shared/lib/utils';
 import type { WorkspaceFileEntry } from 'shared/types';
 import { WorkspaceFileViewer } from './WorkspaceFileViewer';
+import { clearStaleFileHash } from './workspaceFileViewer';
 
 interface WorkspaceFilesPanelProps {
   workspaceId: string;
@@ -50,6 +51,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
   const [viewing, setViewing] = useState<string | null>(null);
 
   useEffect(() => {
+    clearStaleFileHash();
     const onHashChange = () => {
       if (window.location.hash !== '#file') setViewing(null);
     };
@@ -58,19 +60,16 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
   }, []);
 
   const openFile = useCallback((filePath: string) => {
-    if (window.location.hash === '#file') {
-      // Setting an unchanged hash adds no entry, so Back would leave the page.
-      const url = new URL(window.location.href);
-      url.hash = '';
-      window.history.replaceState(window.history.state, '', url);
-    }
+    clearStaleFileHash();
     window.location.hash = 'file';
     setViewing(filePath);
   }, []);
 
   const closeFile = useCallback(() => {
+    // Close by state first: a link followed in a preview frame adds history
+    // entries, so Back alone may not reach the `#file` entry.
+    setViewing(null);
     if (window.location.hash === '#file') window.history.back();
-    else setViewing(null);
   }, []);
 
   const {
