@@ -163,6 +163,7 @@ pub struct DiffStreamArgs {
     pub target_branch: String,
     pub base_commit: Commit,
     pub stats_only: bool,
+    pub extra_refusal: Option<fn(&str) -> bool>,
     pub path_prefix: Option<String>,
 }
 
@@ -362,10 +363,11 @@ impl DiffStreamManager {
         let worktree = self.args.worktree_path.clone();
         let base = self.current_base_commit.clone();
         let stats_only = self.args.stats_only;
+        let extra_refusal = self.args.extra_refusal;
         let cumulative = self.cumulative.clone();
 
         tokio::task::spawn_blocking(move || {
-            let diffs = git.get_diffs(&worktree, &base, None)?;
+            let diffs = git.get_diffs_with_refusals(&worktree, &base, None, extra_refusal)?;
             let mut processed_diffs = Vec::with_capacity(diffs.len());
             for mut diff in diffs {
                 apply_stream_omit_policy(&mut diff, &cumulative, stats_only);
@@ -388,34 +390,7 @@ impl DiffStreamManager {
             return Ok(());
         }
 
-        let git = self.args.git_service.clone();
-        let worktree = self.args.worktree_path.clone();
-        let base = self.current_base_commit.clone();
-        let cumulative = self.cumulative.clone();
-        let known_paths = self.known_paths.clone();
-        let sent_file_stats = self.sent_file_stats.clone();
-        let stats_only = self.args.stats_only;
-        let prefix = self.args.path_prefix.clone();
-        let repo_id = self.args.repo_id;
-
-        let patch = tokio::task::spawn_blocking(move || {
-            process_file_changes(
-                &git,
-                &worktree,
-                &base,
-                &changed_paths,
-                &cumulative,
-                &known_paths,
-                &sent_file_stats,
-                stats_only,
-                prefix.as_deref(),
-                repo_id,
-            )
-        })
-        .await??;
-
-        self.send_patch(patch).await?;
-        Ok(())
+        self.rediff_paths(changed_paths).await
     }
 
     async fn handle_git_state_change(&mut self) -> Result<(), DiffStreamError> {
@@ -555,8 +530,11 @@ impl DiffStreamManager {
         let git = self.args.git_service.clone();
         let wt = self.args.worktree_path.clone();
         let base = self.current_base_commit.clone();
-        let fresh_paths =
-            tokio::task::spawn_blocking(move || git.get_diff_file_paths(&wt, &base)).await??;
+        let literal_paths = self.args.extra_refusal.is_some();
+        let fresh_paths = tokio::task::spawn_blocking(move || {
+            git.get_diff_file_paths(&wt, &base, literal_paths)
+        })
+        .await??;
         self.needs_post_reset_discovery = false;
 
         // Batch remove ops
@@ -590,13 +568,13 @@ impl DiffStreamManager {
         paths_to_diff.extend(new_files);
 
         if !paths_to_diff.is_empty() {
-            self.rediff_paths(&paths_to_diff).await?;
+            self.rediff_paths(paths_to_diff).await?;
         }
 
         Ok(())
     }
 
-    async fn rediff_paths(&self, paths: &[String]) -> Result<(), DiffStreamError> {
+    async fn rediff_paths(&self, paths: Vec<String>) -> Result<(), DiffStreamError> {
         let git = self.args.git_service.clone();
         let worktree = self.args.worktree_path.clone();
         let base = self.current_base_commit.clone();
@@ -604,9 +582,9 @@ impl DiffStreamManager {
         let known_paths = self.known_paths.clone();
         let sent_file_stats = self.sent_file_stats.clone();
         let stats_only = self.args.stats_only;
+        let extra_refusal = self.args.extra_refusal;
         let prefix = self.args.path_prefix.clone();
         let repo_id = self.args.repo_id;
-        let paths = paths.to_vec();
 
         let patch = tokio::task::spawn_blocking(move || {
             process_file_changes(
@@ -618,6 +596,7 @@ impl DiffStreamManager {
                 &known_paths,
                 &sent_file_stats,
                 stats_only,
+                extra_refusal,
                 prefix.as_deref(),
                 repo_id,
             )
@@ -735,11 +714,17 @@ fn process_file_changes(
     known_paths: &Arc<std::sync::RwLock<HashSet<String>>>,
     sent_file_stats: &SentFileStats,
     stats_only: bool,
+    extra_refusal: Option<fn(&str) -> bool>,
     path_prefix: Option<&str>,
     repo_id: Uuid,
 ) -> Result<Patch, DiffStreamError> {
     let path_filter: Vec<&str> = changed_paths.iter().map(|s| s.as_str()).collect();
-    let current_diffs = git_service.get_diffs(worktree_path, base_commit, Some(&path_filter))?;
+    let current_diffs = git_service.get_diffs_with_refusals(
+        worktree_path,
+        base_commit,
+        Some(&path_filter),
+        extra_refusal,
+    )?;
 
     let mut ops = Vec::new();
     let mut files_with_diffs = HashSet::new();

@@ -1060,24 +1060,25 @@ async fn upload_response(
 
 // --- local-only guard ---
 
+/// Return the tunnel and WebRTC relay markers, respectively.
+pub(super) fn relay_markers(headers: &HeaderMap) -> (bool, bool) {
+    (
+        crate::relay_pairing::server::is_relay_request(headers),
+        headers.contains_key(relay_webrtc::WEBRTC_RELAY_HEADER),
+    )
+}
+
 /// Reject relay-tunnel requests so the Files API is local-direct only, and
 /// record whether the request came through the WebRTC host relay. The peer
 /// sets that marker itself and drops any client copy.
 async fn guard_relay_requests(mut request: Request, next: Next) -> Result<Response, ApiError> {
-    let is_relay = request
-        .headers()
-        .get(relay_client::RELAY_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim() == "1");
-    if is_relay {
+    let (tunnel, webrtc) = relay_markers(request.headers());
+    if tunnel {
         return Err(ApiError::Forbidden(
             "The Files browser is only available on local deployments".to_string(),
         ));
     }
-    let relayed = request
-        .headers()
-        .contains_key(relay_webrtc::WEBRTC_RELAY_HEADER);
-    request.extensions_mut().insert(HostRelayed(relayed));
+    request.extensions_mut().insert(HostRelayed(webrtc));
     Ok(next.run(request).await.into_response())
 }
 
@@ -1132,6 +1133,24 @@ mod tests {
     use super::*;
 
     const GITIGNORE_CONTENTS: &str = "*\n";
+
+    #[test]
+    fn relay_markers_keep_tunnel_value_and_webrtc_presence_rules() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(relay_markers(&headers), (false, false));
+
+        headers.insert(relay_client::RELAY_HEADER, "0".parse().unwrap());
+        assert_eq!(relay_markers(&headers), (false, false));
+
+        headers.insert(relay_client::RELAY_HEADER, " 1 ".parse().unwrap());
+        assert_eq!(relay_markers(&headers), (true, false));
+
+        headers.insert(relay_webrtc::WEBRTC_RELAY_HEADER, "".parse().unwrap());
+        assert_eq!(relay_markers(&headers), (true, true));
+
+        headers.remove(relay_client::RELAY_HEADER);
+        assert_eq!(relay_markers(&headers), (false, true));
+    }
 
     fn preview_app(base: PathBuf) -> Router {
         let base = fs::canonicalize(base).unwrap();

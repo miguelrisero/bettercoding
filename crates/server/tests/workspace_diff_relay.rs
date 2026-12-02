@@ -130,6 +130,20 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, before).unwrap();
     }
+    #[cfg(unix)]
+    let quoted = ".kube/quoted\tconfig";
+    #[cfg(unix)]
+    fs::write(repo_path.join(quoted), before).unwrap();
+    let renames = [
+        #[cfg(unix)]
+        (".kube/renamed\tconfig", "unrestricted-copy.txt"),
+        #[cfg(not(unix))]
+        (".kube/renamed config", "unrestricted-copy.txt"),
+        ("unrestricted-source.txt", "infra/new.kubeconfig.yaml"),
+    ];
+    for (index, (old, _)) in renames.iter().enumerate() {
+        fs::write(repo_path.join(old), format!("rename fixture {index}\n")).unwrap();
+    }
     git(&repo_path, &["add", "--", "."]);
     git(
         &repo_path,
@@ -177,6 +191,11 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
     let worktree = Path::new(&workspace_root).join(&repo.name);
     for (path, _) in paths {
         fs::write(worktree.join(path), after).unwrap();
+    }
+    #[cfg(unix)]
+    fs::write(worktree.join(quoted), after).unwrap();
+    for (old, new) in renames {
+        fs::rename(worktree.join(old), worktree.join(new)).unwrap();
     }
 
     let app = Router::new()
@@ -228,6 +247,27 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
                     diff["newContent"].as_str() == Some(after),
                     "{path}: new contents differ"
                 );
+            }
+        }
+        if marker.is_some() {
+            for (old, new, change) in renames
+                .map(|(old, new)| (old, new, "renamed"))
+                .into_iter()
+                .chain([
+                    #[cfg(unix)]
+                    (quoted, quoted, "modified"),
+                ])
+            {
+                let diff = &snapshot.get(new).unwrap_or_else(|| panic!("missing {new}"))["content"];
+                let old_path = format!("{}/{old}", repo.name);
+                let new_path = format!("{}/{new}", repo.name);
+                assert_eq!(diff["change"].as_str(), Some(change), "{new}");
+                assert_eq!(diff["oldPath"].as_str(), Some(old_path.as_str()), "{new}");
+                assert_eq!(diff["newPath"].as_str(), Some(new_path.as_str()), "{new}");
+                assert_eq!(diff["contentOmitted"].as_bool(), Some(true), "{new}");
+                assert_eq!(diff["hidden"].as_bool(), Some(true), "{new}");
+                assert!(diff["oldContent"].is_null(), "{new}: old contents sent");
+                assert!(diff["newContent"].is_null(), "{new}: new contents sent");
             }
         }
     }

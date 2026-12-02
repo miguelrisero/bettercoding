@@ -7,6 +7,7 @@ use deployment::Deployment;
 use serde::Deserialize;
 use services::services::container::ContainerService;
 
+use super::file_policy::is_refused_remote_path;
 use crate::{
     DeploymentImpl,
     middleware::signed_ws::{MaybeSignedWebSocket, SignedWsUpgrade},
@@ -42,11 +43,14 @@ pub async fn stream_workspace_diff_ws(
     Query(params): Query<DiffStreamQuery>,
     Extension(workspace): Extension<db::models::workspace::Workspace>,
     State(deployment): State<DeploymentImpl>,
+    relayed: bool,
 ) -> impl IntoResponse {
     let _ = deployment.container().touch(&workspace).await;
     let stats_only = params.stats_only;
     ws.on_upgrade(move |socket| async move {
-        if let Err(e) = handle_workspace_diff_ws(socket, deployment, workspace, stats_only).await {
+        if let Err(e) =
+            handle_workspace_diff_ws(socket, deployment, workspace, stats_only, relayed).await
+        {
             tracing::warn!("diff WS closed: {}", e);
         }
     })
@@ -57,13 +61,15 @@ async fn handle_workspace_diff_ws(
     deployment: DeploymentImpl,
     workspace: db::models::workspace::Workspace,
     stats_only: bool,
+    relayed: bool,
 ) -> anyhow::Result<()> {
     use futures_util::{StreamExt, TryStreamExt};
     use utils::log_msg::LogMsg;
 
+    let extra_refusal = relayed.then_some(is_refused_remote_path as fn(&str) -> bool);
     let stream = deployment
         .container()
-        .stream_diff(&workspace, stats_only)
+        .stream_diff(&workspace, stats_only, extra_refusal)
         .await?;
 
     let mut stream = stream.map_ok(|msg: LogMsg| msg.to_ws_message_unchecked());
