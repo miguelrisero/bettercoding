@@ -14,9 +14,10 @@
 //!
 //! Enabled by default per workspace. Kill-switch: `DISABLE_LOOP_AUTOMATION`.
 //! An automatic retry is scheduled and sent only while the agent waits on that
-//! limit with an empty prompt: the limit banner starts a pane line, the agent's
-//! last hook report is an API-error stop, and no client typed or attached since.
-//! Agents without those hook reports get no automatic retries.
+//! limit with an empty prompt: the newest message above the agent's empty
+//! input box starts with an exact limit banner, the agent's last hook report
+//! is the StopFailure that banner comes with, and no client typed or attached
+//! since. Agents without those hook reports get no automatic retries.
 
 use std::time::Duration;
 
@@ -161,20 +162,28 @@ fn local_offset() -> FixedOffset {
     Local::now().offset().fix()
 }
 
-/// Provider limit messages, matched at the start of a pane line. Claude Code
-/// 2.1.334 prints its API errors as `API Error: <message>` with these rate-limit
-/// and 529 messages, and its own usage-limit check matches lines that start
-/// with "You've hit your". "API Error: 529 Overloaded" and "You've reached your
-/// usage limit" are the forms in this module's fixtures.
+/// Provider limit banners, matched at the start of the agent's stop message.
+/// A form either ends the message or runs on after `. ` or Claude Code's ` · `
+/// separator. Claude Code 2.1.334 prints its API errors as `API Error:
+/// <message>`: both 429 forms come with a `rate_limit` StopFailure, and the
+/// repeated-529 form with a `server_error` one.
 const RATE_LIMIT_BANNERS: &[&str] = &[
     "API Error: Server is temporarily limiting requests (not your usage limit)",
     "API Error: Request rejected (429)",
 ];
-const OVERLOAD_BANNERS: &[&str] = &[
-    "API Error: Repeated 529 Overloaded errors",
-    "API Error: 529 Overloaded",
+const OVERLOAD_BANNERS: &[&str] = &["API Error: Repeated 529 Overloaded errors"];
+
+/// The usage windows Claude Code 2.1.334 names in "You've hit your <name>",
+/// which come with a `rate_limit` StopFailure. Spend and credit limits are
+/// billing limits, so they get no retry.
+const USAGE_LIMITS: &[&str] = &[
+    "session limit",
+    "5-hour limit",
+    "weekly limit",
+    "Opus limit",
+    "Sonnet limit",
+    "Fable limit",
 ];
-const USAGE_BANNERS: &[&str] = &["You've hit your ", "You've reached your usage limit"];
 
 /// A pane line without the spaces and glyphs Claude Code draws in front of a
 /// message. A `>` (the user's own prompt) is kept, so typed text never matches.
@@ -182,29 +191,60 @@ fn banner_text(line: &str) -> &str {
     line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '⎿' | '⏺' | '●' | '│'))
 }
 
-/// Classify a CLI pane's visible content by its newest limit banner line.
-pub fn detect_limit(pane: &str) -> Option<LimitSignal> {
-    detect_limit_at(pane, Utc::now(), local_offset())
+/// The limit the agent waits on, read from its pane: the box below its stop
+/// message holds no draft, and the stop message starts with an exact limit
+/// banner. Older messages and ordinary output never count.
+fn waiting_limit(pane: &str, now: DateTime<Utc>, default_tz: FixedOffset) -> Option<LimitSignal> {
+    let lines: Vec<&str> = pane.lines().collect();
+    let top = empty_prompt_box(&lines)?;
+    classify_stop(&stop_message(&lines[..top])?, now, default_tz)
 }
 
-/// Classify a CLI pane by its newest limit banner line: the newest one
-/// describes the agent's current state, so a stale 529 line above a current
-/// usage banner wakes once at the reset.
-fn detect_limit_at(pane: &str, now: DateTime<Utc>, default_tz: FixedOffset) -> Option<LimitSignal> {
-    pane.lines().rev().find_map(|line| {
-        let text = banner_text(line);
-        let starts_with_any = |forms: &[&str]| forms.iter().any(|form| text.starts_with(form));
-        if starts_with_any(RATE_LIMIT_BANNERS) {
-            Some(LimitSignal::RateLimited)
-        } else if starts_with_any(OVERLOAD_BANNERS) {
-            Some(LimitSignal::Overloaded)
-        } else if starts_with_any(USAGE_BANNERS) {
-            Some(LimitSignal::UsageLimited {
-                reset_at: parse_reset_at(text, now, default_tz),
-            })
-        } else {
-            None
-        }
+/// The newest message in `lines`: the last line that starts with a message
+/// glyph, joined with the indented lines Claude Code wraps it onto.
+fn stop_message(lines: &[&str]) -> Option<String> {
+    let start = lines
+        .iter()
+        .rposition(|line| matches!(line.trim_start().chars().next(), Some('⎿' | '⏺' | '●')))?;
+    let mut message = banner_text(lines[start]).trim_end().to_string();
+    for line in lines[start + 1..]
+        .iter()
+        .map(|line| line.trim())
+        .take_while(|line| !line.is_empty())
+    {
+        message.push(' ');
+        message.push_str(line);
+    }
+    Some(message)
+}
+
+/// Classify a stop message by its exact limit banner.
+fn classify_stop(
+    message: &str,
+    now: DateTime<Utc>,
+    default_tz: FixedOffset,
+) -> Option<LimitSignal> {
+    let starts_any = |forms: &[&str]| forms.iter().any(|form| starts_banner(message, form));
+    if starts_any(RATE_LIMIT_BANNERS) {
+        Some(LimitSignal::RateLimited)
+    } else if starts_any(OVERLOAD_BANNERS) {
+        Some(LimitSignal::Overloaded)
+    } else if USAGE_LIMITS
+        .iter()
+        .any(|name| starts_banner(message, &format!("You've hit your {name}")))
+    {
+        Some(LimitSignal::UsageLimited {
+            reset_at: parse_reset_at(message, now, default_tz),
+        })
+    } else {
+        None
+    }
+}
+
+/// Whether `message` is `form`, alone or followed by a separator.
+fn starts_banner(message: &str, form: &str) -> bool {
+    message.strip_prefix(form).is_some_and(|rest| {
+        rest.is_empty() || rest == "." || rest.starts_with(". ") || rest.starts_with(" · ")
     })
 }
 
@@ -462,11 +502,11 @@ async fn tick<P: Panes>(db: &DBService, panes: &P) -> Result<(), sqlx::Error> {
 async fn deliver_due_wakeups<P: Panes>(
     db: &DBService,
     panes: &P,
-    _now: DateTime<Utc>,
+    now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     for wakeup in ScheduledWakeup::list_due(&db.pool).await? {
         // One wake-up's error must not stop the others or the supervisor.
-        if let Err(e) = deliver_wakeup(&db.pool, panes, &wakeup).await {
+        if let Err(e) = deliver_wakeup(&db.pool, panes, &wakeup, now).await {
             tracing::warn!(
                 "loop: wake-up {} for workspace {} failed: {e}",
                 wakeup.id,
@@ -481,11 +521,12 @@ async fn deliver_wakeup<P: Panes>(
     pool: &sqlx::SqlitePool,
     panes: &P,
     wakeup: &ScheduledWakeup,
+    now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     if wakeup.kind == WakeupKind::Manual {
         deliver_manual(pool, panes, wakeup).await
     } else {
-        deliver_retry(pool, panes, wakeup).await
+        deliver_retry(pool, panes, wakeup, now).await
     }
 }
 
@@ -496,6 +537,7 @@ async fn deliver_retry<P: Panes>(
     pool: &sqlx::SqlitePool,
     panes: &P,
     wakeup: &ScheduledWakeup,
+    now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     let wid = wakeup.workspace_id;
     let Some(_claim) = CliPromptDelivery::try_claim(wid) else {
@@ -531,12 +573,15 @@ async fn deliver_retry<P: Panes>(
     // A resumed agent must not be interrupted, an overload retry must not fire
     // into a different limit, and a typed draft must not be submitted. An
     // `Unknown` kind matches no signal and skips itself.
-    let same_limit =
-        detect_limit(&content).is_some_and(|signal| signal.wakeup_kind() == wakeup.kind);
-    if !same_limit
-        || empty_prompt_box(&content.lines().collect::<Vec<_>>()).is_none()
-        || !agent_waits_on_limit(pool, panes, wid, Some(wakeup.created_at)).await?
+    let waits = match waiting_limit(&content, now, local_offset())
+        .filter(|signal| signal.wakeup_kind() == wakeup.kind)
     {
+        Some(signal) => {
+            agent_waits_on_limit(pool, panes, wid, &signal, Some(wakeup.created_at)).await?
+        }
+        None => false,
+    };
+    if !waits {
         ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
         return Ok(());
     }
@@ -625,25 +670,32 @@ async fn deliver_manual<P: Panes>(
     Ok(())
 }
 
-/// Whether the agent still waits at the stop a limit caused. Its last hook
-/// report must be an API-error stop (Claude's `StopFailure`) made no later than
-/// `stopped_by`, when given, and no client may have typed or attached since
-/// that stop. An unknown input time counts as input. The raw phase is used
-/// without the display TTL, because a usage limit can outlast that TTL.
+/// Whether the agent still waits at the stop `signal` caused. Its last hook
+/// report must be the StopFailure that banner comes with (`rate_limit` for a
+/// rate or usage limit, another API error for an overload), made no later
+/// than `stopped_by` when given, and no client may have typed or attached
+/// since that stop. An unknown input time counts as input. The raw phase is
+/// used without the display TTL, because a usage limit can outlast that TTL.
 async fn agent_waits_on_limit<P: Panes>(
     pool: &sqlx::SqlitePool,
     panes: &P,
     wid: Uuid,
+    signal: &LimitSignal,
     stopped_by: Option<DateTime<Utc>>,
 ) -> Result<bool, sqlx::Error> {
     let Some(activity) = WorkspaceCliActivity::find_by_workspace_id(pool, wid).await? else {
         return Ok(false);
     };
-    let (Some(CliPhase::RateLimit | CliPhase::Error), Some(stopped_at)) =
-        (activity.phase, activity.hook_at)
-    else {
+    let stop_phase = match signal {
+        LimitSignal::Overloaded => CliPhase::Error,
+        LimitSignal::RateLimited | LimitSignal::UsageLimited { .. } => CliPhase::RateLimit,
+    };
+    let (Some(phase), Some(stopped_at)) = (activity.phase, activity.hook_at) else {
         return Ok(false);
     };
+    if phase != stop_phase {
+        return Ok(false);
+    }
     // A later stop is not the one that scheduled the retry.
     if stopped_by.is_some_and(|at| stopped_at > at) {
         return Ok(false);
@@ -826,10 +878,10 @@ async fn schedule_retry<P: Panes>(
     // All three limit kinds schedule the same way — dedupe by kind, then
     // create one wake-up — differing only in when to fire, so compute the
     // kind + fire time and share the insert.
-    let Some(signal) = detect_limit_at(&pane, now, local_offset()) else {
+    let Some(signal) = waiting_limit(&pane, now, local_offset()) else {
         return Ok(());
     };
-    if !agent_waits_on_limit(pool, panes, wid, None).await? {
+    if !agent_waits_on_limit(pool, panes, wid, &signal, None).await? {
         return Ok(());
     }
     let kind = signal.wakeup_kind();
