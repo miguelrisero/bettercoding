@@ -494,6 +494,32 @@ html {
   }
 }
 
+/* Touch phones: hide the bottom tab bar (Navbar.tsx) while a text field has
+   focus, so the page content takes its space above the keyboard. */
+@media (pointer: coarse) and (max-width: 767px) {
+  body:has(
+      :is(
+        input:not(
+          [type='checkbox'],
+          [type='radio'],
+          [type='range'],
+          [type='color'],
+          [type='file'],
+          [type='button'],
+          [type='submit'],
+          [type='reset'],
+          [type='image']
+        ),
+        textarea,
+        select,
+        [contenteditable]:not([contenteditable='false'])
+      ):focus
+    )
+    .mobile-tab-bar {
+    display: none;
+  }
+}
+
 /* Touch: iOS zooms into a focused field under 16px. This selector outranks a
    single text-size utility; fields with a larger size class keep it. */
 @media (pointer: coarse) {

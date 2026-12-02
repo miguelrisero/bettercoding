@@ -318,11 +318,12 @@ export function Navbar({
 
         {/* Bottom tab bar. `order-last` moves it below the page content in
             the app shell's flex column, so the content ends above the bar and
-            the shell's safe-area padding keeps it clear of the home indicator. */}
+            the shell's safe-area padding keeps it clear of the home indicator.
+            `mobile-tab-bar` hides it while a text field has focus (index.css). */}
         {showMobileTabs !== false && (
           <nav
             aria-label="Panels"
-            className="order-last flex shrink-0 bg-primary border-t"
+            className="mobile-tab-bar order-last flex shrink-0 bg-primary border-t"
           >
             {(mobileTabs ?? MOBILE_TABS).map((tab) => {
               const TabIcon = tab.icon;
