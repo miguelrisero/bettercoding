@@ -1630,17 +1630,17 @@ fn supervise_claude_child(
 
     let mut native = HashMap::new();
     let mut native_status = None;
+    let mut mismatch_ticks = 0u8;
     let result = (|| loop {
         anyhow::ensure!(
             PENDING.load(Ordering::Relaxed) & (1 << libc::SIGUSR1) == 0,
             "handover launch permit revoked"
         );
         let launcher_status = child.try_wait()?;
-        for pid in descendant_pids(std::process::id())
-            .into_iter()
-            .filter(|pid| is_native_claude(*pid, native_id))
-        {
-            if let std::collections::hash_map::Entry::Vacant(entry) = native.entry(pid) {
+        for pid in descendant_pids(std::process::id()) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = native.entry(pid)
+                && is_native_claude(pid, native_id)
+            {
                 let fd = match open_pidfd(pid) {
                     Ok(fd) => fd,
                     Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
@@ -1674,16 +1674,12 @@ fn supervise_claude_child(
         let mut uncollected = HashSet::new();
         let mut wait_error = None;
         native.retain(|pid, fd| {
+            let matches = is_native_claude(*pid, native_id);
+            // Reject a /proc result if the pinned process exited during the read.
             if !pidfd_exited(fd) {
-                if is_native_claude(*pid, native_id) {
-                    live_native = true;
-                    return true;
-                }
-                // The process may have exited during the identity check.
-                if !pidfd_exited(fd) {
-                    live_mismatch = true;
-                    return true;
-                }
+                live_native |= matches;
+                live_mismatch |= !matches;
+                return true;
             }
             if *pid == launcher_pid {
                 return launcher_status.is_none();
@@ -1741,10 +1737,15 @@ fn supervise_claude_child(
         {
             return Ok(native_status.unwrap_or(status));
         }
+        // Wait for two ticks because Linux can clear argv before the pidfd reports exit.
+        mismatch_ticks = if live_mismatch && !live_native {
+            mismatch_ticks.saturating_add(1)
+        } else {
+            0
+        };
         if confirmed
             && launcher_status.is_none()
-            && live_mismatch
-            && !live_native
+            && mismatch_ticks >= 2
             && Instant::now() >= confirmation_deadline
         {
             return Err(ClaudeIdentityLost.into());
