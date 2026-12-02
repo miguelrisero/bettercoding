@@ -466,11 +466,28 @@ export type ScheduledWakeup = { id: string, workspace_id: string, fire_at: strin
 
 export type LoopAutomationStatus = { 
 /**
- * `None` when the workspace has never been configured (treated as disabled).
+ * The effective policy, or `None` if the workspace does not exist.
  */
-policy: LoopAutomation | null, pending_wakeups: Array<ScheduledWakeup>, };
+policy: LoopAutomation | null, pending_wakeups: Array<ScheduledWakeup>, 
+/**
+ * A prompt parked by an earlier build, which may be automatic retry text.
+ * Nothing sends it; the user can only discard it.
+ */
+held_prompt: HeldPrompt | null, };
 
-export type UpsertLoopAutomationRequest = { enabled: boolean, retry_interval_secs: bigint | null, continuation_prompt: string | null, max_attempts: bigint | null, };
+export type HeldPrompt = { session_id: string, prompt: string, };
+
+export type UpsertLoopAutomationRequest = { 
+/**
+ * The Keep going switch as the client shows it. Hosts that predate
+ * `toggled` require it on every save.
+ */
+enabled: boolean | null, 
+/**
+ * `true` when the user flipped the switch, so `enabled` is applied.
+ * `false` for a settings save, which keeps the stored switch.
+ */
+toggled: boolean | null, retry_interval_secs: bigint | null, continuation_prompt: string | null, max_attempts: bigint | null, };
 
 export type CreateWakeupRequest = { 
 /**

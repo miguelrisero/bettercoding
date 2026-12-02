@@ -49,7 +49,9 @@
     "retryingAt": "{{time}} に再試行",
     "wakingAt": "{{time}} UTC に再開",
     "attempts": "試行 {{used}}/{{max}}",
-    "cancelWakeup": "予約された再試行をキャンセル"
+    "cancelWakeup": "予約された再試行をキャンセル",
+    "heldPrompt": "保留中のプロンプト",
+    "discardHeldPrompt": "保留中のプロンプトを破棄"
   },
   "editorNames": {
     "custom": "カスタム"

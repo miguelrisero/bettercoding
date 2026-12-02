@@ -1881,6 +1881,13 @@ fn process_start(pid: u32) -> Option<String> {
     utils::process::process_start_time(pid).ok()
 }
 
+// shortcut: no start time off Linux, so a reused PID passes a pane identity
+// check there; read `ps -o lstart=` if a non-Linux host needs that check.
+#[cfg(not(target_os = "linux"))]
+fn process_start(_pid: u32) -> Option<String> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn process_session(pid: u32) -> Option<i32> {
     let session = unsafe { libc::getsid(pid as i32) };
@@ -2748,6 +2755,11 @@ async fn respawn_exact_pane(
     bootstrap: &str,
 ) -> Result<String, PtyError> {
     let workspace_id = workspace_id_from_cli_session_name(session_name);
+    // A respawn or handover never lands inside a pane write.
+    let _send_lock = match workspace_id {
+        Some(workspace_id) => Some(cli_send_lock(workspace_id).lock_owned().await),
+        None => None,
+    };
     let args = cli_respawn_argv_on(socket, &pane_id, working_dir, bootstrap);
     let client = tokio::process::Command::new("tmux")
         .args(args)
@@ -3804,12 +3816,16 @@ pub async fn cli_pane_agent_program_at<'a>(
 /// every shipped agent, so an agent that merely runs as a descendant of
 /// another (claude shelling out to `codex exec`) never counts as the owner.
 /// `programs` keeps its tie-break priority.
-async fn pane_owner_among<'a>(target: &CliTmuxTarget, programs: &[&'a str]) -> Option<&'a str> {
-    let (pane_pid, listing) = pane_process_listing(target).await?;
-    owner_among(&listing, pane_pid, programs)
+fn owner_among<'a>(ps_listing: &str, root_pid: u32, programs: &[&'a str]) -> Option<&'a str> {
+    owner_process_among(ps_listing, root_pid, programs).map(|(program, _)| program)
 }
 
-fn owner_among<'a>(ps_listing: &str, root_pid: u32, programs: &[&'a str]) -> Option<&'a str> {
+/// [`owner_among`] with the PID of the owning process.
+fn owner_process_among<'a>(
+    ps_listing: &str,
+    root_pid: u32,
+    programs: &[&'a str],
+) -> Option<(&'a str, u32)> {
     let order: Vec<&str> = programs
         .iter()
         .copied()
@@ -3820,8 +3836,9 @@ fn owner_among<'a>(ps_listing: &str, root_pid: u32, programs: &[&'a str]) -> Opt
                 .filter(|agent| !programs.contains(agent)),
         )
         .collect();
-    let owner = first_program_in_pane_subtree(ps_listing, root_pid, &order)?;
-    programs.iter().copied().find(|program| *program == owner)
+    let (owner, pid) = first_process_in_pane_subtree(ps_listing, root_pid, &order)?;
+    let program = programs.iter().copied().find(|program| *program == owner)?;
+    Some((program, pid))
 }
 
 fn first_program_in_pane_subtree<'a>(
@@ -3829,18 +3846,33 @@ fn first_program_in_pane_subtree<'a>(
     root_pid: u32,
     programs: &[&'a str],
 ) -> Option<&'a str> {
+    first_process_in_pane_subtree(ps_listing, root_pid, programs).map(|(program, _)| program)
+}
+
+/// The first of `programs` found breadth-first from the pane root, with its
+/// lowest PID at that depth, so two reads of one process tree agree.
+fn first_process_in_pane_subtree<'a>(
+    ps_listing: &str,
+    root_pid: u32,
+    programs: &[&'a str],
+) -> Option<(&'a str, u32)> {
     let (comm_by_pid, children) = parse_ps_tree(ps_listing);
     // Breadth-first from the pane root, one depth level at a time.
     let mut level = vec![root_pid];
     let mut visited = HashSet::new();
     while !level.is_empty() {
         level.retain(|pid| visited.insert(*pid));
-        let found = programs.iter().copied().find(|program| {
-            level.iter().any(|pid| {
-                comm_by_pid
-                    .get(pid)
-                    .is_some_and(|comm| comm_matches_program(comm, program))
-            })
+        let found = programs.iter().copied().find_map(|program| {
+            level
+                .iter()
+                .copied()
+                .filter(|pid| {
+                    comm_by_pid
+                        .get(pid)
+                        .is_some_and(|comm| comm_matches_program(comm, program))
+                })
+                .min()
+                .map(|pid| (program, pid))
         });
         if found.is_some() {
             return found;
@@ -3934,24 +3966,10 @@ pub async fn claude_processes_in_exact_pane(workspace_id: Uuid, pane: &str) -> O
         .then(|| pane_subtree_program_pids(&listing, root, "claude"))
 }
 
+/// The selected pane's root PID (the pane a send to the session types into)
+/// and a process listing.
 async fn pane_process_listing(target: &CliTmuxTarget) -> Option<(u32, String)> {
-    let output = run_cli_tmux(&[
-        "-L",
-        &target.socket,
-        "list-panes",
-        "-t",
-        &target.session_name,
-        "-F",
-        "#{pane_pid}",
-    ])
-    .await
-    .ok()?;
-    let pane_pid = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .parse::<u32>()
-        .ok()?;
+    let (_, pane_pid) = selected_cli_pane(target).await?;
 
     // One process snapshot, walked in-process: a single snapshot instead of an
     // unbounded fan-out of `pgrep -P` calls, and a consistent view of the tree.
@@ -4294,12 +4312,15 @@ impl CliSendResult {
     }
 }
 
-/// Per-workspace send lock. A send is several tmux commands (paste, then
+/// Per-workspace send lock. Every write into a workspace's agent pane holds
+/// it: each paste ([`LockedCliPane::send`]), terminal keystrokes, and pane
+/// respawns and handovers. A send is several tmux commands (paste, then
 /// Enter); without this, two concurrent senders (collab router, loop
 /// supervisor, rename, deferred prompt, composer) could interleave as
-/// paste A, paste B, Enter, Enter and submit one merged prompt. Entries no
-/// sender holds are pruned on each lookup, so the map stays as small as the
-/// set of in-flight sends.
+/// paste A, paste B, Enter, Enter and submit one merged prompt, and a
+/// keystroke or respawn could land between a sender's read of the pane and
+/// its paste. Entries nobody holds are pruned on each lookup, so the map
+/// stays as small as the set of in-flight writes.
 fn cli_send_lock(workspace_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let mut locks = LOCKS
@@ -4313,21 +4334,20 @@ fn cli_send_lock(workspace_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
 /// Send and submit text to one already-located target without allowing a
 /// second locator pass to switch homes midway through the transaction.
 pub async fn send_cli_keys_to(target: &CliTmuxTarget, text: &str) -> CliSendResult {
-    send_detached(target, None, text)
+    send_detached(target, &[], text)
         .await
         .unwrap_or(CliSendResult::NotDelivered)
 }
 
-/// Like [`send_cli_keys_to`], but only when one of `programs` owns the pane,
-/// probed under the send lock so a send queued behind another cannot act on a
-/// stale check. `None` means no listed agent is live (or the pane is
+/// Like [`send_cli_keys_to`], but only when one of `programs` owns the pane
+/// the text goes to. `None` means no listed agent is live (or the pane is
 /// unreadable) and nothing was sent.
 pub async fn send_cli_keys_to_live_agent(
     target: &CliTmuxTarget,
     programs: &[&str],
     text: &str,
 ) -> Option<CliSendResult> {
-    send_detached(target, Some(programs), text).await
+    send_detached(target, programs, text).await
 }
 
 /// Check the conversation under the send lock and address the verified pane by ID.
@@ -4339,16 +4359,162 @@ pub async fn send_cli_keys_to_confirmed_claude(
 ) -> CliSendResult {
     #[cfg(target_os = "linux")]
     {
-        let _guard = cli_send_lock(target.workspace_id).lock_owned().await;
+        let Some(pane) =
+            LockedCliPane::pin(target.clone(), Some(confirmed.pane.as_str()), &["claude"]).await
+        else {
+            return CliSendResult::NotDelivered;
+        };
         if !confirmed_claude_still_in_pane(target, confirmed, pty).await {
             return CliSendResult::NotDelivered;
         }
-        send_cli_keys_locked(target, &confirmed.pane, "claude", text).await
+        pane.send(text, std::future::ready(true))
+            .await
+            .unwrap_or(CliSendResult::NotDelivered)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (target, confirmed, pty, text);
         CliSendResult::NotDelivered
+    }
+}
+
+/// A process in a pane, by PID and start time, so a reused PID never passes
+/// for the process that held it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaneProcess {
+    pid: u32,
+    start: Option<String>,
+}
+
+impl PaneProcess {
+    fn of(pid: u32) -> Self {
+        Self {
+            pid,
+            start: process_start(pid),
+        }
+    }
+}
+
+/// A pane and the processes that hold it, as one read saw them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaneIdentity {
+    pane: String,
+    root: PaneProcess,
+    /// The agent that owns the pane, when it is one of the caller's programs.
+    owner: Option<(String, PaneProcess)>,
+}
+
+/// Read pane `pane` of `target`, or its selected pane (the pane a send to the
+/// session types into), and the agent among `programs` that owns it.
+async fn read_pane_identity(
+    target: &CliTmuxTarget,
+    pane: Option<&str>,
+    programs: &[&str],
+) -> Option<PaneIdentity> {
+    let (pane, root) = match pane {
+        Some(pane) => {
+            let root = probe_exact_cli_pane_pid(&target.socket, &target.session_name, pane)
+                .await
+                .flatten()?;
+            (pane.to_owned(), root)
+        }
+        None => selected_cli_pane(target).await?,
+    };
+    let listing = process_listing().await?;
+    let owner = owner_process_among(&listing, root, programs)
+        .map(|(program, pid)| (program.to_owned(), PaneProcess::of(pid)));
+    Some(PaneIdentity {
+        pane,
+        root: PaneProcess::of(root),
+        owner,
+    })
+}
+
+/// A workspace's agent pane, pinned with the processes that hold it while the
+/// workspace's send lock is held, so a caller reads the pane and sends to that
+/// same pane with no other writer in between. Dropping it releases the lock.
+/// The caller's task must not be cancelled mid-send (the loop supervisor runs
+/// each tick in its own task).
+pub struct LockedCliPane {
+    target: CliTmuxTarget,
+    /// The programs the pin accepted as the pane's owner.
+    programs: Vec<String>,
+    identity: PaneIdentity,
+    _send_lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl LockedCliPane {
+    /// Take the workspace's send lock and pin the selected pane a CLI agent
+    /// owns. `None` when tmux is unreadable or no agent owns the pane.
+    pub async fn lock(workspace_id: Uuid) -> Option<Self> {
+        let target = locate_cli_tmux_target(workspace_id).await?;
+        Self::pin(target, None, CLI_AGENT_PROGRAMS).await
+    }
+
+    /// Take `target`'s send lock and pin `pane`, or the selected pane. With
+    /// `programs`, one of them must own the pane.
+    async fn pin(target: CliTmuxTarget, pane: Option<&str>, programs: &[&str]) -> Option<Self> {
+        let send_lock = cli_send_lock(target.workspace_id).lock_owned().await;
+        Self::pin_locked(send_lock, target, pane, programs).await
+    }
+
+    /// [`Self::pin`] for a caller that already holds the send lock.
+    async fn pin_locked(
+        send_lock: tokio::sync::OwnedMutexGuard<()>,
+        target: CliTmuxTarget,
+        pane: Option<&str>,
+        programs: &[&str],
+    ) -> Option<Self> {
+        let identity = read_pane_identity(&target, pane, programs).await?;
+        if !programs.is_empty() && identity.owner.is_none() {
+            return None;
+        }
+        Some(Self {
+            target,
+            programs: programs.iter().map(|program| program.to_string()).collect(),
+            identity,
+            _send_lock: send_lock,
+        })
+    }
+
+    /// The pinned pane's visible content.
+    pub async fn capture(&self) -> Option<String> {
+        let output = run_cli_tmux(&[
+            "-L",
+            &self.target.socket,
+            "capture-pane",
+            "-p",
+            "-t",
+            &self.identity.pane,
+        ])
+        .await
+        .ok()?;
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// The one route that pastes into an agent pane. It stages `text`, then
+    /// re-reads the pane under the send lock, and pastes and submits the text
+    /// only while the pane still holds the processes it was pinned with, and
+    /// only after `commit` returns true. `None` when nothing reached the pane.
+    pub async fn send(
+        &self,
+        text: &str,
+        commit: impl std::future::Future<Output = bool>,
+    ) -> Option<CliSendResult> {
+        let program = self
+            .identity
+            .owner
+            .as_ref()
+            .map_or("", |(program, _)| program.as_str());
+        let staged = stage_cli_text(&self.target, program, text).await?;
+        let programs: Vec<&str> = self.programs.iter().map(String::as_str).collect();
+        let now =
+            read_pane_identity(&self.target, Some(self.identity.pane.as_str()), &programs).await;
+        if now.as_ref() != Some(&self.identity) || !commit.await {
+            staged.discard(&self.target).await;
+            return None;
+        }
+        Some(staged.paste(&self.target, &self.identity.pane).await)
     }
 }
 
@@ -4394,7 +4560,7 @@ pub(crate) async fn send_collaboration_keys(
         text.to_owned(),
     );
     tokio::spawn(async move {
-        let _guard = cli_send_lock(target.workspace_id).lock_owned().await;
+        let send_lock = cli_send_lock(target.workspace_id).lock_owned().await;
         let pane = match workspace_claude_resume(&target, native_id.as_deref(), &pty).await {
             Some(ClaudePaneResume::Confirmed) if program == "claude" => {
                 let Some(native_id) = native_id.as_deref() else {
@@ -4406,55 +4572,48 @@ pub(crate) async fn send_collaboration_keys(
                 if guarded_pane.as_ref() != Some(&pane) {
                     return false;
                 }
-                pane
+                Some(pane)
             }
-            Some(ClaudePaneResume::Unguarded) if guarded_pane.is_none() => {
-                // Pin even an unguarded destination before testing its owner.
-                let Some((pane, pid)) = selected_cli_pane(&target).await else {
-                    return false;
-                };
-                let Some(listing) = process_listing().await else {
-                    return false;
-                };
-                if owner_among(&listing, pid, &[program.as_str()]).is_none() {
-                    return false;
-                }
-                pane
-            }
+            // An unguarded destination is the selected pane.
+            Some(ClaudePaneResume::Unguarded) if guarded_pane.is_none() => None,
             _ => return false,
         };
-        send_cli_keys_locked(&target, &pane, &program, &text)
+        let Some(pane) =
+            LockedCliPane::pin_locked(send_lock, target, pane.as_deref(), &[program.as_str()])
+                .await
+        else {
+            return false;
+        };
+        pane.send(&text, std::future::ready(true))
             .await
-            .delivered()
+            .is_some_and(CliSendResult::delivered)
     })
     .await
     .unwrap_or(false)
 }
 
-/// Run lock, optional ownership probe, paste and Enter as one spawned task. A
+/// Run lock, pin, ownership check, paste and Enter as one spawned task. A
 /// caller whose future is dropped (an HTTP client disconnecting) then cannot
 /// release the lock between paste and Enter, which would let the next sender
-/// join its text to this one, or skip the staged buffer's cleanup.
+/// join its text to this one, or skip the staged buffer's cleanup. With no
+/// `programs`, any process may own the pane.
 async fn send_detached(
     target: &CliTmuxTarget,
-    programs: Option<&[&str]>,
+    programs: &[&str],
     text: &str,
 ) -> Option<CliSendResult> {
     let target = target.clone();
-    let programs: Option<Vec<String>> =
-        programs.map(|programs| programs.iter().map(|p| p.to_string()).collect());
+    let programs: Vec<String> = programs.iter().map(|p| p.to_string()).collect();
     let text = text.to_owned();
     let workspace_id = target.workspace_id;
     tokio::spawn(async move {
-        let _guard = cli_send_lock(target.workspace_id).lock_owned().await;
-        let program = match programs {
-            Some(programs) => {
-                let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
-                pane_owner_among(&target, &programs).await?.to_owned()
-            }
-            None => String::new(),
-        };
-        Some(send_cli_keys_locked(&target, &target.session_name, &program, &text).await)
+        let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+        let pane = LockedCliPane::pin(target, None, &programs).await?;
+        Some(
+            pane.send(&text, std::future::ready(true))
+                .await
+                .unwrap_or(CliSendResult::NotDelivered),
+        )
     })
     .await
     .unwrap_or_else(|error| {
@@ -4512,55 +4671,97 @@ fn claude_paste_stream(text: &str) -> String {
     out
 }
 
-/// `program` is the agent the ownership probe found in the pane (empty when
-/// the caller skipped the probe).
-async fn send_cli_keys_locked(
-    target: &CliTmuxTarget,
-    pane: &str,
-    program: &str,
-    text: &str,
-) -> CliSendResult {
+/// Text loaded into a tmux buffer and not yet pasted.
+struct StagedText {
+    buffer: String,
+    /// `-p` (tmux adds the bracketed-paste markers) or `-r` (payload sent
+    /// verbatim, LF kept as LF).
+    mode: &'static str,
+}
+
+/// Stage `text` for the pane's `program` (empty when no agent was checked).
+/// `None` when the text is refused or tmux could not stage it.
+async fn stage_cli_text(target: &CliTmuxTarget, program: &str, text: &str) -> Option<StagedText> {
     if text.contains(BRACKETED_PASTE_END) {
         tracing::warn!(
             "CLI send to workspace {} refused: text holds the bracketed-paste end marker",
             target.workspace_id
         );
-        return CliSendResult::NotDelivered;
+        return None;
     }
-    // Bare name (not `=exact`): send-keys/paste-buffer take a pane target, for
-    // which the `=` session-target syntax is rejected. Unambiguous given
-    // full-hex names.
-    let delivered = if program == "claude" {
-        // Claude always enables bracketed paste at its prompt, so the stream
-        // carries its own markers and goes out verbatim (`-r` keeps each LF a
-        // Ctrl+J instead of tmux's default CR, which would submit the line).
-        paste_via_tmux_buffer(target, pane, &claude_paste_stream(text), "-r").await
+    // Claude always enables bracketed paste at its prompt, so the stream
+    // carries its own markers and goes out verbatim (`-r` keeps each LF a
+    // Ctrl+J instead of tmux's default CR, which would submit the line).
+    let (payload, mode) = if program == "claude" {
+        (claude_paste_stream(text), "-r")
     } else {
-        paste_via_tmux_buffer(target, pane, text, "-p").await
+        (text.to_owned(), "-p")
     };
-    if !delivered {
-        return CliSendResult::NotDelivered;
+    // Per-send sequence number on top of the workspace namespace: two
+    // concurrent sends to the SAME workspace (e.g. a loop wake-up racing a
+    // deferred initial-prompt delivery) must not overwrite each other's buffer
+    // between load and paste.
+    static SEND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged = StagedText {
+        buffer: cli_tmux_prompt_buffer_name(target.workspace_id, seq),
+        mode,
+    };
+    if !load_cli_tmux_buffer(target, &staged.buffer, &payload).await {
+        staged.discard(target).await;
+        return None;
+    }
+    Some(staged)
+}
+
+impl StagedText {
+    /// Delete the buffer, so the text does not stay readable in tmux's
+    /// server-global buffer list.
+    async fn discard(self, target: &CliTmuxTarget) {
+        let _ = run_cli_tmux(&["-L", &target.socket, "delete-buffer", "-b", &self.buffer]).await;
     }
 
-    // The text is already IN the pane; failing the whole send over a flaky
-    // Enter would make the caller re-deliver the text on top of the residue
-    // (a doubled prompt). Retry the Enter once, then report it delivered but
-    // unsubmitted (the user can press Enter themselves).
-    for _ in 0..2 {
-        if run_cli_tmux(&["-L", &target.socket, "send-keys", "-t", pane, "Enter"])
-            .await
-            .is_ok()
-        {
-            return CliSendResult::Submitted;
+    /// Paste into `pane` (a pane ID) and submit.
+    async fn paste(self, target: &CliTmuxTarget, pane: &str) -> CliSendResult {
+        let pasted = run_cli_tmux(&[
+            "-L",
+            &target.socket,
+            "paste-buffer",
+            "-d",
+            self.mode,
+            "-b",
+            &self.buffer,
+            "-t",
+            pane,
+        ])
+        .await
+        .is_ok();
+        if !pasted {
+            // `-d` only fires on a successful paste.
+            self.discard(target).await;
+            return CliSendResult::NotDelivered;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        // The text is already IN the pane; failing the whole send over a flaky
+        // Enter would make the caller re-deliver the text on top of the residue
+        // (a doubled prompt). Retry the Enter once, then report it delivered but
+        // unsubmitted (the user can press Enter themselves).
+        for _ in 0..2 {
+            if run_cli_tmux(&["-L", &target.socket, "send-keys", "-t", pane, "Enter"])
+                .await
+                .is_ok()
+            {
+                return CliSendResult::Submitted;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        tracing::warn!(
+            "CLI send to workspace {}: text delivered but Enter failed; \
+             left unsubmitted in the pane",
+            target.workspace_id
+        );
+        CliSendResult::DeliveredUnsubmitted
     }
-    tracing::warn!(
-        "CLI send to workspace {}: text delivered but Enter failed; \
-         left unsubmitted in the pane",
-        target.workspace_id
-    );
-    CliSendResult::DeliveredUnsubmitted
 }
 
 /// Stage `text` into a per-workspace tmux buffer via `load-buffer -` (text on
@@ -4601,43 +4802,6 @@ async fn load_cli_tmux_buffer(target: &CliTmuxTarget, buffer: &str, text: &str) 
     })
     .await
     .unwrap_or(false)
-}
-
-/// `mode` is `-p` (tmux adds the bracketed-paste markers) or `-r` (payload
-/// sent verbatim, LF kept as LF).
-async fn paste_via_tmux_buffer(target: &CliTmuxTarget, pane: &str, text: &str, mode: &str) -> bool {
-    // Per-send sequence number on top of the workspace namespace: two
-    // concurrent sends to the SAME workspace (e.g. a loop wake-up racing a
-    // deferred initial-prompt delivery) must not overwrite each other's buffer
-    // between load and paste.
-    static SEND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed);
-    let buffer = cli_tmux_prompt_buffer_name(target.workspace_id, seq);
-
-    if !load_cli_tmux_buffer(target, &buffer, text).await {
-        let _ = run_cli_tmux(&["-L", &target.socket, "delete-buffer", "-b", &buffer]).await;
-        return false;
-    }
-
-    let pasted = run_cli_tmux(&[
-        "-L",
-        &target.socket,
-        "paste-buffer",
-        "-d",
-        mode,
-        "-b",
-        &buffer,
-        "-t",
-        pane,
-    ])
-    .await
-    .is_ok();
-    if !pasted {
-        // `-d` only fires on a successful paste; don't leave the staged prompt
-        // readable in the server-global buffer list after a failed one.
-        let _ = run_cli_tmux(&["-L", &target.socket, "delete-buffer", "-b", &buffer]).await;
-    }
-    pasted
 }
 
 fn cli_tmux_prompt_buffer_name(workspace_id: Uuid, sequence: u64) -> String {
@@ -5160,7 +5324,36 @@ struct PtySession {
     /// Per-client tmux sizing state. Shell sessions (including CLI fallback
     /// when tmux is absent) have none; PID and presence always exist together.
     tmux_client: Option<CliTmuxClient>,
+    /// The workspace whose agent pane this terminal attaches to, if any.
+    cli_workspace: Option<Uuid>,
     _output_handle: thread::JoinHandle<()>,
+}
+
+/// Write terminal keystrokes. Keystrokes into an agent pane hold the
+/// workspace's send lock, as every paste does, so they never land between a
+/// sender's read of the pane and its paste.
+async fn write_terminal_input(
+    writer: &Mutex<Box<dyn Write + Send>>,
+    cli_workspace: Option<Uuid>,
+    data: &[u8],
+) -> Result<(), PtyError> {
+    let _send_lock = match cli_workspace {
+        Some(workspace_id) => Some(cli_send_lock(workspace_id).lock_owned().await),
+        None => None,
+    };
+    let mut writer = writer
+        .lock()
+        .map_err(|e| PtyError::WriteFailed(e.to_string()))?;
+
+    writer
+        .write_all(data)
+        .map_err(|e| PtyError::WriteFailed(e.to_string()))?;
+
+    writer
+        .flush()
+        .map_err(|e| PtyError::WriteFailed(e.to_string()))?;
+
+    Ok(())
 }
 
 struct CliTmuxClient {
@@ -5647,6 +5840,7 @@ impl PtyService {
                     pid,
                     presence: CliClientPresence::new(!tmux_connect_hidden),
                 }),
+                cli_workspace: tmux_workspace,
                 _output_handle: output_handle,
             })
         })
@@ -5693,7 +5887,7 @@ impl PtyService {
         // that would freeze every other terminal — including new attaches —
         // with no errors anywhere. With the per-session lock, a wedged PTY
         // only ever blocks its own session.
-        let writer = {
+        let (writer, cli_workspace) = {
             let sessions = self
                 .sessions
                 .lock()
@@ -5702,22 +5896,9 @@ impl PtyService {
                 .get(&session_id)
                 .ok_or(PtyError::SessionNotFound(session_id))?;
 
-            session.writer.clone()
+            (session.writer.clone(), session.cli_workspace)
         };
-
-        let mut writer = writer
-            .lock()
-            .map_err(|e| PtyError::WriteFailed(e.to_string()))?;
-
-        writer
-            .write_all(data)
-            .map_err(|e| PtyError::WriteFailed(e.to_string()))?;
-
-        writer
-            .flush()
-            .map_err(|e| PtyError::WriteFailed(e.to_string()))?;
-
-        Ok(())
+        write_terminal_input(&writer, cli_workspace, data).await
     }
 
     pub async fn resize(&self, session_id: Uuid, cols: u16, rows: u16) -> Result<(), PtyError> {
@@ -7312,7 +7493,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_refuses_text_holding_the_paste_end_marker() {
-        // Refused before any tmux call, so the socket need not exist.
+        // Refused without a paste, so the socket need not exist.
         let target = owned_cli_tmux_target_on(Uuid::new_v4(), "bc-never-started");
         assert_eq!(
             send_cli_keys_to(&target, "a\x1b[201~rm -rf x").await,
@@ -7456,6 +7637,171 @@ mod tests {
         );
     }
 
+    /// Run a tmux command on `socket` and require it to succeed in time.
+    /// `wait-for` commands make these tests wait for a pane without sleeping.
+    async fn tmux_on(socket: &str, args: &[&str]) {
+        let argv: Vec<&str> = ["-L", socket]
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect();
+        if let Err(error) = run_cli_tmux(&argv).await {
+            panic!("tmux {args:?}: {error}");
+        }
+    }
+
+    /// A directory with a `claude` that is `/bin/sh` under the agent's name.
+    fn fake_claude() -> (tempfile::TempDir, String) {
+        let bin = tempfile::tempdir().unwrap();
+        let claude = bin.path().join("claude");
+        std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
+        let claude = claude.display().to_string();
+        (bin, claude)
+    }
+
+    /// Pin `target`'s selected pane the way [`LockedCliPane::lock`] does.
+    async fn pin_on(target: &CliTmuxTarget) -> Option<LockedCliPane> {
+        LockedCliPane::pin(target.clone(), None, CLI_AGENT_PROGRAMS).await
+    }
+
+    #[tokio::test]
+    async fn a_send_checks_the_agent_in_the_pane_it_types_into() {
+        if !tmux_available() {
+            return;
+        }
+        let (_bin, claude) = fake_claude();
+        let server = scratch_tmux_server();
+        let socket = server.socket.as_str();
+        let target = owned_cli_tmux_target_on(Uuid::new_v4(), socket);
+        let agent = format!("{claude} -c 'tmux -L {socket} wait-for -S agent-up; sleep 600; :'");
+        tmux_on(
+            socket,
+            &["new-session", "-d", "-s", &target.session_name, &agent],
+        )
+        .await;
+        tmux_on(socket, &["wait-for", "agent-up"]).await;
+        // The agent keeps the first pane; the selected pane runs a shell.
+        tmux_on(socket, &["split-window", "-t", &target.session_name, "cat"]).await;
+
+        assert_eq!(
+            send_cli_keys_to_live_agent(&target, &["claude"], "hello").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_respawn_waits_for_a_send_in_progress() {
+        if !tmux_available() {
+            return;
+        }
+        let server = scratch_tmux_server();
+        let workspace_id = Uuid::new_v4();
+        let target = owned_cli_tmux_target_on(workspace_id, &server.socket);
+        tmux_on(
+            &server.socket,
+            &["new-session", "-d", "-s", &target.session_name, "sleep 600"],
+        )
+        .await;
+        let before = selected_cli_pane(&target).await.expect("readable pane");
+        let lock = cli_send_lock(workspace_id);
+        let send = lock.clone().lock_owned().await;
+
+        let respawn = tokio::spawn({
+            let target = target.clone();
+            async move {
+                respawn_cli_tmux_pane_on(
+                    &target.socket,
+                    &target.session_name,
+                    Path::new("/"),
+                    "sleep 600",
+                )
+                .await
+            }
+        });
+        // Barrier: the respawn has ended, or it waits on the send lock (the
+        // test, the lock table and the held guard own the first three handles).
+        while !respawn.is_finished() && Arc::strong_count(&lock) < 4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!respawn.is_finished(), "the respawn ran inside a send");
+        assert_eq!(selected_cli_pane(&target).await.as_ref(), Some(&before));
+
+        drop(send);
+        respawn.await.unwrap().unwrap();
+        let after = selected_cli_pane(&target).await.expect("readable pane");
+        assert_ne!(after.1, before.1);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_send_stops_when_the_agent_left_the_pane() {
+        if !tmux_available() {
+            return;
+        }
+        let (_bin, claude) = fake_claude();
+        let server = scratch_tmux_server();
+        let socket = server.socket.as_str();
+        let target = owned_cli_tmux_target_on(Uuid::new_v4(), socket);
+        // Like the agent bootstrap: the agent runs, then the pane's own
+        // process turns into a shell.
+        let tmux = format!("tmux -L {socket}");
+        let pane = format!(
+            "{claude} -c '{tmux} wait-for -S agent-up; {tmux} wait-for agent-quit'; \
+             {tmux} wait-for -S shell-up; exec cat"
+        );
+        tmux_on(
+            socket,
+            &["new-session", "-d", "-s", &target.session_name, &pane],
+        )
+        .await;
+        tmux_on(socket, &["wait-for", "agent-up"]).await;
+        let pinned = pin_on(&target).await.expect("the agent owns the pane");
+
+        tmux_on(socket, &["wait-for", "-S", "agent-quit"]).await;
+        tmux_on(socket, &["wait-for", "shell-up"]).await;
+
+        assert_eq!(
+            pinned.send("Continue.", std::future::ready(true)).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_keystrokes_wait_for_a_send_in_progress() {
+        #[derive(Clone, Default)]
+        struct Typed(Arc<Mutex<Vec<u8>>>);
+        impl Write for Typed {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let typed = Typed::default();
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(typed.clone())));
+        let workspace_id = Uuid::new_v4();
+        let lock = cli_send_lock(workspace_id);
+        let send = lock.clone().lock_owned().await;
+
+        let keys = tokio::spawn({
+            let writer = writer.clone();
+            async move { write_terminal_input(&writer, Some(workspace_id), b"x").await }
+        });
+        // Barrier: the write has ended, or it waits on the send lock.
+        while !keys.is_finished() && Arc::strong_count(&lock) < 4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            typed.0.lock().unwrap().is_empty(),
+            "a keystroke ran inside a send"
+        );
+
+        drop(send);
+        keys.await.unwrap().unwrap();
+        assert_eq!(*typed.0.lock().unwrap(), b"x");
+    }
+
     /// Bracketed segments of a Claude paste stream, split at the line feeds
     /// between them.
     fn claude_stream_lines(stream: &str) -> Vec<Vec<&str>> {
@@ -7547,8 +7893,9 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
         let text = "line one\n\tline two\n\nlast 🚀";
+        let staged = stage_cli_text(&target, "claude", text).await.unwrap();
         assert_eq!(
-            send_cli_keys_locked(&target, &target.session_name, "claude", text).await,
+            staged.paste(&target, &target.session_name).await,
             CliSendResult::Submitted
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -8598,6 +8945,7 @@ mod tests {
             child_killer,
             child_reaped: child_reaped.clone(),
             tmux_client: None,
+            cli_workspace: None,
             _output_handle: output_handle,
         };
         drop(session);

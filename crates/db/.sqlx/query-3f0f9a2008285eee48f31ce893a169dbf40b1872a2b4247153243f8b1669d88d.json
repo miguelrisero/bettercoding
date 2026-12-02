@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT\n                 id as \"id!: Uuid\",\n                 workspace_id as \"workspace_id!: Uuid\",\n                 fire_at as \"fire_at!: DateTime<Utc>\",\n                 kind,\n                 prompt,\n                 attempt,\n                 fired_at as \"fired_at?: DateTime<Utc>\",\n                 created_at as \"created_at!: DateTime<Utc>\"\n               FROM scheduled_wakeups\n               WHERE fired_at IS NULL AND datetime(fire_at) <= datetime('now')\n               ORDER BY fire_at ASC",
+  "query": "SELECT\n                 id as \"id!: Uuid\",\n                 workspace_id as \"workspace_id!: Uuid\",\n                 fire_at as \"fire_at!: DateTime<Utc>\",\n                 kind,\n                 prompt,\n                 attempt,\n                 fired_at as \"fired_at?: DateTime<Utc>\",\n                 created_at as \"created_at!: DateTime<Utc>\"\n               FROM scheduled_wakeups\n               WHERE fired_at IS NULL AND unixepoch(fire_at, 'subsec') <= unixepoch($1, 'subsec')\n               ORDER BY fire_at ASC",
   "describe": {
     "columns": [
       {
@@ -45,7 +45,7 @@
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       true,
@@ -58,5 +58,5 @@
       false
     ]
   },
-  "hash": "da1eab51ab229efe3dba6e5b4545fb77ca0df88088718266bca38e1c0a952bec"
+  "hash": "3f0f9a2008285eee48f31ce893a169dbf40b1872a2b4247153243f8b1669d88d"
 }

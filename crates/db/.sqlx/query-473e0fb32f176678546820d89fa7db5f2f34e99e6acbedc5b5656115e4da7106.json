@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT\n                 workspace_id as \"workspace_id!: Uuid\",\n                 state,\n                 updated_at as \"updated_at!: DateTime<Utc>\",\n                 phase,\n                 tasks,\n                 crons,\n                 agent_session_id,\n                 transcript_path,\n                 seq,\n                 hook_at as \"hook_at?: DateTime<Utc>\"\n               FROM workspace_cli_activity",
+  "query": "SELECT\n                 workspace_id as \"workspace_id!: Uuid\",\n                 state,\n                 updated_at as \"updated_at!: DateTime<Utc>\",\n                 phase,\n                 tasks,\n                 crons,\n                 agent_session_id,\n                 transcript_path,\n                 seq,\n                 hook_at as \"hook_at?: DateTime<Utc>\",\n                 stop_seq,\n                 stop_reason\n               FROM workspace_cli_activity\n               WHERE rowid = $1",
   "describe": {
     "columns": [
       {
@@ -52,10 +52,20 @@
         "name": "hook_at?: DateTime<Utc>",
         "ordinal": 9,
         "type_info": "Text"
+      },
+      {
+        "name": "stop_seq",
+        "ordinal": 10,
+        "type_info": "Integer"
+      },
+      {
+        "name": "stop_reason",
+        "ordinal": 11,
+        "type_info": "Text"
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       true,
@@ -67,8 +77,10 @@
       true,
       true,
       false,
+      true,
+      true,
       true
     ]
   },
-  "hash": "d95ea94936667e28f4feb10fa16c3d61a56be6e85072c08750816ad73dd9c0dc"
+  "hash": "473e0fb32f176678546820d89fa7db5f2f34e99e6acbedc5b5656115e4da7106"
 }

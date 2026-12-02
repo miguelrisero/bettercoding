@@ -5,6 +5,7 @@ import {
   ClockIcon,
   GearSixIcon,
   MoonIcon,
+  TrashIcon,
   XIcon,
 } from '@phosphor-icons/react';
 
@@ -52,18 +53,25 @@ function formatUtcTime(iso: string): string {
 /**
  * Compact "Keep going" loop-automation control for the CLI pane header.
  *
- * Surfaces a toggle (default OFF), a settings popover (retry interval,
- * continuation prompt, max attempts) and a status line for the next scheduled
- * wakeup. All persistence flows through the workspace's loop-automation policy.
+ * Surfaces a toggle (default ON), a settings popover (retry interval,
+ * continuation prompt, max attempts), a status line for the next scheduled
+ * wakeup, and a prompt an earlier build parked, which the user can only
+ * discard. All persistence flows through the workspace's
+ * loop-automation policy.
  */
 export function LoopAutomationControl({
   workspaceId,
 }: LoopAutomationControlProps) {
   const { t } = useTranslation('common');
-  const { status, updatePolicy, deleteWakeup } = useLoopAutomation(workspaceId);
+  const { status, updatePolicy, deleteWakeup, discardHeldPrompt } =
+    useLoopAutomation(workspaceId);
+  // Older hosts omit the field.
+  const heldPrompt = status?.held_prompt ?? null;
 
   const policy = status?.policy ?? null;
-  const enabled = policy?.enabled ?? false;
+  // Every host with default ON returns a policy; an older host returns none
+  // for an unset workspace and treats it as OFF.
+  const enabled = !!status && (policy?.enabled ?? false);
 
   const [open, setOpen] = useState(false);
   const [intervalMinutes, setIntervalMinutes] = useState(
@@ -100,6 +108,7 @@ export function LoopAutomationControl({
   const handleToggle = (next: boolean) => {
     updatePolicy.mutate({
       enabled: next,
+      toggled: true,
       retryIntervalSecs: policy ? Number(policy.retry_interval_secs) : null,
       continuationPrompt: policy ? policy.continuation_prompt : null,
       maxAttempts: policy ? Number(policy.max_attempts) : null,
@@ -114,7 +123,8 @@ export function LoopAutomationControl({
     const attempts = Math.max(0, Math.round(Number(maxAttempts) || 0));
     updatePolicy.mutate(
       {
-        enabled: true,
+        enabled,
+        toggled: false,
         retryIntervalSecs: minutes * 60,
         continuationPrompt: continuationPrompt.trim()
           ? continuationPrompt
@@ -148,6 +158,27 @@ export function LoopAutomationControl({
 
   return (
     <div className="flex items-center gap-1.5 md:gap-2 min-w-0">
+      {heldPrompt && (
+        <span
+          className="flex items-center gap-1 text-xs text-low min-w-0"
+          title={heldPrompt.prompt}
+        >
+          <span className="hidden md:inline whitespace-nowrap">
+            {t('loopAutomation.heldPrompt')}
+          </span>
+          <span className="truncate max-w-32 text-normal">
+            {heldPrompt.prompt}
+          </span>
+          <IconButton
+            icon={TrashIcon}
+            aria-label={t('loopAutomation.discardHeldPrompt')}
+            title={t('loopAutomation.discardHeldPrompt')}
+            onClick={() => discardHeldPrompt.mutate(heldPrompt)}
+            disabled={discardHeldPrompt.isPending}
+          />
+        </span>
+      )}
+
       {enabled && nextWakeup && (
         <span className="flex items-center gap-1 text-xs text-low whitespace-nowrap shrink-0">
           {isUsageLimitWake ? (
@@ -202,7 +233,7 @@ export function LoopAutomationControl({
           <Switch
             checked={enabled}
             onCheckedChange={handleToggle}
-            disabled={updatePolicy.isPending}
+            disabled={!status || updatePolicy.isPending}
             aria-label={t('loopAutomation.label')}
           />
         </span>

@@ -110,6 +110,7 @@ import {
   WorkspaceDirListing,
   WorkspaceFileEntry,
   LoopAutomationStatus,
+  HeldPrompt,
   UpsertLoopAutomationRequest,
   ScheduledWakeup,
   CreateWakeupRequest,
@@ -1317,6 +1318,20 @@ export const loopAutomationApi = {
       }
     );
     return handleApiResponse<void>(response);
+  },
+
+  discardHeldPrompt: async (
+    workspaceId: string,
+    held: HeldPrompt
+  ): Promise<LoopAutomationStatus> => {
+    const response = await makeRequest(
+      `/api/workspaces/${workspaceId}/loop-automation/held-prompt/discard`,
+      {
+        method: 'POST',
+        body: JSON.stringify(held),
+      }
+    );
+    return handleApiResponse<LoopAutomationStatus>(response);
   },
 };
 

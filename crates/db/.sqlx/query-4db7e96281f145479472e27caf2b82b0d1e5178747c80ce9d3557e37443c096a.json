@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO scheduled_wakeups\n                 (id, workspace_id, fire_at, kind, prompt, attempt, created_at,\n                  stop_seq, stop_session_id, stop_reason)\n               VALUES ($1, $2, $3, $4, $5, $6, datetime('now', 'subsec'), $7, $8, $9)\n               RETURNING\n                 id as \"id!: Uuid\",\n                 workspace_id as \"workspace_id!: Uuid\",\n                 fire_at as \"fire_at!: DateTime<Utc>\",\n                 kind as \"kind!: String\",\n                 prompt as \"prompt?: String\",\n                 attempt as \"attempt!: i64\",\n                 fired_at as \"fired_at?: DateTime<Utc>\",\n                 created_at as \"created_at!: DateTime<Utc>\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: Uuid",
+        "ordinal": 0,
+        "type_info": "Blob"
+      },
+      {
+        "name": "workspace_id!: Uuid",
+        "ordinal": 1,
+        "type_info": "Blob"
+      },
+      {
+        "name": "fire_at!: DateTime<Utc>",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "kind!: String",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "prompt?: String",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "attempt!: i64",
+        "ordinal": 5,
+        "type_info": "Integer"
+      },
+      {
+        "name": "fired_at?: DateTime<Utc>",
+        "ordinal": 6,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at!: DateTime<Utc>",
+        "ordinal": 7,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "4db7e96281f145479472e27caf2b82b0d1e5178747c80ce9d3557e37443c096a"
+}

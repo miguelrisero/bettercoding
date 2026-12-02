@@ -49,7 +49,9 @@
     "retryingAt": "Nouvelle tentative à {{time}}",
     "wakingAt": "Reprise à {{time}} UTC",
     "attempts": "tentative {{used}}/{{max}}",
-    "cancelWakeup": "Annuler la nouvelle tentative programmée"
+    "cancelWakeup": "Annuler la nouvelle tentative programmée",
+    "heldPrompt": "Message en attente",
+    "discardHeldPrompt": "Supprimer le message en attente"
   },
   "editorNames": {
     "custom": "Personnalisé"

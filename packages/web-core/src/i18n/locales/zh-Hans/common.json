@@ -49,7 +49,9 @@
     "retryingAt": "将在 {{time}} 重试",
     "wakingAt": "将在 {{time}} UTC 恢复",
     "attempts": "尝试 {{used}}/{{max}}",
-    "cancelWakeup": "取消已计划的重试"
+    "cancelWakeup": "取消已计划的重试",
+    "heldPrompt": "暂存的提示",
+    "discardHeldPrompt": "丢弃暂存的提示"
   },
   "editorNames": {
     "custom": "自定义"

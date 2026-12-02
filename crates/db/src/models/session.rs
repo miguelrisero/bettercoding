@@ -32,6 +32,16 @@ pub struct Session {
     pub updated_at: DateTime<Utc>,
 }
 
+/// A workspace's parked CLI prompt and the session row that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkedCliPrompt {
+    pub session_id: Uuid,
+    pub prompt: String,
+    /// Parked before prompt sources were stored, so it may be automatic retry
+    /// text. Nothing sends it; the user can only discard it.
+    pub held: bool,
+}
+
 #[derive(Debug, Deserialize, TS)]
 pub struct CreateSession {
     pub executor: Option<String>,
@@ -252,7 +262,9 @@ impl Session {
         prompt: &str,
     ) -> Result<(), sqlx::Error> {
         sqlx::query!(
-            r#"UPDATE sessions SET pending_cli_prompt = $1 WHERE id = $2"#,
+            r#"UPDATE sessions
+               SET pending_cli_prompt = $1, pending_cli_prompt_source = 'initial'
+               WHERE id = $2"#,
             prompt,
             id
         )
@@ -274,7 +286,7 @@ impl Session {
     ) -> Result<bool, sqlx::Error> {
         let result = sqlx::query!(
             r#"UPDATE sessions
-               SET pending_cli_prompt = $1
+               SET pending_cli_prompt = $1, pending_cli_prompt_source = 'manual_wakeup'
                WHERE id = $2 AND pending_cli_prompt IS NULL"#,
             prompt,
             id
@@ -289,13 +301,14 @@ impl Session {
     /// and an attach may resolve a third (frontend-selected) session — so the
     /// peek must be workspace-scoped or a prompt parked on a sibling session
     /// row would be stranded forever. Returns the owning session's id (for
-    /// the eventual CAS clear) and the prompt.
+    /// the eventual CAS clear), the prompt, and whether it is held.
     pub async fn peek_pending_cli_prompt_for_workspace(
         pool: &SqlitePool,
         workspace_id: Uuid,
-    ) -> Result<Option<(Uuid, String)>, sqlx::Error> {
+    ) -> Result<Option<ParkedCliPrompt>, sqlx::Error> {
         let row = sqlx::query!(
-            r#"SELECT id AS "id!: Uuid", pending_cli_prompt AS "prompt!: String"
+            r#"SELECT id AS "id!: Uuid", pending_cli_prompt AS "prompt!: String",
+                      pending_cli_prompt_source AS "source?: String"
                FROM sessions
                WHERE workspace_id = $1 AND pending_cli_prompt IS NOT NULL
                ORDER BY created_at DESC
@@ -304,7 +317,30 @@ impl Session {
         )
         .fetch_optional(pool)
         .await?;
-        Ok(row.map(|r| (r.id, r.prompt)))
+        Ok(row.map(|r| ParkedCliPrompt {
+            session_id: r.id,
+            prompt: r.prompt,
+            held: r.source.is_none(),
+        }))
+    }
+
+    /// Drop the held CLI prompt on session row `session_id`, if that row still
+    /// holds `prompt`. Returns whether a held prompt was dropped.
+    pub async fn discard_held_cli_prompt(
+        pool: &SqlitePool,
+        session_id: Uuid,
+        prompt: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query!(
+            r#"UPDATE sessions SET pending_cli_prompt = NULL
+               WHERE id = $1 AND pending_cli_prompt = $2
+                 AND pending_cli_prompt_source IS NULL"#,
+            session_id,
+            prompt
+        )
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Read the parked CLI prompt WITHOUT clearing it. The clear is deferred
@@ -345,7 +381,7 @@ impl Session {
     ) -> Result<bool, sqlx::Error> {
         let result = sqlx::query!(
             r#"UPDATE sessions
-               SET pending_cli_prompt = NULL
+               SET pending_cli_prompt = NULL, pending_cli_prompt_source = NULL
                WHERE id = $1 AND pending_cli_prompt = $2"#,
             id,
             delivered
@@ -638,5 +674,110 @@ mod tests {
     #[test]
     fn effective_working_dir_rejects_empty_container_path() {
         assert_eq!(session(None).effective_working_dir(Path::new("")), None);
+    }
+
+    async fn parked_workspace() -> (SqlitePool, Uuid, Uuid) {
+        use super::super::workspace::{CreateWorkspace, Workspace};
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::run_migrations_for_tests(&pool).await.unwrap();
+        let workspace_id = Uuid::new_v4();
+        Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "main".into(),
+                name: None,
+            },
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        let session = Session::create(
+            &pool,
+            &CreateSession {
+                executor: None,
+                name: None,
+            },
+            Uuid::new_v4(),
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        (pool, workspace_id, session.id)
+    }
+
+    /// Park `prompt` the way builds without prompt sources did.
+    async fn park_without_source(pool: &SqlitePool, session_id: Uuid, prompt: &str) {
+        sqlx::query("UPDATE sessions SET pending_cli_prompt = ? WHERE id = ?")
+            .bind(prompt)
+            .bind(session_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn parked(pool: &SqlitePool, workspace_id: Uuid) -> Option<ParkedCliPrompt> {
+        Session::peek_pending_cli_prompt_for_workspace(pool, workspace_id)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_prompt_without_a_source_is_held() {
+        let (pool, workspace_id, session_id) = parked_workspace().await;
+
+        park_without_source(&pool, session_id, "Continue.").await;
+        assert!(parked(&pool, workspace_id).await.unwrap().held);
+
+        Session::clear_pending_cli_prompt(&pool, session_id, "Continue.")
+            .await
+            .unwrap();
+        Session::set_pending_cli_prompt_if_empty(&pool, session_id, "Check the build.")
+            .await
+            .unwrap();
+        assert!(!parked(&pool, workspace_id).await.unwrap().held);
+
+        Session::clear_pending_cli_prompt(&pool, session_id, "Check the build.")
+            .await
+            .unwrap();
+        Session::set_pending_cli_prompt(&pool, session_id, "Fix the login test.")
+            .await
+            .unwrap();
+        assert!(!parked(&pool, workspace_id).await.unwrap().held);
+    }
+
+    #[tokio::test]
+    async fn discard_drops_only_the_shown_held_row() {
+        let (pool, workspace_id, session_id) = parked_workspace().await;
+        park_without_source(&pool, session_id, "Continue.").await;
+
+        // The row ID and the shown text must both match.
+        for (row, prompt) in [(session_id, "Go on."), (workspace_id, "Continue.")] {
+            assert!(
+                !Session::discard_held_cli_prompt(&pool, row, prompt)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            Session::discard_held_cli_prompt(&pool, session_id, "Continue.")
+                .await
+                .unwrap()
+        );
+        assert_eq!(parked(&pool, workspace_id).await, None);
+
+        // A prompt with a source delivers, so it is not held.
+        Session::set_pending_cli_prompt(&pool, session_id, "Fix the login test.")
+            .await
+            .unwrap();
+        assert!(
+            !Session::discard_held_cli_prompt(&pool, session_id, "Fix the login test.")
+                .await
+                .unwrap()
+        );
     }
 }

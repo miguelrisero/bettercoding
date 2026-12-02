@@ -49,7 +49,9 @@
     "retryingAt": "Reintentando a las {{time}}",
     "wakingAt": "Reanudando a las {{time}} UTC",
     "attempts": "intento {{used}}/{{max}}",
-    "cancelWakeup": "Cancelar reintento programado"
+    "cancelWakeup": "Cancelar reintento programado",
+    "heldPrompt": "Mensaje retenido",
+    "discardHeldPrompt": "Descartar mensaje retenido"
   },
   "editorNames": {
     "custom": "Personalizado"

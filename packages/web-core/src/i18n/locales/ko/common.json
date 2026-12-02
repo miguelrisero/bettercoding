@@ -49,7 +49,9 @@
     "retryingAt": "{{time}}에 재시도",
     "wakingAt": "{{time}} UTC에 재개",
     "attempts": "시도 {{used}}/{{max}}",
-    "cancelWakeup": "예약된 재시도 취소"
+    "cancelWakeup": "예약된 재시도 취소",
+    "heldPrompt": "보류된 프롬프트",
+    "discardHeldPrompt": "보류된 프롬프트 삭제"
   },
   "editorNames": {
     "custom": "사용자 지정"

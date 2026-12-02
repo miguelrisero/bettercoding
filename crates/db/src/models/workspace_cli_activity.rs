@@ -160,6 +160,26 @@ pub struct CliHookState {
     /// not advance it are dropped, so events that overtake each other in flight
     /// cannot rewind the phase.
     pub seq: i64,
+    /// The provider stop the agent waits at, while it waits there.
+    pub stop: Option<CliStop>,
+}
+
+/// A `StopFailure` report: the stop an agent waits at after a provider error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliStop {
+    /// The report's `seq` stamp.
+    pub seq: i64,
+    /// The raw `error` reason, such as `rate_limit` or `server_error`.
+    pub reason: String,
+}
+
+impl CliStop {
+    fn from_row(seq: Option<i64>, reason: Option<String>) -> Option<Self> {
+        Some(Self {
+            seq: seq?,
+            reason: reason?,
+        })
+    }
 }
 
 /// Hook events a CLI-mode session reports. Anything else is ignored outright,
@@ -268,6 +288,7 @@ pub fn reduce_hook(
         tasks: None,
         crons: None,
         seq,
+        stop: None,
     };
     let mut state = match previous {
         Some(previous) if event != "SessionStart" => previous.clone(),
@@ -327,6 +348,18 @@ pub fn reduce_hook(
         // foreground phase: a subagent finishing mid-turn is not a turn end.
         _ => state.phase,
     };
+    // A report that keeps the stop phase (Claude's idle notification) keeps
+    // the stop; any other phase ends it.
+    if event == "StopFailure" {
+        state.stop = Some(CliStop {
+            seq,
+            reason: payload_str(payload, "error")
+                .unwrap_or_default()
+                .to_string(),
+        });
+    } else if !matches!(state.phase, CliPhase::RateLimit | CliPhase::Error) {
+        state.stop = None;
+    }
     Some(state)
 }
 
@@ -520,11 +553,13 @@ impl WorkspaceCliActivity {
         let state = hook_bucket(hook.phase, hook.tasks).as_str();
         let phase = hook.phase.as_str();
         let transcript_path = hook.transcript_path.as_deref();
+        let stop_seq = hook.stop.as_ref().map(|stop| stop.seq);
+        let stop_reason = hook.stop.as_ref().map(|stop| stop.reason.as_str());
         sqlx::query!(
             r#"INSERT INTO workspace_cli_activity
                  (workspace_id, state, updated_at, phase, tasks, crons,
-                  agent_session_id, transcript_path, seq, hook_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                  agent_session_id, transcript_path, seq, hook_at, stop_seq, stop_reason)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $13, $14)
                ON CONFLICT(workspace_id) DO UPDATE SET
                  state = CASE
                    WHEN workspace_cli_activity.state = 'seen' AND excluded.state = 'attention'
@@ -538,6 +573,8 @@ impl WorkspaceCliActivity {
                  transcript_path = excluded.transcript_path,
                  seq = excluded.seq,
                  hook_at = excluded.hook_at,
+                 stop_seq = excluded.stop_seq,
+                 stop_reason = excluded.stop_reason,
                  manual_kind = CASE WHEN $12 THEN NULL ELSE workspace_cli_activity.manual_kind END,
                  manual_note = CASE WHEN $12 THEN NULL ELSE workspace_cli_activity.manual_note END
                WHERE excluded.seq >= workspace_cli_activity.seq"#,
@@ -553,6 +590,8 @@ impl WorkspaceCliActivity {
             at,
             preserve_seen,
             clear_manual,
+            stop_seq,
+            stop_reason,
         )
         .execute(pool)
         .await?;
@@ -644,7 +683,9 @@ impl WorkspaceCliActivity {
                  agent_session_id,
                  transcript_path,
                  seq,
-                 hook_at as "hook_at?: DateTime<Utc>"
+                 hook_at as "hook_at?: DateTime<Utc>",
+                 stop_seq,
+                 stop_reason
                FROM workspace_cli_activity"#
         )
         .fetch_all(pool)
@@ -668,6 +709,7 @@ impl WorkspaceCliActivity {
                     tasks: r.tasks,
                     crons: r.crons,
                     seq: r.seq,
+                    stop: CliStop::from_row(r.stop_seq, r.stop_reason),
                 }),
                 hook_at: r.hook_at,
             })
@@ -710,7 +752,9 @@ impl WorkspaceCliActivity {
                  agent_session_id,
                  transcript_path,
                  seq,
-                 hook_at as "hook_at?: DateTime<Utc>"
+                 hook_at as "hook_at?: DateTime<Utc>",
+                 stop_seq,
+                 stop_reason
                FROM workspace_cli_activity
                WHERE workspace_id = $1"#,
             workspace_id
@@ -734,6 +778,7 @@ impl WorkspaceCliActivity {
                 tasks: r.tasks,
                 crons: r.crons,
                 seq: r.seq,
+                stop: CliStop::from_row(r.stop_seq, r.stop_reason),
             }),
             hook_at: r.hook_at,
         }))
@@ -752,7 +797,9 @@ impl WorkspaceCliActivity {
                  agent_session_id,
                  transcript_path,
                  seq,
-                 hook_at as "hook_at?: DateTime<Utc>"
+                 hook_at as "hook_at?: DateTime<Utc>",
+                 stop_seq,
+                 stop_reason
                FROM workspace_cli_activity
                WHERE rowid = $1"#,
             rowid
@@ -776,6 +823,7 @@ impl WorkspaceCliActivity {
                 tasks: r.tasks,
                 crons: r.crons,
                 seq: r.seq,
+                stop: CliStop::from_row(r.stop_seq, r.stop_reason),
             }),
             hook_at: r.hook_at,
         }))
@@ -826,6 +874,7 @@ mod tests {
             tasks: Some(0),
             crons: None,
             seq: 7,
+            stop: None,
         };
         WorkspaceCliActivity::upsert_hook(&pool, workspace.id, &hook, false, false, Utc::now())
             .await
@@ -906,6 +955,7 @@ mod tests {
             tasks: Some(0),
             crons: Some(0),
             seq: 1,
+            stop: None,
         };
         WorkspaceCliActivity::upsert_hook(&pool, workspace.id, &hook, false, false, Utc::now())
             .await
@@ -1333,6 +1383,7 @@ mod tests {
                 tasks: Some(1),
                 crons: None,
                 seq: 1,
+                stop: None,
             };
             let state = reduce_hook(Some(&state), &idle, 2).unwrap();
             assert_eq!(state.phase, phase, "phase {phase:?}");
@@ -1346,6 +1397,7 @@ mod tests {
                 tasks: None,
                 crons: None,
                 seq: 1,
+                stop: None,
             };
             let state = reduce_hook(Some(&state), &idle, 2).unwrap();
             assert_eq!(state.phase, CliPhase::Attention, "phase {phase:?}");
