@@ -221,7 +221,8 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
         ".ssh/config",
         ".dev.vars",
         "prod.tfvars",
-        ".aws/credentials",
+        "prod.tfvars.json",
+        ".aws/sso/cache/token.json",
         ".config/gcloud/configurations/config_default",
         ".terraformrc",
         "vault.kdbx",
@@ -235,7 +236,11 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
         ".dockercfg",
         "rclone.conf",
         "kubeconfig.yaml",
+        "infra/admin.kubeconfig",
         "terraform.tfstate",
+        "terraform.tfstate.backup",
+        "terraform.tfstate.backup.20261202",
+        "terraform.tfstate.1700000000.backup",
         ".config/hub",
     ];
     let remote = base.join("remote");

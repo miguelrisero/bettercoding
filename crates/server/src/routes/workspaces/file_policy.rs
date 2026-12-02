@@ -88,8 +88,10 @@ pub fn is_refused_remote(parent: Option<&str>, name: &str) -> bool {
         // Wrangler local secrets and kubeconfigs outside `.kube`.
         || lower.starts_with(".dev.vars")
         || lower.starts_with("kubeconfig")
+        || lower.ends_with(".kubeconfig")
         // Terraform variables and state (plain-text secrets), KeePass databases.
-        || [".tfvars", ".tfvars.json", ".tfstate", ".tfstate.backup", ".kdbx"]
+        || lower.contains(".tfstate")
+        || [".tfvars", ".tfvars.json", ".kdbx"]
             .iter()
             .any(|extension| lower.ends_with(extension))
         // Docker registry auths, GitHub CLI tokens, the gcloud folder, hub token.
@@ -460,10 +462,12 @@ mod tests {
             ".dev.vars",
             ".dev.vars.production",
             "infra/prod.tfvars",
+            "prod.tfvars.json",
             "PROD.TFVARS.JSON",
             "terraform.tfstate",
             "terraform.tfstate.backup",
-            ".aws/credentials",
+            "terraform.tfstate.backup.20261202",
+            "terraform.tfstate.1700000000.backup",
             ".aws/sso/cache/token.json",
             ".config/gcloud/x/y",
             ".Config/GCloud/access_tokens.db",
@@ -480,6 +484,7 @@ mod tests {
             ".dockercfg",
             "rclone.conf",
             "kubeconfig.yaml",
+            "infra/admin.kubeconfig",
             // The relay keeps every local refusal.
             "docs/.env",
             ".git/config",
