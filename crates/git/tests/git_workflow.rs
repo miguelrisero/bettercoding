@@ -436,6 +436,37 @@ fn worktree_diff_hides_secret_file_contents() {
     assert!(!format!("{diffs:?}").contains("hunter2"));
 }
 
+#[cfg(unix)]
+#[test]
+fn local_worktree_diff_hides_a_refused_path_with_a_quote() {
+    let td = TempDir::new().unwrap();
+    let repo_path = init_repo_main(&td);
+    let s = GitService::new();
+    let refused_path = "a\"b/.env";
+    write_file(&repo_path, refused_path, "fixture before\n");
+    write_file(&repo_path, "README.md", "Before\n");
+    assert!(s.commit(&repo_path, "baseline").unwrap());
+    let base_commit = s.get_head_commit(&repo_path).unwrap();
+
+    write_file(&repo_path, refused_path, "fixture after\n");
+    write_file(&repo_path, "README.md", "After\n");
+    let diffs = s.get_diffs(&repo_path, &base_commit, None).unwrap();
+    let find = |path| {
+        diffs
+            .iter()
+            .find(|diff| diff.new_path.as_deref() == Some(path))
+            .unwrap_or_else(|| panic!("missing diff for {path}"))
+    };
+    let refused = find(refused_path);
+    assert_eq!(refused.old_path.as_deref(), Some(refused_path));
+    assert!(refused.hidden && refused.content_omitted);
+    assert!(refused.old_content.is_none() && refused.new_content.is_none());
+
+    let readme = find("README.md");
+    assert!(readme.old_content.as_deref() == Some("Before\n"));
+    assert!(readme.new_content.as_deref() == Some("After\n"));
+}
+
 #[test]
 fn filtered_worktree_diff_keeps_a_rename_from_a_secret_name_hidden() {
     let td = TempDir::new().unwrap();
