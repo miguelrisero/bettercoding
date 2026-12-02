@@ -33,12 +33,14 @@ use executors::{
     profile::{ExecutorConfig, ExecutorConfigs},
 };
 use local_deployment::pty::{
-    CLI_AGENT_PROGRAMS, CLI_PROMPT_PARKED_NOTICE, CliPromptDelivery, CliPromptRouting,
-    CliSendResult, PtyCommand, capture_cli_pane, cli_pane_agent_running_at, cli_prompt_file_exists,
-    cli_tmux_available, cli_tmux_session_exists_checked, cli_tmux_session_name,
-    cli_tmux_target_exists, kill_cli_tmux_session, locate_cli_tmux_target, remove_cli_prompt_file,
-    remove_cli_resume_ready_file, route_followup_prompt, route_initial_prompt,
-    send_cli_keys_to_live_agent,
+    CLI_AGENT_PROGRAMS, CLI_PROMPT_PARKED_NOTICE, ClaudePaneResume, ClaudeResumeAttempt,
+    CliPromptDelivery, CliPromptRouting, CliSendResult, ConfirmedClaudePane, PtyCommand, PtyError,
+    capture_cli_pane, cli_pane_agent_running_at, cli_prompt_file_exists, cli_tmux_available,
+    cli_tmux_session_exists_checked, cli_tmux_session_name, cli_tmux_target_exists,
+    confirmed_claude_still_in_pane, kill_cli_tmux_session, locate_cli_tmux_target,
+    remove_cli_prompt_file, remove_cli_resume_ready_file, route_followup_prompt,
+    route_initial_prompt, selected_confirmed_claude_pane, send_cli_keys_to_confirmed_claude,
+    send_cli_keys_to_live_agent, workspace_claude_resume,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -95,11 +97,51 @@ enum TerminalCommand {
     Presence { visible: bool },
 }
 
+#[derive(Default)]
+struct RestoreWaitFrames {
+    size: Option<(u16, u16)>,
+    visible: Option<bool>,
+}
+
+impl RestoreWaitFrames {
+    fn record(&mut self, text: &str) {
+        match serde_json::from_str(text) {
+            Ok(TerminalCommand::Resize { cols, rows }) => self.size = Some((cols, rows)),
+            Ok(TerminalCommand::Presence { visible }) => self.visible = Some(visible),
+            Ok(TerminalCommand::Input { .. }) | Err(_) => (),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn restore_wait_keeps_latest_size_and_presence() {
+    let mut frames = RestoreWaitFrames::default();
+    for frame in [
+        r#"{"type":"resize","cols":80,"rows":24}"#,
+        r#"{"type":"presence","visible":true}"#,
+        r#"{"type":"input","data":"ZWFybHk="}"#,
+        r#"{"type":"resize","cols":100,"rows":30}"#,
+        r#"{"type":"presence","visible":false}"#,
+    ] {
+        frames.record(frame);
+    }
+    assert_eq!(frames.size, Some((100, 30)));
+    assert_eq!(frames.visible, Some(false));
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum TerminalMessage {
-    Output { data: String },
-    Error { message: String },
+    Output {
+        data: String,
+    },
+    Error {
+        message: String,
+        /// `{"type": ...}` for a typed Claude resume refusal, as in HTTP error responses.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_data: Option<serde_json::Value>,
+    },
 }
 
 /// Recover the model + reasoning effort the workspace's CLI session should
@@ -226,41 +268,6 @@ pub(super) async fn prepare_cli_launch_spec(
     Ok(spec)
 }
 
-/// Refuse a Claude pane resume while the conversation still has an archive or a recovery
-/// record: only the chat restore path decodes them. Other platforms keep the plain resume.
-pub(crate) async fn refuse_archived_claude_resume(
-    cwd: &Path,
-    native_id: &str,
-) -> Result<(), ApiError> {
-    #[cfg(target_os = "linux")]
-    {
-        const RESTORE_HINT: &str = "Send a chat message in this session to restore the transcript, then resume the CLI pane.";
-        let (cwd, native_id) = (cwd.to_path_buf(), native_id.to_owned());
-        let checked = tokio::task::spawn_blocking(move || {
-            utils::claude_transcript_restore::process_recovery_files_present(&cwd, &native_id)
-        })
-        .await;
-        let reason = match checked {
-            Ok(Ok(false)) => return Ok(()),
-            Ok(Ok(true)) => format!("this conversation has an archived transcript. {RESTORE_HINT}"),
-            Ok(Err(error)) => {
-                format!("could not check for an archived transcript ({error}). {RESTORE_HINT}")
-            }
-            Err(error) => {
-                format!("could not check for an archived transcript ({error}). {RESTORE_HINT}")
-            }
-        };
-        Err(ApiError::Executor(
-            executors::executors::ExecutorError::ClaudeTranscriptRestore(reason),
-        ))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (cwd, native_id);
-        Ok(())
-    }
-}
-
 /// The side-effect-free part of [`resolve_cli_launch_spec`]: the selected
 /// agent's interactive spec with model/effort folded in, before any hook
 /// settings are written. Its `program` is the binary CLI mode launches.
@@ -374,13 +381,12 @@ const MCP_SERVER_NAME: &str = "bettercoding";
 /// How to start this server's own MCP: the running binary's `mcp` subcommand,
 /// pointed at this server. `None` when either is unknown.
 async fn mcp_server_launch() -> Option<(String, String)> {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe.to_string_lossy().into_owned(),
-        Err(error) => {
-            tracing::debug!(?error, "no current exe; MCP not registered");
-            return None;
-        }
+    // The startup path stays valid after an in-place upgrade; current_exe reads "(deleted)".
+    let Some(exe) = local_deployment::pty::server_executable_path() else {
+        tracing::debug!("no current exe; MCP not registered");
+        return None;
     };
+    let exe = exe.to_string_lossy().into_owned();
     let port = utils::port_file::read_port_file("bettercoding")
         .await
         .ok()?;
@@ -732,6 +738,119 @@ fn codex_mcp_args_for(exe: &str, url: &str) -> Vec<String> {
     ]
 }
 
+/// Keep the saved policy but route the fallback hooks and BetterCoding MCP to the current server.
+pub(crate) async fn refresh_handover_launch_config(
+    workspace_id: Uuid,
+    spec: &mut CliLaunchSpec,
+    legacy: bool,
+) -> Result<(), ApiError> {
+    let index = spec
+        .base_args
+        .iter()
+        .position(|arg| arg == "--settings")
+        .ok_or_else(|| ApiError::BadGateway("Fallback settings are missing".into()))?
+        + 1;
+    let path = spec
+        .base_args
+        .get(index)
+        .ok_or_else(|| ApiError::BadGateway("Fallback settings path is missing".into()))?;
+    let mut settings: serde_json::Value = serde_json::from_slice(&tokio::fs::read(path).await?)
+        .map_err(|_| ApiError::BadGateway("Fallback settings are invalid".into()))?;
+    settings
+        .as_object_mut()
+        .ok_or_else(|| ApiError::BadGateway("Fallback settings must be an object".into()))?
+        .remove("hooks");
+    let unrestricted = runs_unrestricted(spec);
+    let mcp_path = spec
+        .base_args
+        .windows(2)
+        .position(|args| args[0] == "--mcp-config")
+        .map(|index| index + 1);
+    let refused = || {
+        ApiError::BadGateway(
+            if legacy {
+                "Legacy fallback refused: saved MCP policy differs from the verified policy"
+            } else {
+                "Fallback refused: saved MCP configuration is invalid"
+            }
+            .into(),
+        )
+    };
+    let legacy_names = if legacy {
+        let policy = claude_mcp_policy(workspace_id).await?;
+        let names = policy.legacy_names();
+        let strict = spec
+            .base_args
+            .iter()
+            .any(|arg| arg == "--strict-mcp-config");
+        let positive_policy = match &policy {
+            ClaudeMcpPolicy::All => false,
+            ClaudeMcpPolicy::Allowlist(_) => settings.get("allowedMcpServers").is_some(),
+            ClaudeMcpPolicy::Legacy(_) => strict && mcp_path.is_some(),
+        };
+        if !positive_policy
+            || settings != policy.settings(unrestricted, unrestricted && mcp_path.is_some())
+            || strict != names.is_some()
+        {
+            return Err(refused());
+        }
+        names
+    } else {
+        None
+    };
+    if let Some(mcp_path) = mcp_path {
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&spec.base_args[mcp_path]).await?)
+                .map_err(|_| refused())?;
+        let saved = config["mcpServers"].as_object_mut().ok_or_else(refused)?;
+        let supplement = unrestricted && saved.remove(MCP_SERVER_NAME).is_some();
+        if legacy {
+            let expected = if let Some(names) = legacy_names {
+                let home = dirs::home_dir().ok_or_else(refused)?;
+                let user: serde_json::Value =
+                    serde_json::from_slice(&tokio::fs::read(home.join(".claude.json")).await?)
+                        .map_err(|_| refused())?;
+                cli_mcp_servers(Some(&user), Some(&names)).ok_or_else(refused)?
+            } else {
+                serde_json::Map::new()
+            };
+            if *saved != expected {
+                return Err(refused());
+            }
+        }
+        let removed = !unrestricted && saved.remove(MCP_SERVER_NAME).is_some();
+        if supplement {
+            let (exe, url) = mcp_server_launch().await.ok_or_else(|| {
+                ApiError::BadGateway(
+                    "Fallback refused: BetterCoding MCP endpoint is unavailable".into(),
+                )
+            })?;
+            saved.insert(
+                MCP_SERVER_NAME.into(),
+                serde_json::json!({
+                    "type": "stdio", "command": exe, "args": ["mcp"],
+                    "env": { "BC_BACKEND_URL": url },
+                }),
+            );
+        }
+        if legacy {
+            config = serde_json::json!({"mcpServers": saved});
+        }
+        if legacy || supplement || removed {
+            let path = utils::assets::asset_dir()
+                .join("cli-mcp")
+                .join(format!("{workspace_id}.{}.json", Uuid::new_v4()));
+            write_private(&path, config.to_string().as_bytes()).await?;
+            spec.base_args[mcp_path] = path.to_string_lossy().into_owned();
+        }
+    }
+    spec.base_args[index] = write_cli_hook_settings(workspace_id, Uuid::new_v4(), settings)
+        .await?
+        .to_string_lossy()
+        .into_owned();
+    Ok(())
+}
+
 /// Write the per-workspace settings file that registers the activity hooks, and
 /// return its path for `claude --settings`.
 ///
@@ -798,6 +917,25 @@ struct CliAttach {
     registration: Option<CliLaunchRegistration>,
 }
 
+pub(super) async fn claude_resume_attempt(
+    deployment: &DeploymentImpl,
+    spec: &CliLaunchSpec,
+    native_id: Option<&str>,
+    reservation: &WorkspaceSpawnReservation,
+) -> Result<Option<ClaudeResumeAttempt>, local_deployment::pty::PtyError> {
+    if !cfg!(target_os = "linux") || spec.program != "claude" || native_id.is_none() {
+        return Ok(None);
+    }
+    ClaudeResumeAttempt::new(
+        deployment.pty(),
+        spec,
+        native_id,
+        deployment.db().pool.connect_options().get_filename(),
+        Some(local_deployment::pty::claude_resume_decoder().await),
+        reservation,
+    )
+}
+
 /// Resolve a CLI attach: the session, directory and agent launch, whether this
 /// attach launches a fresh pane, and the parked prompt it carries. Shared by
 /// the terminal WebSocket and the headless launch.
@@ -808,7 +946,9 @@ async fn spawn_cli_terminal(
     requested_session_id: Option<Uuid>,
     connect_hidden: bool,
     dimensions: (u16, u16),
-) -> Result<SpawnedTerminal, ApiError> {
+    socket: Option<&mut MaybeSignedWebSocket>,
+) -> Result<(SpawnedTerminal, bool), ApiError> {
+    let background = socket.is_none();
     let _guard = super::cli_agent::cli_lifecycle_lock(workspace.id)
         .lock_owned()
         .await;
@@ -836,6 +976,7 @@ async fn spawn_cli_terminal(
             )
         })?)
     };
+    let mut helper_owns_reservation = false;
     let result = async {
         let attach = prepare_cli_attach(
             deployment,
@@ -843,9 +984,43 @@ async fn spawn_cli_terminal(
             base_dir,
             requested_session_id,
             connect_hidden,
-            reservation.is_none(),
+            reservation.as_ref(),
         )
         .await?;
+        let resume_attempt = match &attach.command {
+            PtyCommand::TmuxCli { claude_resume, .. } => claude_resume.clone(),
+            PtyCommand::Shell => None,
+        };
+        let attach_only = matches!(
+            &attach.command,
+            PtyCommand::TmuxCli {
+                attach_only: true,
+                ..
+            }
+        );
+        let (pending, claude_resume_expected) = match &attach.command {
+            PtyCommand::TmuxCli {
+                busy_wait_for_resume,
+                resume_session_id,
+                spec,
+                ..
+            } if cfg!(target_os = "linux") && spec.program == "claude" => (
+                *busy_wait_for_resume,
+                *busy_wait_for_resume || resume_session_id.is_some(),
+            ),
+            _ => (false, false),
+        };
+        if background
+            && attach_only
+            && claude_resume_expected
+            && local_deployment::cli_activity::probe_workspace_agent(workspace.id, "claude").await
+                != local_deployment::cli_activity::AgentPresence::Alive
+        {
+            return Err(ApiError::Conflict(
+                "Claude resume has not confirmed an agent in the pane. Use Restart to retry."
+                    .into(),
+            ));
+        }
         let spawned = spawn_terminal(
             deployment,
             attach.working_dir,
@@ -853,9 +1028,23 @@ async fn spawn_cli_terminal(
             attach.command,
             attach.prompt_delivery,
             attach.registration,
+            socket,
         )
-        .await
-        .map_err(ApiError::Conflict)?;
+        .await;
+        if let Some(attempt) = resume_attempt {
+            helper_owns_reservation = attempt.pty_started();
+            if !helper_owns_reservation {
+                attempt.discard_unlaunched();
+            }
+            // A refused attempt has no helper left to release the fence.
+            if matches!(
+                &spawned,
+                Err(ApiError::Pty(PtyError::ClaudeResumeBlocked(_)))
+            ) {
+                helper_owns_reservation = false;
+            }
+        }
+        let spawned = spawned?;
         if cli_tmux_available()
             && let Err(error) = deployment
                 .pty()
@@ -865,17 +1054,36 @@ async fn spawn_cli_terminal(
             let _ = deployment.pty().close_session(spawned.session_id).await;
             return Err(ApiError::Pty(error));
         }
-        Ok(spawned)
+        let launched = !attach_only;
+        if background && launched && pending {
+            let _ = deployment.pty().close_session(spawned.session_id).await;
+            return Err(ApiError::Conflict(
+                "Claude resume is waiting for the headless run".into(),
+            ));
+        }
+        Ok((spawned, launched))
     }
     .await;
-    if let Some(reservation) = reservation
-        && let Err(error) =
-            WorkspaceSpawnReservation::release(pool, workspace.id, &reservation.fence).await
-    {
-        if let Ok(spawned) = &result {
-            let _ = deployment.pty().close_session(spawned.session_id).await;
+    if let Some(reservation) = reservation.filter(|_| !helper_owns_reservation) {
+        let error = match WorkspaceSpawnReservation::release(pool, workspace.id, &reservation.fence)
+            .await
+        {
+            Err(error) => Some(error.into()),
+            Ok(false) if result.is_ok() => Some(ApiError::Conflict(
+                "CLI writer reservation expired or changed owner".into(),
+            )),
+            Ok(true) => {
+                deployment.cli_collab().wake_after_cli_reservation_release();
+                None
+            }
+            Ok(false) => None,
+        };
+        if let Some(error) = error {
+            if let Ok((spawned, _)) = &result {
+                let _ = deployment.pty().close_session(spawned.session_id).await;
+            }
+            return Err(error);
         }
-        return Err(error.into());
     }
     result
 }
@@ -886,7 +1094,7 @@ async fn prepare_cli_attach(
     base_dir: &Path,
     requested_session_id: Option<Uuid>,
     connect_hidden: bool,
-    attach_only: bool,
+    reservation: Option<&WorkspaceSpawnReservation>,
 ) -> Result<CliAttach, ApiError> {
     let mut prompt_delivery: Option<PromptDelivery> = None;
     let mut cli_launch_registration: Option<CliLaunchRegistration> = None;
@@ -939,23 +1147,14 @@ async fn prepare_cli_attach(
         .then(|| known_claude_session_id.clone())
         .flatten();
     let tmux_available = cli_tmux_available();
-    let cli_session_exists = if tmux_available {
-        cli_tmux_session_exists_checked(workspace.id).await?
-    } else {
-        false
-    };
-    if tmux_available && !attach_only && !cli_session_exists {
+    let attach_only = tmux_available
+        && (reservation.is_none() || cli_tmux_session_exists_checked(workspace.id).await?);
+    if tmux_available && !attach_only {
         let launch_session = session.as_ref().ok_or_else(|| {
             ApiError::BadRequest(
                 "CLI mode requires a BetterCoding session for this workspace".to_string(),
             )
         })?;
-        // A busy pane resumes the known ID later, so it takes the same check now.
-        if let Some(native_id) = known_claude_session_id.as_deref()
-            && resolve_cli_agent_spec(session.as_ref(), None, None, &dir).program == "claude"
-        {
-            refuse_archived_claude_resume(&dir, native_id).await?;
-        }
         if executor_active {
             remove_cli_resume_ready_file(workspace.id);
         }
@@ -969,6 +1168,7 @@ async fn prepare_cli_attach(
                 CliPaneBoundVia::CliFresh
             },
             cwd: dir.to_string_lossy().into_owned(),
+            recovering_guarded_pane: false,
         });
     }
 
@@ -1027,11 +1227,10 @@ async fn prepare_cli_attach(
     };
     // Honor the workspace's selected agent + model/effort at launch
     // (defaults to claude at Opus/max when nothing was selected).
-    let attaches_to_live_pane = (attach_only || cli_session_exists) && tmux_available;
     let (model_id, reasoning_id) = match resolve_cli_model_effort(pool, session.as_ref()).await {
         Ok(selection) => selection,
-        // `new-session -A` ignores the launch command, so the model is unused.
-        Err(e) if attaches_to_live_pane => {
+        // An attach-only client never uses the launch model.
+        Err(e) if attach_only => {
             tracing::warn!(
                 "CLI model lookup failed for workspace {}: {e}",
                 workspace.id
@@ -1040,7 +1239,7 @@ async fn prepare_cli_attach(
         }
         Err(e) => return Err(e.into()),
     };
-    let spec = if attach_only || cli_session_exists || !tmux_available {
+    let spec = if attach_only || !tmux_available {
         resolve_cli_agent_spec(session.as_ref(), model_id, reasoning_id, &dir)
     } else {
         resolve_cli_launch_spec(
@@ -1074,6 +1273,8 @@ async fn prepare_cli_attach(
         .is_some_and(|binding| {
             binding.bound_via == CliPaneBoundVia::CliFresh && binding.claude_session_id.is_none()
         });
+    let busy_claude = cfg!(target_os = "linux") && executor_active && spec.program == "claude";
+    let claude_reattach = cfg!(target_os = "linux") && attach_only && spec.program == "claude";
     if let Some((peeked, claim, clear_session_id)) = carried {
         // Match the bootstrap's resume predicate EXACTLY (it filters the
         // id through is_uuid before resuming): a non-UUID resume id is
@@ -1084,7 +1285,7 @@ async fn prepare_cli_attach(
         let resume_will_apply = resume_session_id
             .as_deref()
             .is_some_and(|id| Uuid::parse_str(id).is_ok());
-        let fresh_launch = !resume_will_apply && !cli_session_exists;
+        let fresh_launch = !resume_will_apply && !attach_only && !busy_claude;
         let routed = if fresh_launch {
             route_initial_prompt(Some(peeked.clone()), &spec.prompt_arg)
         } else {
@@ -1112,6 +1313,9 @@ async fn prepare_cli_attach(
                     clear_session_id,
                     peeked,
                     deferred: None,
+                    claude_reattach: false,
+                    require_guarded_claude: false,
+                    expected_claude_id: None,
                     program: spec.program.clone(),
                     claim,
                 });
@@ -1131,6 +1335,13 @@ async fn prepare_cli_attach(
                     clear_session_id,
                     peeked,
                     deferred: Some(prompt),
+                    claude_reattach: claude_reattach || busy_claude,
+                    require_guarded_claude: busy_claude,
+                    expected_claude_id: if busy_claude {
+                        known_claude_session_id.clone()
+                    } else {
+                        resume_session_id.clone()
+                    },
                     program: spec.program.clone(),
                     claim,
                 });
@@ -1138,12 +1349,44 @@ async fn prepare_cli_attach(
         }
     }
 
+    if attach_only
+        && !executor_active
+        && spec.program == "claude"
+        && let Some(session) = &session
+        && let Some(native_id) = &resume_session_id
+        && CliPaneBinding::find_active_for_workspace(pool, workspace.id)
+            .await?
+            .is_none()
+        && let Some(target) = locate_cli_tmux_target(workspace.id).await
+        && workspace_claude_resume(&target, Some(native_id), deployment.pty()).await
+            == Some(ClaudePaneResume::Confirmed)
+    {
+        cli_launch_registration = Some(CliLaunchRegistration {
+            workspace_id: workspace.id,
+            session_id: session.id,
+            claude_session_id: Some(native_id.clone()),
+            bound_via: CliPaneBoundVia::CliResume,
+            cwd: dir.to_string_lossy().into_owned(),
+            recovering_guarded_pane: true,
+        });
+    }
+
+    let claude_resume =
+        match reservation.filter(|_| !attach_only && cli_launch_registration.is_some()) {
+            Some(reservation) => {
+                claude_resume_attempt(deployment, &spec, resume_session_id.as_deref(), reservation)
+                    .await
+                    .map_err(|error| ApiError::from_pty_or(error, ApiError::Conflict))?
+            }
+            None => None,
+        };
     Ok(CliAttach {
         working_dir: dir,
         command: PtyCommand::TmuxCli {
             workspace_id: workspace.id,
             attach_only,
             resume_session_id,
+            claude_resume,
             busy_wait_for_resume: executor_active,
             initial_prompt: baked_prompt,
             deferred_prompt_pending,
@@ -1220,26 +1463,33 @@ async fn terminal_ws(
     Ok(ws.on_upgrade(move |mut socket| async move {
         let spawned = match shell_dir {
             Some(dir) => {
-                spawn_terminal(&deployment, dir, dimensions, PtyCommand::Shell, None, None)
-                    .await
-                    .map_err(ApiError::Conflict)
-            }
-            None => {
-                spawn_cli_terminal(
+                spawn_terminal(
                     &deployment,
-                    &attempt,
-                    &base_dir,
-                    query.session_id,
-                    query.hidden,
+                    dir,
                     dimensions,
+                    PtyCommand::Shell,
+                    None,
+                    None,
+                    None,
                 )
                 .await
             }
+            None => spawn_cli_terminal(
+                &deployment,
+                &attempt,
+                &base_dir,
+                query.session_id,
+                query.hidden,
+                dimensions,
+                Some(&mut socket),
+            )
+            .await
+            .map(|(spawned, _)| spawned),
         };
         match spawned {
             Ok(spawned) => handle_terminal_ws(socket, deployment, spawned).await,
             Err(error) => {
-                let _ = send_error(&mut socket, &error.to_string()).await;
+                let _ = send_error(&mut socket, &error).await;
             }
         }
     }))
@@ -1261,6 +1511,11 @@ struct PromptDelivery {
     /// Prompt to paste once the agent owns the pane (`None` = baked into the
     /// launch's temp-file transport instead).
     deferred: Option<String>,
+    /// Check the guarded resume state before delivering to an existing pane.
+    claude_reattach: bool,
+    /// A busy attach may only deliver to the confirmed resume target.
+    require_guarded_claude: bool,
+    expected_claude_id: Option<String>,
     /// The agent binary this launch runs — delivery is only ever confirmed
     /// against THIS process owning the pane, so a fallback shell (or anything
     /// the user runs inside it) can never satisfy the gate.
@@ -1276,6 +1531,7 @@ struct CliLaunchRegistration {
     claude_session_id: Option<String>,
     bound_via: CliPaneBoundVia,
     cwd: String,
+    recovering_guarded_pane: bool,
 }
 
 /// A spawned terminal: its PTY session and output stream.
@@ -1283,11 +1539,19 @@ struct SpawnedTerminal {
     session_id: Uuid,
     output_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     tripwire_session: String,
+    cleanup: TerminalCleanup,
+}
+
+struct TerminalCleanup(local_deployment::pty::PtyService, Uuid);
+
+impl Drop for TerminalCleanup {
+    fn drop(&mut self) {
+        let _ = self.0.close_session_now(self.1);
+    }
 }
 
 /// Spawn the PTY for an attach, register a fresh CLI launch, and start
-/// delivering the parked prompt it carries. `Err` is the message for the
-/// client; nothing is left behind on that path.
+/// delivering the parked prompt it carries. Errors close the local PTY client.
 async fn spawn_terminal(
     deployment: &DeploymentImpl,
     working_dir: PathBuf,
@@ -1295,14 +1559,24 @@ async fn spawn_terminal(
     command: PtyCommand,
     prompt_delivery: Option<PromptDelivery>,
     cli_launch_registration: Option<CliLaunchRegistration>,
-) -> Result<SpawnedTerminal, String> {
+    socket: Option<&mut MaybeSignedWebSocket>,
+) -> Result<SpawnedTerminal, ApiError> {
     let (cols, rows) = dimensions;
     // FIX 4 tripwire label: the pty session name, captured before `command` is
     // moved into `create_session`. For CLI mode this is the `bc_<uuid>` name,
     // so the bytes line up with tmux logs.
-    let tripwire_session = match &command {
-        PtyCommand::TmuxCli { workspace_id, .. } => cli_tmux_session_name(*workspace_id),
-        PtyCommand::Shell => "shell".to_string(),
+    let (tripwire_session, resume) = match &command {
+        PtyCommand::TmuxCli {
+            workspace_id,
+            claude_resume,
+            ..
+        } => (
+            cli_tmux_session_name(*workspace_id),
+            claude_resume
+                .clone()
+                .map(|attempt| (*workspace_id, attempt)),
+        ),
+        PtyCommand::Shell => ("shell".to_string(), None),
     };
 
     let (session_id, output_rx) = match deployment
@@ -1312,16 +1586,61 @@ async fn spawn_terminal(
     {
         Ok(result) => result,
         Err(e) => {
-            tracing::error!("Failed to create PTY session: {}", e);
+            if matches!(
+                e,
+                PtyError::ClaudeResumeBlocked(_) | PtyError::ClaudeResumeBusy(_)
+            ) {
+                tracing::info!("Claude resume did not start the PTY session: {e}");
+            } else {
+                tracing::error!("Failed to create PTY session: {e}");
+            }
+            let error = ApiError::from_pty_or(e, ApiError::Conflict);
             // A prompt file staged before the spawn failure must not outlive
             // it (the DB copy stays parked for the next attach; the claim is
             // released on return).
             if let Some(delivery) = &prompt_delivery {
                 remove_cli_prompt_file(delivery.workspace_id);
             }
-            return Err(e.to_string());
+            return Err(error);
         }
     };
+
+    let cleanup = TerminalCleanup(deployment.pty().clone(), session_id);
+    let mut pending_frames = RestoreWaitFrames::default();
+    let confirmed_pane = if let Some((workspace_id, attempt)) = &resume {
+        let wait = attempt.wait(*workspace_id, None);
+        let result = if let Some(socket) = socket {
+            use futures_util::StreamExt;
+            // Only this wait can end on disconnect: the helper owns the fence.
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut wait => break result,
+                    frame = socket.next() => match frame {
+                        None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {
+                            return Err(ApiError::Pty(PtyError::ClaudeResumeBusy(
+                                "Claude resume pending: the terminal disconnected".into(),
+                            )));
+                        }
+                        Some(Ok(Message::Text(text))) => pending_frames.record(text.as_str()),
+                        _ => {},
+                    },
+                }
+            }
+        } else {
+            wait.await
+        };
+        Some(result.map_err(|error| ApiError::from_pty_or(error, ApiError::Conflict))?)
+    } else {
+        None
+    };
+    if let Some((cols, rows)) = pending_frames.size {
+        let _ = deployment.pty().resize(session_id, cols, rows).await;
+    }
+    if let Some(visible) = pending_frames.visible {
+        deployment.pty().set_cli_presence(session_id, visible);
+    }
 
     if let Some(registration) = cli_launch_registration {
         let registered = match wait_for_cli_session(registration.workspace_id).await {
@@ -1332,16 +1651,18 @@ async fn spawn_terminal(
             Err(error) => Err(ApiError::Pty(error)),
         };
         if let Err(error) = registered {
-            kill_cli_tmux_session(
-                registration.workspace_id,
-                "spawn_terminal:registration_failed",
-            )
-            .await;
+            if resume.is_none() && !registration.recovering_guarded_pane {
+                kill_cli_tmux_session(
+                    registration.workspace_id,
+                    "spawn_terminal:registration_failed",
+                )
+                .await;
+            }
             if let Some(delivery) = &prompt_delivery {
                 remove_cli_prompt_file(delivery.workspace_id);
             }
             let _ = deployment.pty().close_session(session_id).await;
-            return Err(error.to_string());
+            return Err(ApiError::Conflict(error.to_string()));
         }
     }
 
@@ -1352,13 +1673,26 @@ async fn spawn_terminal(
             // the pane's output starts streaming immediately — the confirmation
             // polls below would otherwise hold the whole terminal blank.
             let pool = deployment.db().pool.clone();
+            let pty = deployment.pty().clone();
             tokio::spawn(async move {
                 // Hold the exclusive delivery claim for the whole
                 // confirm-then-clear window.
                 let _claim = delivery.claim;
                 let delivered = match &delivery.deferred {
                     Some(text) => {
-                        deliver_deferred_prompt(workspace_id, text, &delivery.program).await
+                        let reattach = delivery.claude_reattach.then_some((
+                            &pty,
+                            delivery.expected_claude_id.as_deref(),
+                            delivery.require_guarded_claude,
+                        ));
+                        deliver_deferred_prompt(
+                            workspace_id,
+                            text,
+                            &delivery.program,
+                            reattach,
+                            confirmed_pane.as_ref().map(|pane| (pane, &pty)),
+                        )
+                        .await
                     }
                     None => confirm_baked_prompt_consumed(workspace_id, &delivery.program).await,
                 };
@@ -1414,7 +1748,7 @@ async fn spawn_terminal(
             // entry — one per failed attach — that the normal exit path below
             // would have reaped via close_session.
             let _ = deployment.pty().close_session(session_id).await;
-            return Err(CLI_PROMPT_PARKED_NOTICE.to_string());
+            return Err(ApiError::Conflict(CLI_PROMPT_PARKED_NOTICE.to_string()));
         }
     }
 
@@ -1422,6 +1756,7 @@ async fn spawn_terminal(
         session_id,
         output_rx,
         tripwire_session,
+        cleanup,
     })
 }
 
@@ -1434,6 +1769,7 @@ async fn handle_terminal_ws(
         session_id,
         output_rx,
         tripwire_session,
+        cleanup: _cleanup,
     } = spawned;
 
     // FIX 4 input tripwire — bounds and rationale live on `AttachInputTripwire`.
@@ -1718,10 +2054,56 @@ async fn confirm_baked_prompt_consumed(workspace_id: Uuid, program: &str) -> boo
 /// unready pane leaves the prompt parked for the next attach's retry. The tmux
 /// target is located once before polling and reused through the post-paste ack,
 /// so a mid-delivery home flip cannot redirect any step to the other session.
-async fn deliver_deferred_prompt(workspace_id: Uuid, text: &str, program: &str) -> bool {
+async fn deliver_deferred_prompt(
+    workspace_id: Uuid,
+    text: &str,
+    program: &str,
+    reattach: Option<(&local_deployment::pty::PtyService, Option<&str>, bool)>,
+    confirmed: Option<(&ConfirmedClaudePane, &local_deployment::pty::PtyService)>,
+) -> bool {
     let Some(target) = locate_cli_tmux_target(workspace_id).await else {
         return false;
     };
+    let observed;
+    let guarded = if confirmed.is_some() {
+        confirmed
+    } else if let Some((pty, native_id, required)) = reattach {
+        match workspace_claude_resume(&target, native_id, pty).await {
+            Some(ClaudePaneResume::Unguarded) if !required => None,
+            Some(ClaudePaneResume::Confirmed) => {
+                let Some(native_id) = native_id else {
+                    return false;
+                };
+                observed = selected_confirmed_claude_pane(&target, native_id, pty).await;
+                let Some(pane) = &observed else {
+                    return false;
+                };
+                Some((pane, pty))
+            }
+            Some(
+                ClaudePaneResume::Unguarded
+                | ClaudePaneResume::Pending
+                | ClaudePaneResume::EarlierBuild,
+            )
+            | None => return false,
+        }
+    } else {
+        None
+    };
+    if let Some((pane, pty)) = guarded {
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        let _guard = super::cli_agent::cli_lifecycle_lock(workspace_id)
+            .lock_owned()
+            .await;
+        if !send_cli_keys_to_confirmed_claude(&target, pane, pty, text)
+            .await
+            .delivered()
+        {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        return confirmed_claude_still_in_pane(&target, pane, pty).await;
+    }
     let mut stable = 0u32;
     for _ in 0..60 {
         match cli_pane_agent_running_at(&target, program).await {
@@ -1735,6 +2117,20 @@ async fn deliver_deferred_prompt(workspace_id: Uuid, text: &str, program: &str) 
                         stable = 0;
                         continue;
                     }
+                    // A Restart can replace a fresh pane during the readiness wait.
+                    let _guard = if let Some((pty, native_id, _)) = reattach {
+                        let guard = super::cli_agent::cli_lifecycle_lock(workspace_id)
+                            .lock_owned()
+                            .await;
+                        if workspace_claude_resume(&target, native_id, pty).await
+                            != Some(ClaudePaneResume::Unguarded)
+                        {
+                            return false;
+                        }
+                        Some(guard)
+                    } else {
+                        None
+                    };
                     // Re-probed under the send lock: a send queued behind
                     // another must not paste into a shell the agent left.
                     if !send_cli_keys_to_live_agent(&target, &[program], text)
@@ -1846,9 +2242,12 @@ fn hex_dump(bytes: &[u8]) -> String {
     out
 }
 
-async fn send_error(socket: &mut MaybeSignedWebSocket, message: &str) -> anyhow::Result<()> {
+async fn send_error(socket: &mut MaybeSignedWebSocket, error: &ApiError) -> anyhow::Result<()> {
     let msg = TerminalMessage::Error {
-        message: message.to_string(),
+        message: error.to_string(),
+        error_data: error
+            .claude_resume_type()
+            .map(|kind| serde_json::json!({ "type": kind })),
     };
     let json = serde_json::to_string(&msg).unwrap_or_default();
     send_terminal_message(socket, Message::Text(json.into())).await?;
@@ -1959,21 +2358,20 @@ async fn launch_cli_agent(
         .await?
         .ok_or_else(|| ApiError::BadRequest("Workspace not found".to_string()))?;
     let base_dir = workspace_dir(&workspace)?;
-    let already_up = cli_tmux_session_exists_checked(workspace_id).await?;
-
-    let spawned = spawn_cli_terminal(
+    let (spawned, launched) = spawn_cli_terminal(
         &deployment,
         &workspace,
         &base_dir,
         None,
         false,
         (HEADLESS_COLS, HEADLESS_ROWS),
+        None,
     )
     .await?;
     let _ = deployment.pty().close_session(spawned.session_id).await;
 
     Ok(Json(ApiResponse::success(LaunchCliAgentResponse {
-        launched: !already_up,
+        launched,
     })))
 }
 

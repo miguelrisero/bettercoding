@@ -29,8 +29,18 @@ pub enum BetterCodingError {
     Other(#[from] AnyhowError),
 }
 
+fn main() -> Result<(), BetterCodingError> {
+    DeploymentImpl::dispatch_claude_resume(|| {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::io::stderr)
+            .init();
+    });
+    run_server()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), BetterCodingError> {
+async fn run_server() -> Result<(), BetterCodingError> {
     // `<server> mcp [--mode ...]` serves the BetterCoding MCP over stdio. CLI
     // agents are launched with this, so they never depend on a separately
     // installed MCP binary.

@@ -43,19 +43,29 @@ Repeated confirmation returns the same timestamp.
 
 The server preserves transcripts.
 The server records the recovery operation and successor binding before replacing the pane process.
-A successor exit or expired deadline triggers `--resume` with the recorded fallback UUID.
-Startup reconciliation reads unfinished operations from SQLite.
-An interrupted launch triggers fallback recovery.
-A newer binding makes an older operation fail while preserving the current pane.
-The receipt reports fallback launch failures through `phase=failed` and `failure`.
-A rollback for a Claude predecessor with an archive or recovery record writes the reason to `failure` and starts no fallback.
-Fallback initialization requires a matching native `SessionStart` hook and a live process.
-Recovery retains its unfinished phase while it waits for that receipt.
-An exit before the initialization receipt makes recovery fail.
-The requested `confirm_deadline_secs` also bounds fallback initialization, counted from the persisted fallback launch time.
-An expired initialization deadline records failure and preserves the live process and operation journal.
-Recovery requires the matching native UUID, launch capability, PID and process start identity.
-The monitor commits `rolled_back` after initialization succeeds.
+A successor exit or expired confirmation deadline triggers fallback recovery.
+Before the fallback launch, the server renews the workspace writer reservation.
+If the reservation expired, the server acquires a new one and checks again for a headless writer.
+If another writer holds the workspace, the operation records a named failure.
+The journal records the predecessor UUID, working directory, Claude flags, settings path, and MCP policy arguments.
+The Claude resume helper restores the transcript and holds the conversation lock while Claude runs.
+After restore, the helper requests a launch permit through a private Unix socket for that attempt.
+The server grants one permit to the current attempt and binding.
+When the restore deadline expires, the server closes the socket and the helper refuses the launch.
+The native readiness window starts when the server grants the permit.
+The server checks the helper and Claude in the exact pane.
+If the launch check expires, the helper stops and reaps the processes from its attempt.
+Fallback initialization requires a `SessionStart` receipt with the matching native UUID, capability, PID, and process start identity.
+The requested `confirm_deadline_secs` bounds that receipt from the permit time.
+The monitor records `rolled_back` after initialization succeeds.
+A late or missing receipt records a failure and preserves a verified running fallback.
+Startup reconciliation preserves a fallback with exact process evidence.
+A live fallback that tmux shows outside the exact pane records a failure and keeps the process running.
+The server fences a lost permit before it issues another.
+A newer binding makes the older operation fail and preserves the current pane.
+The server reads a legacy fallback command as data and builds guarded arguments when it can verify the full launch policy.
+An unverifiable legacy policy records a named failure.
+The receipt reports recovery failures through `phase=failed` and `failure`.
 
 ## Local identity boundary
 

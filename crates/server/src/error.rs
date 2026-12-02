@@ -101,6 +101,27 @@ pub enum ApiError {
     WebRtc(#[from] WebRtcError),
 }
 
+impl ApiError {
+    /// Keep a guarded Claude resume refusal typed; wrap any other PTY failure with `other`.
+    pub fn from_pty_or(error: PtyError, other: fn(String) -> ApiError) -> ApiError {
+        match error {
+            PtyError::ClaudeResumeBlocked(_) | PtyError::ClaudeResumeBusy(_) => {
+                ApiError::Pty(error)
+            }
+            error => other(error.to_string()),
+        }
+    }
+
+    /// The `error_data.type` of a typed Claude resume refusal.
+    pub fn claude_resume_type(&self) -> Option<&'static str> {
+        match self {
+            ApiError::Pty(PtyError::ClaudeResumeBlocked(_)) => Some("ClaudeTranscriptRestore"),
+            ApiError::Pty(PtyError::ClaudeResumeBusy(_)) => Some("ClaudeTranscriptBusy"),
+            _ => None,
+        }
+    }
+}
+
 impl From<&'static str> for ApiError {
     fn from(msg: &'static str) -> Self {
         ApiError::BadRequest(msg.to_string())
@@ -510,11 +531,13 @@ impl IntoResponse for ApiError {
             },
             ApiError::QueuedMessage(_) => ErrorInfo::internal("QueuedMessageError"),
             ApiError::CliCollab(CliCollabError::ClaudeTranscriptRestore(_))
+            | ApiError::Pty(PtyError::ClaudeResumeBlocked(_))
             | ApiError::Executor(ExecutorError::ClaudeTranscriptRestore(_))
             | ApiError::Container(ContainerError::ExecutorError(
                 ExecutorError::ClaudeTranscriptRestore(_),
             )) => ErrorInfo::conflict("ClaudeTranscriptRestore", self.to_string()),
             ApiError::Executor(ExecutorError::ClaudeTranscriptBusy(_))
+            | ApiError::Pty(PtyError::ClaudeResumeBusy(_))
             | ApiError::Container(ContainerError::ExecutorError(
                 ExecutorError::ClaudeTranscriptBusy(_),
             )) => ErrorInfo::conflict("ClaudeTranscriptBusy", self.to_string()),
@@ -616,6 +639,11 @@ impl IntoResponse for ApiError {
             info.error_type,
             "ClaudeTranscriptRestore" | "ClaudeTranscriptBusy"
         ) {
+            tracing::info!(
+                error_type = info.error_type,
+                %message,
+                "Claude transcript restore did not start"
+            );
             let mut response = serde_json::json!(ApiResponse::<()>::error(&message));
             response["error_data"] = serde_json::json!({ "type": info.error_type });
             return (info.status, Json(response)).into_response();
@@ -769,6 +797,41 @@ mod tests {
                 (StatusCode::CONFLICT, "ClaudeTranscriptBusy".into())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pane_resume_refusals_are_typed_conflicts() {
+        let blocked = "Claude resume blocked: fixture. Use Restart to retry.";
+        let pending = "Claude resume pending: the launch has yet to confirm.";
+        for (error, kind, message) in [
+            (
+                PtyError::ClaudeResumeBlocked(blocked.into()),
+                "ClaudeTranscriptRestore",
+                blocked,
+            ),
+            (
+                PtyError::ClaudeResumeBusy(pending.into()),
+                "ClaudeTranscriptBusy",
+                pending,
+            ),
+        ] {
+            let error = ApiError::from_pty_or(error, ApiError::BadGateway);
+            assert_eq!(error.claude_resume_type(), Some(kind));
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error_data"]["type"], kind);
+            assert_eq!(body["message"], message);
+        }
+        let other = ApiError::from_pty_or(
+            PtyError::CreateFailed("tmux is not available".into()),
+            ApiError::BadGateway,
+        );
+        assert_eq!(other.claude_resume_type(), None);
+        assert_eq!(other.into_response().status(), StatusCode::BAD_GATEWAY);
     }
 
     #[test]
