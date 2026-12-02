@@ -1,6 +1,7 @@
 //! Workspace Files API: browse/download/zip/upload files in a workspace worktree.
 //!
-//! Local-only (a `reject_relay_requests` guard blocks relay/host-proxied access).
+//! Local-only: the `guard_relay_requests` guard blocks relay-tunnel requests and
+//! marks requests that arrive through the WebRTC host relay.
 //! All filesystem access goes through [`super::file_policy`] so path-safety, the
 //! `.git`/`node_modules` denylist, secret file names (see `is_refused` in
 //! `crates/utils/src/path.rs`), and size caps live in one place.
@@ -8,7 +9,9 @@
 //! The viewer reads (list, preview, download, zip) open every name inside the
 //! worktree root, including dot files, gitignored paths, `.git`, `node_modules`
 //! and secret file names; the zip skips `.git` and `node_modules` folders for
-//! size. Upload, inputs, input images and share links keep refusing secret
+//! size. Viewer reads through the WebRTC host relay keep the refusing rules:
+//! refused names give 403, and the list and zip skip dot files and refused
+//! names. Upload, inputs, input images and share links keep refusing secret
 //! names and the denied folders.
 
 use std::{
@@ -158,6 +161,21 @@ async fn canonical_workspace(
     Ok((base, canonical_base, filesystem_lock))
 }
 
+/// Set by [`guard_relay_requests`] on every Files request: true when the
+/// request arrived through the WebRTC host relay.
+#[derive(Clone, Copy, Debug)]
+struct HostRelayed(bool);
+
+/// Resolve a viewer read: host-relay requests keep the refusing resolver.
+#[allow(clippy::result_large_err)]
+fn resolve_read_path(base: &Path, relative: &str, relayed: bool) -> Result<PathBuf, ApiError> {
+    if relayed {
+        file_policy::resolve_existing_path(base, relative)
+    } else {
+        file_policy::resolve_viewer_path(base, relative)
+    }
+}
+
 /// Render `full` as a worktree-relative, forward-slash path. Fails closed if
 /// `full` is not under `base` rather than leaking an absolute server path.
 #[allow(clippy::result_large_err)]
@@ -175,13 +193,14 @@ fn relative_to(base: &Path, full: &Path) -> Result<String, ApiError> {
 
 pub async fn list_files(
     Extension(workspace): Extension<Workspace>,
+    Extension(HostRelayed(relayed)): Extension<HostRelayed>,
     State(deployment): State<DeploymentImpl>,
     Query(query): Query<PathQuery>,
 ) -> Result<ResponseJson<ApiResponse<WorkspaceDirListing>>, ApiError> {
     let (base, canonical_base, filesystem_lock) =
         canonical_workspace(&deployment, &workspace).await?;
     let _read_guard = filesystem_lock.read_owned().await;
-    let listing = list_dir(&base, &canonical_base, &query.path).await?;
+    let listing = list_dir(&base, &canonical_base, &query.path, relayed).await?;
     Ok(ResponseJson(ApiResponse::success(listing)))
 }
 
@@ -189,12 +208,14 @@ async fn list_dir(
     base: &Path,
     canonical_base: &Path,
     relative: &str,
+    relayed: bool,
 ) -> Result<WorkspaceDirListing, ApiError> {
-    let dir = file_policy::resolve_viewer_path(base, relative)?;
+    let dir = resolve_read_path(base, relative, relayed)?;
     if !dir.is_dir() {
         return Err(ApiError::BadRequest("Path is not a directory".to_string()));
     }
     let dir_path = relative_to(canonical_base, &dir)?;
+    let parent = dir_path.rsplit('/').next();
 
     let mut entries = Vec::new();
     let mut truncated = false;
@@ -204,6 +225,9 @@ async fn list_dir(
 
     while let Some(entry) = read_dir.next_entry().await? {
         let name = entry.file_name().to_string_lossy().to_string();
+        if relayed && (file_policy::is_hidden(&name) || file_policy::is_refused(parent, &name)) {
+            continue;
+        }
         if entries.len() >= MAX_LIST_ENTRIES {
             truncated = true;
             break;
@@ -262,21 +286,23 @@ fn percent_encode(value: &str) -> String {
 
 pub async fn download_file(
     Extension(workspace): Extension<Workspace>,
+    Extension(HostRelayed(relayed)): Extension<HostRelayed>,
     State(deployment): State<DeploymentImpl>,
     Query(query): Query<PathQuery>,
 ) -> Result<Response, ApiError> {
     let (base, _canonical_base, filesystem_lock) =
         canonical_workspace(&deployment, &workspace).await?;
     let read_guard = filesystem_lock.read_owned().await;
-    download_response(&base, &query.path, read_guard).await
+    download_response(&base, &query.path, read_guard, relayed).await
 }
 
 async fn download_response(
     base: &Path,
     relative: &str,
     read_guard: OwnedRwLockReadGuard<()>,
+    relayed: bool,
 ) -> Result<Response, ApiError> {
-    let path = file_policy::resolve_viewer_path(base, relative)?;
+    let path = resolve_read_path(base, relative, relayed)?;
     // Open once, then read metadata from the handle so the streamed bytes and
     // the Content-Length come from the same inode (no reopen/swap race).
     let file = tokio::fs::File::open(&path)
@@ -324,8 +350,9 @@ async fn serve_preview(
     relative: &str,
     workspace_id: Uuid,
     mut request: Request,
+    relayed: bool,
 ) -> Result<Response, ApiError> {
-    let path = file_policy::resolve_viewer_path(base, relative)?;
+    let path = resolve_read_path(base, relative, relayed)?;
     let Some(meta) = std::fs::metadata(&path).ok().filter(|meta| meta.is_file()) else {
         return Err(ApiError::File(FileError::NotFound));
     };
@@ -377,13 +404,14 @@ async fn serve_preview(
 
 pub async fn preview_file(
     Extension(workspace): Extension<Workspace>,
+    Extension(HostRelayed(relayed)): Extension<HostRelayed>,
     State(deployment): State<DeploymentImpl>,
     RoutePath((_id, path)): RoutePath<(Uuid, String)>,
     request: Request,
 ) -> Result<Response, ApiError> {
     let (base, _, filesystem_lock) = canonical_workspace(&deployment, &workspace).await?;
     let _read_guard = filesystem_lock.read_owned().await;
-    serve_preview(&base, &path, workspace.id, request).await
+    serve_preview(&base, &path, workspace.id, request, relayed).await
 }
 
 // --- GET /input-image/{*path} ---
@@ -572,10 +600,11 @@ fn zip_entry_name(root: &Path, path: &Path) -> Result<String, ApiError> {
 
 /// Build a bounded zip of `root` into an anonymous temp file (auto-deleted when the
 /// returned handle drops). Includes dot files and secret names; skips `.git` and
-/// `node_modules` folders below the root (size) and symlinks. Fails loud when any
-/// cap is exceeded rather than emitting a silent partial archive.
+/// `node_modules` folders below the root (size) and symlinks. A `relayed` zip
+/// skips every refused and hidden name. Fails loud when any cap is exceeded
+/// rather than emitting a silent partial archive.
 #[allow(clippy::result_large_err)]
-fn build_zip(root: &Path) -> Result<std::fs::File, ApiError> {
+fn build_zip(root: &Path, relayed: bool) -> Result<std::fs::File, ApiError> {
     let tmp = tempfile::tempfile()?;
     let mut zip = zip::ZipWriter::new(tmp);
     let options = zip::write::SimpleFileOptions::default()
@@ -589,8 +618,19 @@ fn build_zip(root: &Path) -> Result<std::fs::File, ApiError> {
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            // Never skip the chosen root itself.
-            e.depth() == 0 || !file_policy::is_denied_component(&e.file_name().to_string_lossy())
+            if e.depth() == 0 {
+                return true; // never skip the chosen root itself
+            }
+            let name = e.file_name().to_string_lossy();
+            if !relayed {
+                return !file_policy::is_denied_component(&name);
+            }
+            let parent = e
+                .path()
+                .parent()
+                .and_then(Path::file_name)
+                .map(|parent| parent.to_string_lossy());
+            !(file_policy::is_refused(parent.as_deref(), &name) || file_policy::is_hidden(&name))
         });
 
     for entry in walker {
@@ -638,13 +678,14 @@ fn build_zip(root: &Path) -> Result<std::fs::File, ApiError> {
 
 pub async fn download_zip(
     Extension(workspace): Extension<Workspace>,
+    Extension(HostRelayed(relayed)): Extension<HostRelayed>,
     State(deployment): State<DeploymentImpl>,
     Query(query): Query<PathQuery>,
 ) -> Result<Response, ApiError> {
     let (base, _canonical_base, filesystem_lock) =
         canonical_workspace(&deployment, &workspace).await?;
     let read_guard = filesystem_lock.read_owned().await;
-    let root = file_policy::resolve_viewer_path(&base, &query.path)?;
+    let root = resolve_read_path(&base, &query.path, relayed)?;
     if !root.is_dir() {
         return Err(ApiError::BadRequest(
             "Zip target is not a directory".to_string(),
@@ -656,10 +697,11 @@ pub async fn download_zip(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "workspace".to_string());
 
-    let (std_file, read_guard) =
-        tokio::task::spawn_blocking(move || build_zip(&root).map(|file| (file, read_guard)))
-            .await
-            .map_err(zip_io_error)??;
+    let (std_file, read_guard) = tokio::task::spawn_blocking(move || {
+        build_zip(&root, relayed).map(|file| (file, read_guard))
+    })
+    .await
+    .map_err(zip_io_error)??;
     let file = tokio::fs::File::from_std(std_file);
     let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     let body = guarded_file_body(file, read_guard);
@@ -997,8 +1039,10 @@ async fn upload_response(
 
 // --- local-only guard ---
 
-/// Reject relay/host-proxied requests so the Files API is local-direct only.
-async fn reject_relay_requests(request: Request, next: Next) -> Result<Response, ApiError> {
+/// Reject relay-tunnel requests so the Files API is local-direct only, and
+/// record whether the request came through the WebRTC host relay. The peer
+/// sets that marker itself and drops any client copy.
+async fn guard_relay_requests(mut request: Request, next: Next) -> Result<Response, ApiError> {
     let is_relay = request
         .headers()
         .get(relay_client::RELAY_HEADER)
@@ -1009,6 +1053,10 @@ async fn reject_relay_requests(request: Request, next: Next) -> Result<Response,
             "The Files browser is only available on local deployments".to_string(),
         ));
     }
+    let relayed = request
+        .headers()
+        .contains_key(relay_webrtc::WEBRTC_RELAY_HEADER);
+    request.extensions_mut().insert(HostRelayed(relayed));
     Ok(next.run(request).await.into_response())
 }
 
@@ -1032,7 +1080,7 @@ pub fn router(deployment: &DeploymentImpl) -> Router<DeploymentImpl> {
             deployment.clone(),
             load_workspace_middleware,
         ))
-        .layer(from_fn(reject_relay_requests))
+        .layer(from_fn(guard_relay_requests))
 }
 
 #[cfg(test)]
@@ -1053,7 +1101,7 @@ mod tests {
             get(
                 move |RoutePath((id, path)): RoutePath<(Uuid, String)>, request: Request| {
                     let base = base.clone();
-                    async move { serve_preview(&base, &path, id, request).await }
+                    async move { serve_preview(&base, &path, id, request, false).await }
                 },
             ),
         );
@@ -1317,7 +1365,7 @@ mod tests {
                 "/list",
                 get(
                     |State(base): State<PathBuf>, Query(query): Query<PathQuery>| async move {
-                        let listing = list_dir(&base, &base, &query.path).await?;
+                        let listing = list_dir(&base, &base, &query.path, false).await?;
                         Ok::<_, ApiError>(ResponseJson(
                             ApiResponse::<WorkspaceDirListing>::success(listing),
                         ))
@@ -1329,7 +1377,7 @@ mod tests {
                 get(
                     |State(base): State<PathBuf>, Query(query): Query<PathQuery>| async move {
                         let guard = Arc::new(RwLock::new(())).read_owned().await;
-                        download_response(&base, &query.path, guard).await
+                        download_response(&base, &query.path, guard, false).await
                     },
                 ),
             )
@@ -1456,6 +1504,59 @@ mod tests {
             response.headers()[header::CONTENT_DISPOSITION],
             "inline; filename*=UTF-8''.env"
         );
+    }
+
+    #[tokio::test]
+    async fn host_relay_requests_keep_refusals() {
+        let (_tempdir, base) = secret_workspace();
+        let preview_base = base.clone();
+        let app =
+            Router::new()
+                .route(
+                    "/preview/{*path}",
+                    get(
+                        move |Extension(HostRelayed(relayed)): Extension<HostRelayed>,
+                              RoutePath(path): RoutePath<String>,
+                              request: Request| {
+                            let base = preview_base.clone();
+                            async move {
+                                serve_preview(&base, &path, Uuid::nil(), request, relayed).await
+                            }
+                        },
+                    ),
+                )
+                .layer(from_fn(guard_relay_requests));
+        let marker = relay_webrtc::WEBRTC_RELAY_HEADER;
+        for (path, header, status) in [
+            (".env", None, StatusCode::OK),
+            (".env", Some(marker), StatusCode::FORBIDDEN),
+            ("readme.md", Some(marker), StatusCode::OK),
+            (
+                "readme.md",
+                Some(relay_client::RELAY_HEADER),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let mut request = Request::builder().uri(format!("/preview/{path}"));
+            if let Some(header) = header {
+                request = request.header(header, "1");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path} {header:?}");
+        }
+        let listing = list_dir(&base, &base, "", true).await.unwrap();
+        let listed: Vec<_> = listing.entries.iter().map(|entry| &entry.name).collect();
+        assert_eq!(listed, ["config", "readme.md"]);
+        let mut archive = zip::ZipArchive::new(build_zip(&base, true).unwrap()).unwrap();
+        let mut zipped: Vec<_> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        zipped.sort();
+        assert_eq!(zipped, ["config/app.toml", "readme.md"]);
     }
 
     #[tokio::test]
@@ -2055,7 +2156,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("keep.txt"), root.join("link.txt")).unwrap();
 
         let zip_names = |root: &Path| -> std::collections::BTreeSet<String> {
-            let file = build_zip(root).unwrap();
+            let file = build_zip(root, false).unwrap();
             let mut archive = zip::ZipArchive::new(file).unwrap();
             (0..archive.len())
                 .map(|i| archive.by_index(i).unwrap().name().to_string())
