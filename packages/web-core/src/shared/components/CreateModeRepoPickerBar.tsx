@@ -56,15 +56,15 @@ type PendingAction = 'choose' | 'browse' | 'create' | 'branch' | null;
 
 const inlineControlButtonClassName =
   'inline-flex items-center gap-half rounded-sm px-half py-half text-sm text-normal ' +
-  'hover:text-high disabled:cursor-not-allowed disabled:opacity-50';
+  'hover:text-high disabled:cursor-not-allowed disabled:opacity-50 touch-target';
 
 const recentInlineControlButtonClassName =
   'inline-flex items-center gap-half rounded-sm px-half py-half text-sm ' +
-  'disabled:cursor-not-allowed disabled:opacity-50';
+  'disabled:cursor-not-allowed disabled:opacity-50 touch-target';
 
 const repoRowButtonClassName =
   'inline-flex items-center gap-half text-sm text-low hover:text-high ' +
-  'disabled:cursor-not-allowed disabled:opacity-50';
+  'disabled:cursor-not-allowed disabled:opacity-50 touch-target';
 
 interface CreateModeRepoPickerBarProps {
   onContinueToPrompt: () => void;

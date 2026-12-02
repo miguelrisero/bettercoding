@@ -169,7 +169,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
             type="button"
             onClick={() => navigateTo('')}
             className={cn(
-              'flex items-center hover:text-normal',
+              'flex items-center hover:text-normal touch-target',
               path === '' && 'text-normal'
             )}
             title="Workspace root"
@@ -183,7 +183,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
                 type="button"
                 onClick={() => navigateTo(crumbTargetPath(index))}
                 className={cn(
-                  'truncate hover:text-normal',
+                  'truncate hover:text-normal touch-target',
                   index === crumbs.length - 1 && 'text-normal'
                 )}
                 title={crumb}
@@ -195,7 +195,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
           <button
             type="button"
             onClick={() => refetch()}
-            className="ml-auto shrink-0 hover:text-normal"
+            className="ml-auto shrink-0 hover:text-normal touch-target"
             title="Refresh"
           >
             <ArrowClockwiseIcon
@@ -212,7 +212,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
               type="button"
               onClick={() => setUploadTarget('drop')}
               className={cn(
-                'px-base py-half',
+                'px-base py-half touch-target',
                 uploadTarget === 'drop'
                   ? 'bg-panel text-normal'
                   : 'text-low hover:text-normal'
@@ -225,7 +225,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
               type="button"
               onClick={() => setUploadTarget('current')}
               className={cn(
-                'px-base py-half border-l',
+                'px-base py-half border-l touch-target',
                 uploadTarget === 'current'
                   ? 'bg-panel text-normal'
                   : 'text-low hover:text-normal'

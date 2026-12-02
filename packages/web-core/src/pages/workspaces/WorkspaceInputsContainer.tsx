@@ -76,9 +76,9 @@ import { fromUtcControl, toUtcControl } from './inputSchedule';
 
 const focusRing =
   'focus:outline-none focus-visible:ring-2 focus-visible:ring-brand';
-const iconButton = `inline-flex items-center justify-center size-9 shrink-0 rounded-md text-low hover:text-high hover:bg-secondary disabled:opacity-40 disabled:pointer-events-none ${focusRing}`;
+const iconButton = `inline-flex items-center justify-center size-9 shrink-0 rounded-md text-low hover:text-high hover:bg-secondary disabled:opacity-40 disabled:pointer-events-none touch-target ${focusRing}`;
 const selectControl = `min-h-9 rounded border bg-primary px-half text-high ${focusRing}`;
-const quietButton = `text-sm text-low hover:text-high underline-offset-2 hover:underline disabled:opacity-50 ${focusRing}`;
+const quietButton = `text-sm text-low hover:text-high underline-offset-2 hover:underline disabled:opacity-50 touch-target ${focusRing}`;
 // Transient browser activation can last about five seconds.
 const PARENT_ACTIVATION_WINDOW_MS = 5000;
 
@@ -512,6 +512,7 @@ function InputViewer({
 }) {
   const host = useHostId();
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
   const [priorityBusy, setPriorityBusy] = useState(false);
   const [priorityError, setPriorityError] = useState<string | null>(null);
   const [reviewMessage, setReviewMessage] = useState<string | null>(null);
@@ -526,7 +527,13 @@ function InputViewer({
   };
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col"
+      // Phones scroll the header, page and answer form as one column. The
+      // bottom scroll padding (about the pinned submit bar's height) keeps a
+      // focused field above that bar.
+      className={cn(
+        'flex min-h-0 flex-1 flex-col',
+        isMobile && 'overflow-y-auto overscroll-contain scroll-pb-52'
+      )}
       onTouchStart={(event) => {
         touchStart.current = null;
         if (
@@ -801,6 +808,7 @@ function InputBody({
 }) {
   const host = useHostId();
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
   const frame = useRef<HTMLIFrameElement>(null);
   const bridge = useRef<InputBridge>(
     createInputBridge(detail.input.id, detail.version.version)
@@ -1208,9 +1216,21 @@ function InputBody({
     drafts,
     busy
   );
+  // Phones: the page and the answer form flow in the viewer's scroll column,
+  // and `contents` makes the whole body the sticky submit bar's containing
+  // block, so the bar stays pinned from the top of the page. The sandboxed
+  // page cannot report its height, so its frame keeps a fixed tall height.
   return (
-    <div className="flex-1 min-h-0 flex flex-col md:flex-row">
-      <div className="relative flex-1 min-h-24 bg-white">
+    <div
+      className={isMobile ? 'flex shrink-0 flex-col' : 'flex-1 min-h-0 flex'}
+    >
+      <div
+        className={
+          isMobile
+            ? 'relative h-[70dvh] shrink-0 bg-white'
+            : 'relative flex-1 min-h-24 bg-white'
+        }
+      >
         {navigated ? (
           <p role="alert" className="p-double text-black">
             Page navigated away. Use Reload page in Input actions to load it
@@ -1232,9 +1252,18 @@ function InputBody({
       </div>
       <aside
         aria-label="Your answer"
-        className="md:w-96 shrink-0 flex flex-col max-h-[55dvh] md:max-h-none overflow-y-auto border-t md:border-t-0 md:border-l bg-primary"
+        className={
+          isMobile
+            ? 'contents'
+            : 'w-96 shrink-0 flex flex-col overflow-y-auto border-l bg-primary'
+        }
       >
-        <div className="flex-1 p-base md:p-double space-y-double">
+        <div
+          className={cn(
+            'flex-1 p-base md:p-double space-y-double',
+            isMobile && 'border-t bg-primary'
+          )}
+        >
           {!navigated && fileLinkFallback && (
             <a
               className={cn(
