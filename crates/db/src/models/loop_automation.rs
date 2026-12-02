@@ -15,9 +15,9 @@ use sqlx::{FromRow, SqlitePool};
 use ts_rs::TS;
 use uuid::Uuid;
 
-/// Serializes the writes that stop automatic retries (OFF, archive) with the
-/// supervisor's last eligibility check and the send or insert after it, so
-/// neither write can land between that check and its action.
+/// Serializes the writes that cancel wake-ups (OFF, archive, wake-up deletion)
+/// with the supervisor's last check and the send, park or insert after it, so
+/// no such write can land between that check and its action.
 pub async fn retry_gate() -> futures::lock::MutexGuard<'static, ()> {
     static GATE: LazyLock<futures::lock::Mutex<()>> = LazyLock::new(Default::default);
     GATE.lock().await
@@ -462,7 +462,23 @@ impl ScheduledWakeup {
         Ok(())
     }
 
+    /// Return a claimed wake-up to pending, for a delivery that could neither
+    /// send nor park it.
+    pub async fn release(pool: &SqlitePool, id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query!(
+            r#"UPDATE scheduled_wakeups SET fired_at = NULL
+               WHERE id = $1 AND fired_at IS NOT NULL"#,
+            id
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Delete a wake-up. It waits for an in-flight delivery, so a delivery
+    /// never sends or parks a wake-up the user deleted.
     pub async fn delete(pool: &SqlitePool, id: Uuid) -> Result<(), sqlx::Error> {
+        let _gate = retry_gate().await;
         sqlx::query!(r#"DELETE FROM scheduled_wakeups WHERE id = $1"#, id)
             .execute(pool)
             .await?;

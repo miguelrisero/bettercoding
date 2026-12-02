@@ -614,39 +614,14 @@ async fn deliver_retry<P: Panes>(
 
 /// Deliver a user-scheduled wake-up. It is the user's explicit prompt, so it
 /// re-parks for the next attach when no agent pane is live or the send fails.
+/// It runs under the gate that OFF and wake-up deletion take, and claims the
+/// live row before it sends or parks, so a cancelled wake-up never goes out.
 async fn deliver_manual<P: Panes>(
     pool: &sqlx::SqlitePool,
     panes: &P,
     wakeup: &ScheduledWakeup,
 ) -> Result<(), sqlx::Error> {
     let wid = wakeup.workspace_id;
-    let prompt = match &wakeup.prompt {
-        Some(prompt) => prompt.clone(),
-        None => LoopAutomation::get(pool, wid).await?.map_or_else(
-            || LoopAutomation::DEFAULT_CONTINUATION.to_string(),
-            |policy| policy.continuation_prompt,
-        ),
-    };
-
-    // The agent may have exited before the wake-up came due: re-park so the
-    // next attach delivers it.
-    let Some(pane) = panes.pin(wid).await else {
-        let outcome = repark_prompt(pool, wid, &prompt).await;
-        if wakeup_stays_pending(&outcome) {
-            // Not re-parked and not deliverable now (transient DB error, or
-            // blocked behind an already-parked prompt): leave it pending so a
-            // later tick delivers it, rather than dropping the user's prompt.
-            tracing::warn!(
-                "loop: workspace {wid} session gone; wake-up not re-parked ({outcome:?}), \
-                 leaving pending"
-            );
-            return Ok(());
-        }
-        tracing::info!("loop: workspace {wid} session gone; re-park outcome {outcome:?}");
-        ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
-        return Ok(());
-    };
-
     // Serialize with any in-flight parked-prompt delivery (terminal attach):
     // two concurrent paste+Enter pairs into the same pane would interleave
     // into one garbled submission. The next tick retries.
@@ -658,21 +633,46 @@ async fn deliver_manual<P: Panes>(
         return Ok(());
     }
 
-    if panes.send_pinned(&pane, &prompt).await == Sent::Delivered {
-        tracing::info!("loop: delivered manual wake-up to workspace {wid}");
-    } else {
-        // Delivery failed (e.g. tmux rejected an over-long send). Re-park the
-        // prompt so the next terminal attach delivers it.
-        tracing::warn!("loop: failed to deliver wake-up to workspace {wid}; re-parking");
-        let outcome = repark_prompt(pool, wid, &prompt).await;
-        if wakeup_stays_pending(&outcome) {
-            tracing::warn!(
-                "loop: wake-up for workspace {wid} not re-parked ({outcome:?}); leaving pending"
-            );
-            return Ok(());
-        }
+    let _gate = retry_gate().await;
+    // Claiming fails when OFF or the user deleted the wake-up since the tick read it.
+    if !ScheduledWakeup::mark_fired(pool, wakeup.id).await? {
+        return Ok(());
     }
-    ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
+    let prompt = match &wakeup.prompt {
+        Some(prompt) => prompt.clone(),
+        None => LoopAutomation::get(pool, wid).await?.map_or_else(
+            || LoopAutomation::DEFAULT_CONTINUATION.to_string(),
+            |policy| policy.continuation_prompt,
+        ),
+    };
+
+    // The agent may have exited before the wake-up came due, or the send may
+    // fail (e.g. tmux rejected an over-long send).
+    let delivered = match panes.pin(wid).await {
+        Some(pane) => panes.send_pinned(&pane, &prompt).await == Sent::Delivered,
+        None => false,
+    };
+    if delivered {
+        tracing::info!("loop: delivered manual wake-up to workspace {wid}");
+        return Ok(());
+    }
+
+    // Re-park so the next attach delivers it.
+    let outcome = repark_prompt(pool, wid, &prompt).await;
+    if wakeup_stays_pending(&outcome) {
+        // Not re-parked (transient DB error, or blocked behind an
+        // already-parked prompt): leave it pending so a later tick delivers
+        // it, rather than dropping the user's prompt.
+        tracing::warn!(
+            "loop: wake-up for workspace {wid} not delivered or re-parked ({outcome:?}); \
+             leaving pending"
+        );
+        ScheduledWakeup::release(pool, wakeup.id).await?;
+    } else {
+        tracing::info!(
+            "loop: wake-up for workspace {wid} not delivered; re-park outcome {outcome:?}"
+        );
+    }
     Ok(())
 }
 
@@ -778,9 +778,8 @@ enum ReparkOutcome {
 
 /// Best-effort: park a manual wake-up's `prompt` on the workspace's latest
 /// session so a terminal attach delivers it (the attach path pastes a parked
-/// prompt into a live agent pane, or hands it to the next fresh launch). Shared
-/// by both wake-up failure branches so the re-park policy has exactly one
-/// owner. Automatic retries never park here.
+/// prompt into a live agent pane, or hands it to the next fresh launch).
+/// Automatic retries never park here.
 ///
 /// Parks only when the workspace has NO undelivered prompt anywhere: attach
 /// delivery peeks the workspace's newest pending prompt across ALL its session
