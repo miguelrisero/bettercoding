@@ -34,20 +34,44 @@ async fn get(app: &Router, uri: &str, relayed: bool) -> (StatusCode, Bytes) {
     )
 }
 
+/// Removes the workspace short temporary directory when the test ends, also
+/// after a failed assertion. The cleanup helper supports only Linux.
+struct ShortTmpCleanup(Uuid);
+
+impl Drop for ShortTmpCleanup {
+    fn drop(&mut self) {
+        if cfg!(target_os = "linux")
+            && let Err(error) = utils::workspace_tmp::remove(self.0)
+        {
+            if std::thread::panicking() {
+                eprintln!("could not remove the short temporary directory: {error}");
+            } else {
+                panic!("could not remove the short temporary directory: {error}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn files_router_keeps_refusals_for_host_relay_requests() {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let data = root.join("data");
     let worktrees = root.join("worktrees");
+    let home = root.join("home");
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(&worktrees).unwrap();
+    fs::create_dir_all(home.join("config")).unwrap();
     // This integration target owns its environment before deployment caches initialise.
+    // A private home keeps the user's global git settings and transcripts out of the fixture.
     unsafe {
         std::env::set_var("BC_DATA_DIR", &data);
         std::env::set_var("BC_WORKTREE_BASE", &worktrees);
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
         std::env::set_var("DISABLE_WORKTREE_CLEANUP", "1");
         std::env::set_var("DISABLE_CLI_SESSION_REAP", "1");
+        std::env::set_var("DISABLE_CLI_TRANSCRIPT_INGEST", "1");
         std::env::remove_var("BC_SHARED_API_BASE");
         std::env::remove_var("BC_SHARED_RELAY_API_BASE");
     }
@@ -79,13 +103,15 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
     }
     let shutdown = CancellationToken::new();
     let deployment = LocalDeployment::new(shutdown.child_token()).await.unwrap();
+    let workspace_id = Uuid::new_v4();
+    let _short_tmp = ShortTmpCleanup(workspace_id);
     let workspace = Workspace::create(
         &deployment.db().pool,
         &CreateWorkspace {
             branch: "relay-test".into(),
             name: Some("relay".into()),
         },
-        Uuid::new_v4(),
+        workspace_id,
     )
     .await
     .unwrap();
@@ -156,6 +182,5 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
         assert_eq!(zipped, visible, "relayed={relayed}");
     }
 
-    utils::workspace_tmp::remove(workspace.id).unwrap();
     shutdown.cancel();
 }
