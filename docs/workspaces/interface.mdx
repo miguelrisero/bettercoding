@@ -276,8 +276,11 @@ The credential rules match path components in any letter case. A refused folder 
 |------|-------|
 | Folders | `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.config/gcloud` |
 | Registry and CLI tokens | `.docker/config.json`, `.dockercfg`, `gh/hosts.yml`, `.config/hub`, `.vault-token`, `.terraformrc`, `terraform.rc` |
-| Secrets and state | `.dev.vars*`, `*.tfvars`, `*.tfvars.json`, any name containing `.tfstate`, `*.kdbx` |
-| Other credentials | `.my.cnf`, `.s3cfg`, `.boto`, `rclone.conf`, `kubeconfig*`, `*.kubeconfig` |
+| Wrangler secrets | Names starting with `.dev.vars` |
+| Kubernetes configuration | Names containing `kubeconfig` or `kube_config` |
+| Terraform variables, state and plans | Names containing `.tfvars` or `.tfstate`, names ending in `.tfplan`, and the exact name `tfplan` |
+| KeePass databases | Names containing `.kdbx` or ending in `.kdb` |
+| Other credentials | `.my.cnf`, `.s3cfg`, `.boto`, `rclone.conf` |
 
 <Warning>
 Relayed reads can open credential files whose paths fall outside the shared and relay-only refusal rules. A hard link can also expose a refused file under an allowed name. A symbolic link can change between the containment check and the read.

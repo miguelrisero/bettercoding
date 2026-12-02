@@ -87,13 +87,16 @@ pub fn is_refused_remote(parent: Option<&str>, name: &str) -> bool {
         )
         // Wrangler local secrets and kubeconfigs outside `.kube`.
         || lower.starts_with(".dev.vars")
-        || lower.starts_with("kubeconfig")
-        || lower.ends_with(".kubeconfig")
-        // Terraform variables and state (plain-text secrets), KeePass databases.
+        || lower.contains("kubeconfig")
+        || lower.contains("kube_config")
+        // Terraform variables, state and plans can hold plain-text secrets.
         || lower.contains(".tfstate")
-        || [".tfvars", ".tfvars.json", ".kdbx"]
-            .iter()
-            .any(|extension| lower.ends_with(extension))
+        || lower.contains(".tfvars")
+        || lower.ends_with(".tfplan")
+        || lower == "tfplan"
+        // KeePass databases and copies that keep the `.kdbx` extension.
+        || lower.contains(".kdbx")
+        || lower.ends_with(".kdb")
         // Docker registry auths, GitHub CLI tokens, the gcloud folder, hub token.
         || matches!(
             (parent.as_deref(), lower.as_str()),
@@ -471,6 +474,12 @@ mod tests {
             "infra/prod.tfvars",
             "prod.tfvars.json",
             "PROD.TFVARS.JSON",
+            "terraform.tfvars.bak",
+            "prod.tfvars.json.bak",
+            "prod.tfvars~",
+            ".prod.tfvars.swp",
+            "tfplan",
+            "prod.tfplan",
             "terraform.tfstate",
             "terraform.tfstate.backup",
             "terraform.tfstate.backup.20261202",
@@ -482,6 +491,8 @@ mod tests {
             ".terraformrc",
             "terraform.rc",
             "vault.KDBX",
+            "vault.kdbx.bak",
+            "vault.kdb",
             ".gnupg/pubring.kbx",
             ".azure/msal_token_cache.json",
             ".vault-token",
@@ -492,6 +503,12 @@ mod tests {
             "rclone.conf",
             "kubeconfig.yaml",
             "infra/admin.kubeconfig",
+            "admin.kubeconfig.yaml",
+            "admin.kubeconfig.bak",
+            "admin.kubeconfig~",
+            "kind-kubeconfig",
+            "prod-kubeconfig.yaml",
+            "kube_config_cluster.yml",
             // The relay keeps every local refusal.
             "docs/.env",
             ".git/config",
