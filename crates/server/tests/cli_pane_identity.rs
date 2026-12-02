@@ -4830,6 +4830,14 @@ async fn guarded_restore_rejects_wrong_processes(
                     cwd.join(".native-00000000-0000-4000-8000-000000000000.ready"),
                 )
                 .unwrap();
+                // `.launcher-ready` holds the launcher and its parent, the helper.
+                let mut pids = launcher.split_whitespace();
+                let launcher = pids.next().unwrap();
+                let helper = pids.next().unwrap();
+                let native = native.trim();
+                eprintln!(
+                    "wrong-uuid: 409 body: {body}; launcher PID: {launcher}; helper PID: {helper}; native PID: {native}"
+                );
                 let receipts = receipts.as_ref().unwrap();
                 let listing = || {
                     fs::read_dir(receipts).map(|entries| {
@@ -4859,8 +4867,7 @@ async fn guarded_restore_rejects_wrong_processes(
                         listing()
                     )
                 });
-                // `.launcher-ready` holds the launcher and its parent, the helper.
-                for pid in launcher.split_whitespace().chain(native.split_whitespace()) {
+                for pid in [launcher, helper, native] {
                     wait_process_exit(pid.parse().unwrap()).await;
                 }
                 let reason = "Claude resume blocked: Claude confirmation deadline expired. Use Restart to retry.";

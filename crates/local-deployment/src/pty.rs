@@ -6034,6 +6034,81 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn supervisor_does_not_confirm_a_stale_claude_pin() {
+        use std::{
+            cell::{Cell, RefCell},
+            io::Write,
+            process::{Command, Stdio},
+            time::Duration,
+        };
+
+        const NAME: &str = "pty::tests::supervisor_does_not_confirm_a_stale_claude_pin";
+        const NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
+        // The supervisor signals and reaps children of its process, so it runs alone.
+        if std::env::var_os("BC_STALE_CLAUDE_PIN_TEST").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("BC_STALE_CLAUDE_PIN_TEST", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let launcher = Cell::new(0);
+        let release = RefCell::new(None);
+        let error = supervise_claude_child(
+            &[],
+            NATIVE_ID,
+            true,
+            false,
+            |_| {
+                let mut child = Command::new("/bin/sh")
+                    .args([
+                        "-ec",
+                        "printf 'claude\\n' > /proc/self/comm; read -r gate; exec /bin/sleep 60",
+                        "fixture-launcher",
+                        "--resume",
+                        NATIVE_ID,
+                    ])
+                    .stdin(Stdio::piped())
+                    .spawn()?;
+                launcher.set(child.id());
+                release.replace(child.stdin.take());
+                Ok(child)
+            },
+            |ready| {
+                if !ready {
+                    return Ok(false);
+                }
+                let Some(mut gate) = release.borrow_mut().take() else {
+                    return Ok(true);
+                };
+                // Defer confirmation on the pinning tick until the same PID crosses exec.
+                writeln!(gate)?;
+                let comm = format!("/proc/{}/comm", launcher.get());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !std::fs::read_to_string(&comm).is_ok_and(|comm| comm == "sleep\n") {
+                    anyhow::ensure!(Instant::now() < deadline, "fixture launcher did not exec");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(false)
+            },
+            || anyhow::bail!("confirmed a stale Claude pin"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Claude confirmation deadline expired");
+        assert!(release.into_inner().is_none(), "launcher never matched");
+        assert!(!Path::new(&format!("/proc/{}", launcher.get())).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn native_exit_collection_retries_interrupts_and_fails_permanent_errors() {
         let failing = |errno| {
             let calls = std::cell::Cell::new(0);
