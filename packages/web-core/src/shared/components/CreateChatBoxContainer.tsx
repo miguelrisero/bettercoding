@@ -4,6 +4,7 @@ import { useDropzone } from 'react-dropzone';
 import { useCreateMode } from '@/features/create-mode/model/useCreateMode';
 import { AgentIcon } from '@/shared/components/AgentIcon';
 import { useUserSystem } from '@/shared/hooks/useUserSystem';
+import { useIsMobile } from '@/shared/hooks/useIsMobile';
 import WYSIWYGEditor from '@/shared/components/WYSIWYGEditor';
 import { useCreateWorkspace } from '@/shared/hooks/useCreateWorkspace';
 import { useCreateAttachments } from '@/shared/hooks/useCreateAttachments';
@@ -41,6 +42,8 @@ export function CreateChatBoxContainer({
   onWorkspaceCreated,
 }: CreateChatBoxContainerProps) {
   const { t } = useTranslation('common');
+  // Phones: a self-focused composer hides the tab bar with no keyboard open.
+  const isMobile = useIsMobile();
   const { profiles, config } = useUserSystem();
   const {
     repos,
@@ -365,7 +368,7 @@ export function CreateChatBoxContainer({
                       repoIds={repoIds}
                       repoId={repoId}
                       executor={executor}
-                      autoFocus
+                      autoFocus={!isMobile}
                       onPasteFiles={onPasteFiles}
                       localAttachments={localAttachments}
                       sendShortcut={config?.send_message_shortcut}

@@ -241,69 +241,49 @@ export function Navbar({
 
   // ---- Mobile layout ----
   if (mobileMode) {
+    const mobileIconButton =
+      'flex size-11 shrink-0 items-center justify-center text-low hover:text-normal';
     return (
-      <nav
-        className={cn(
-          'flex flex-col bg-secondary border-b shrink-0',
-          className
-        )}
-      >
-        {/* Row 1: Tab bar */}
-        <div className="flex items-center justify-between px-base py-half">
-          <div className="flex items-center gap-0.5 overflow-x-auto">
+      <>
+        {/* Top bar: back + title on the left, actions on the right */}
+        <nav
+          aria-label="App bar"
+          className={cn(
+            'flex items-center gap-half px-half bg-secondary border-b shrink-0',
+            className
+          )}
+        >
+          <div className="flex items-center gap-half flex-1 min-w-0">
             {mobileShowBack && onNavigateBack && (
-              <>
-                <button
-                  type="button"
-                  className="flex items-center justify-center px-1.5 py-1 text-low hover:text-normal"
-                  onClick={onNavigateBack}
-                  aria-label="Back"
-                >
-                  <CaretLeftIcon className="size-icon-sm" />
-                </button>
-                <div className="h-4 w-px bg-border mx-0.5 shrink-0" />
-              </>
+              <button
+                type="button"
+                className={mobileIconButton}
+                onClick={onNavigateBack}
+                aria-label="Back"
+              >
+                <CaretLeftIcon className="size-icon-sm" />
+              </button>
             )}
-            {showMobileTabs !== false &&
-              (mobileTabs ?? MOBILE_TABS).map((tab) => {
-                const TabIcon = tab.icon;
-                const isActive = mobileActiveTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    aria-label={
-                      tab.id === 'workspaces' ? 'Wksps (Workspaces)' : tab.label
-                    }
-                    aria-current={isActive ? 'page' : undefined}
-                    className={cn(
-                      'flex items-center gap-1 px-1.5 py-1 text-xs whitespace-nowrap transition-colors',
-                      isActive
-                        ? 'text-normal border-b-2 border-brand'
-                        : 'text-low hover:text-normal'
-                    )}
-                    onClick={() => onMobileTabChange?.(tab.id)}
-                  >
-                    <TabIcon
-                      className="size-icon-sm"
-                      weight={isActive ? 'fill' : 'regular'}
-                    />
-                    <span className={isActive ? 'inline' : 'hidden'}>
-                      {tab.label}
-                    </span>
-                  </button>
-                );
-              })}
+            {leftSlot}
+            {breadcrumbs && breadcrumbs.length > 0 ? (
+              <NavbarBreadcrumbs
+                breadcrumbs={breadcrumbs}
+                textClassName="text-sm px-half"
+              />
+            ) : (
+              <p className="text-sm text-low truncate px-half cursor-default select-none">
+                {workspaceTitle}
+              </p>
+            )}
           </div>
 
-          {/* Right side: sync indicator + action buttons + user slot */}
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center shrink-0">
             <SyncErrorIndicator errors={syncErrors} />
             {mobileActionsSlot}
             {onReload && (
               <button
                 type="button"
-                className="flex items-center justify-center text-low hover:text-normal"
+                className={mobileIconButton}
                 onClick={onReload}
                 aria-label="Reload"
               >
@@ -313,7 +293,7 @@ export function Navbar({
             {onOpenSettings && (
               <button
                 type="button"
-                className="flex items-center justify-center text-low hover:text-normal"
+                className={mobileIconButton}
                 onClick={onOpenSettings}
                 aria-label="Settings"
               >
@@ -323,7 +303,7 @@ export function Navbar({
             {onOpenCommandBar && (
               <button
                 type="button"
-                className="flex items-center justify-center text-low hover:text-normal"
+                className={mobileIconButton}
                 onClick={onOpenCommandBar}
                 aria-label="Command bar"
               >
@@ -331,31 +311,52 @@ export function Navbar({
               </button>
             )}
             {mobileUserSlot && (
-              <div className="h-4 w-px bg-border mx-0.5 shrink-0" />
+              <div className="h-4 w-px bg-border mx-1 shrink-0" />
             )}
             {mobileUserSlot}
           </div>
-        </div>
+        </nav>
 
-        {/* Row 2: Info bar with leftSlot + breadcrumbs/title */}
-        {(workspaceTitle || breadcrumbs) && (
-          <div className="flex items-center justify-between px-base py-half border-t border-border">
-            <div className="flex items-center gap-base flex-1 min-w-0">
-              {leftSlot}
-              {breadcrumbs && breadcrumbs.length > 0 ? (
-                <NavbarBreadcrumbs
-                  breadcrumbs={breadcrumbs}
-                  textClassName="text-sm"
-                />
-              ) : (
-                <p className="text-sm text-low truncate cursor-default select-none">
-                  {workspaceTitle}
-                </p>
-              )}
-            </div>
-          </div>
+        {/* Bottom tab bar. `order-last` moves it below the page content in
+            the app shell's flex column, so the content ends above the bar and
+            the shell's safe-area padding keeps it clear of the home indicator.
+            `mobile-tab-bar` hides it while a text field has focus (index.css). */}
+        {showMobileTabs !== false && (
+          <nav
+            aria-label="Panels"
+            className="mobile-tab-bar order-last flex shrink-0 bg-primary border-t"
+          >
+            {(mobileTabs ?? MOBILE_TABS).map((tab) => {
+              const TabIcon = tab.icon;
+              const isActive = mobileActiveTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  // Only the abbreviated label needs a longer accessible name.
+                  aria-label={
+                    tab.id === 'workspaces' ? 'Wksps (Workspaces)' : undefined
+                  }
+                  aria-current={isActive ? 'page' : undefined}
+                  className={cn(
+                    'flex flex-1 min-w-0 min-h-11 flex-col items-center justify-center gap-0.5 border-t-2 pt-1 pb-1.5 text-xs transition-colors',
+                    isActive
+                      ? 'border-brand text-high font-medium'
+                      : 'border-transparent text-low hover:text-normal'
+                  )}
+                  onClick={() => onMobileTabChange?.(tab.id)}
+                >
+                  <TabIcon
+                    className="size-icon-base shrink-0"
+                    weight={isActive ? 'fill' : 'regular'}
+                  />
+                  <span className="max-w-full truncate">{tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
         )}
-      </nav>
+      </>
     );
   }
 
