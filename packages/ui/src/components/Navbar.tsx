@@ -247,6 +247,7 @@ export function Navbar({
       <>
         {/* Top bar: back + title on the left, actions on the right */}
         <nav
+          aria-label="App bar"
           className={cn(
             'flex items-center gap-half px-half bg-secondary border-b shrink-0',
             className
@@ -332,8 +333,9 @@ export function Navbar({
                 <button
                   key={tab.id}
                   type="button"
+                  // Only the abbreviated label needs a longer accessible name.
                   aria-label={
-                    tab.id === 'workspaces' ? 'Wksps (Workspaces)' : tab.label
+                    tab.id === 'workspaces' ? 'Wksps (Workspaces)' : undefined
                   }
                   aria-current={isActive ? 'page' : undefined}
                   className={cn(

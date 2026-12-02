@@ -76,9 +76,9 @@ import { fromUtcControl, toUtcControl } from './inputSchedule';
 
 const focusRing =
   'focus:outline-none focus-visible:ring-2 focus-visible:ring-brand';
-const iconButton = `inline-flex items-center justify-center size-9 shrink-0 rounded-md text-low hover:text-high hover:bg-secondary disabled:opacity-40 disabled:pointer-events-none ${focusRing}`;
+const iconButton = `inline-flex items-center justify-center size-9 shrink-0 rounded-md text-low hover:text-high hover:bg-secondary disabled:opacity-40 disabled:pointer-events-none touch-target ${focusRing}`;
 const selectControl = `min-h-9 rounded border bg-primary px-half text-high ${focusRing}`;
-const quietButton = `text-sm text-low hover:text-high underline-offset-2 hover:underline disabled:opacity-50 ${focusRing}`;
+const quietButton = `text-sm text-low hover:text-high underline-offset-2 hover:underline disabled:opacity-50 touch-target ${focusRing}`;
 // Transient browser activation can last about five seconds.
 const PARENT_ACTIVATION_WINDOW_MS = 5000;
 
@@ -160,7 +160,6 @@ export function WorkspaceInputsContainer({
   workspaceId: string;
 }) {
   const host = useHostId();
-  const isMobile = useIsMobile();
   const sort = useUiPreferencesStore((s) => s.inputSort);
   const [showDone, setShowDone] = useState(false);
   const [cursor, setCursor] = useState('');
@@ -190,8 +189,7 @@ export function WorkspaceInputsContainer({
               key={String(isDone)}
               className={cn(
                 quietButton,
-                showDone === isDone && 'text-high underline',
-                isMobile && 'touch-target'
+                showDone === isDone && 'text-high underline'
               )}
               aria-pressed={showDone === isDone}
               onClick={() => {
@@ -529,10 +527,12 @@ function InputViewer({
   };
   return (
     <div
-      // Phones scroll the header, page and answer form as one column.
+      // Phones scroll the header, page and answer form as one column. The
+      // bottom scroll padding (about the pinned submit bar's height) keeps a
+      // focused field above that bar.
       className={cn(
         'flex min-h-0 flex-1 flex-col',
-        isMobile && 'overflow-y-auto overscroll-contain'
+        isMobile && 'overflow-y-auto overscroll-contain scroll-pb-52'
       )}
       onTouchStart={(event) => {
         touchStart.current = null;
@@ -1222,11 +1222,7 @@ function InputBody({
   // page cannot report its height, so its frame keeps a fixed tall height.
   return (
     <div
-      className={
-        isMobile
-          ? 'flex shrink-0 flex-col'
-          : 'flex-1 min-h-0 flex flex-col md:flex-row'
-      }
+      className={isMobile ? 'flex shrink-0 flex-col' : 'flex-1 min-h-0 flex'}
     >
       <div
         className={
@@ -1259,7 +1255,7 @@ function InputBody({
         className={
           isMobile
             ? 'contents'
-            : 'md:w-96 shrink-0 flex flex-col max-h-[55dvh] md:max-h-none overflow-y-auto border-t md:border-t-0 md:border-l bg-primary'
+            : 'w-96 shrink-0 flex flex-col overflow-y-auto border-l bg-primary'
         }
       >
         <div

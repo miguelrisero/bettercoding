@@ -13,7 +13,6 @@ import type { Repo } from 'shared/types';
 import type { BranchItem, RepoItem } from '@/shared/types/selectionItems';
 import { repoApi } from '@/shared/lib/api';
 import { cn } from '@/shared/lib/utils';
-import { useIsMobile } from '@/shared/hooks/useIsMobile';
 import { useCreateMode } from '@/features/create-mode/model/useCreateMode';
 import { FolderPickerDialog } from '@/shared/dialogs/shared/FolderPickerDialog';
 import { SettingsDialog } from '@/shared/dialogs/settings/SettingsDialog';
@@ -57,15 +56,15 @@ type PendingAction = 'choose' | 'browse' | 'create' | 'branch' | null;
 
 const inlineControlButtonClassName =
   'inline-flex items-center gap-half rounded-sm px-half py-half text-sm text-normal ' +
-  'hover:text-high disabled:cursor-not-allowed disabled:opacity-50';
+  'hover:text-high disabled:cursor-not-allowed disabled:opacity-50 touch-target';
 
 const recentInlineControlButtonClassName =
   'inline-flex items-center gap-half rounded-sm px-half py-half text-sm ' +
-  'disabled:cursor-not-allowed disabled:opacity-50';
+  'disabled:cursor-not-allowed disabled:opacity-50 touch-target';
 
 const repoRowButtonClassName =
   'inline-flex items-center gap-half text-sm text-low hover:text-high ' +
-  'disabled:cursor-not-allowed disabled:opacity-50';
+  'disabled:cursor-not-allowed disabled:opacity-50 touch-target';
 
 interface CreateModeRepoPickerBarProps {
   onContinueToPrompt: () => void;
@@ -76,7 +75,6 @@ export function CreateModeRepoPickerBar({
 }: CreateModeRepoPickerBarProps) {
   const { t } = useTranslation('common');
   const queryClient = useQueryClient();
-  const isMobile = useIsMobile();
   const { repos, targetBranches, addRepo, removeRepo, setTargetBranch } =
     useCreateMode();
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
@@ -273,10 +271,7 @@ export function CreateModeRepoPickerBar({
                       type="button"
                       onClick={() => handleChangeBranch(repo)}
                       disabled={isBusy}
-                      className={cn(
-                        repoRowButtonClassName,
-                        isMobile && 'touch-target'
-                      )}
+                      className={repoRowButtonClassName}
                       title="Change branch"
                     >
                       {isChangingBranch ? (
@@ -293,11 +288,7 @@ export function CreateModeRepoPickerBar({
                       disabled={isBusy}
                       aria-label={`Remove ${repoDisplayName}`}
                       title={`Remove ${repoDisplayName}`}
-                      className={cn(
-                        repoRowButtonClassName,
-                        'hover:text-error',
-                        isMobile && 'touch-target'
-                      )}
+                      className={cn(repoRowButtonClassName, 'hover:text-error')}
                     >
                       <XIcon className="size-icon-xs" weight="bold" />
                     </button>
@@ -317,8 +308,7 @@ export function CreateModeRepoPickerBar({
               recentInlineControlButtonClassName,
               repos.length > 0
                 ? 'text-normal hover:text-high'
-                : 'text-brand hover:text-brand-hover',
-              isMobile && 'touch-target'
+                : 'text-brand hover:text-brand-hover'
             )}
           >
             {pendingAction === 'choose' ? (
@@ -335,10 +325,7 @@ export function CreateModeRepoPickerBar({
             type="button"
             onClick={handleBrowseRepo}
             disabled={isBusy}
-            className={cn(
-              inlineControlButtonClassName,
-              isMobile && 'touch-target'
-            )}
+            className={inlineControlButtonClassName}
           >
             {pendingAction === 'browse' ? (
               <SpinnerIcon className="size-icon-xs animate-spin" />
@@ -351,10 +338,7 @@ export function CreateModeRepoPickerBar({
             type="button"
             onClick={handleCreateRepo}
             disabled={isBusy}
-            className={cn(
-              inlineControlButtonClassName,
-              isMobile && 'touch-target'
-            )}
+            className={inlineControlButtonClassName}
           >
             {pendingAction === 'create' ? (
               <SpinnerIcon className="size-icon-xs animate-spin" />

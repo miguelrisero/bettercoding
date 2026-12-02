@@ -18,7 +18,6 @@ import {
 } from '@phosphor-icons/react';
 import { ApiError, workspaceFilesApi } from '@/shared/lib/api';
 import { cn, formatFileSize } from '@/shared/lib/utils';
-import { useIsMobile } from '@/shared/hooks/useIsMobile';
 import type { WorkspaceFileEntry } from 'shared/types';
 
 interface WorkspaceFilesPanelProps {
@@ -36,7 +35,6 @@ function joinPath(base: string, name: string): string {
 
 export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
   const queryClient = useQueryClient();
-  const isMobile = useIsMobile();
   const [path, setPath] = useState('');
   const [uploadTarget, setUploadTarget] = useState<UploadTarget>('drop');
   const [isUploading, setIsUploading] = useState(false);
@@ -147,9 +145,8 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
           type="button"
           onClick={() => navigateTo('')}
           className={cn(
-            'flex items-center hover:text-normal',
-            path === '' && 'text-normal',
-            isMobile && 'touch-target'
+            'flex items-center hover:text-normal touch-target',
+            path === '' && 'text-normal'
           )}
           title="Workspace root"
         >
@@ -162,9 +159,8 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
               type="button"
               onClick={() => navigateTo(crumbTargetPath(index))}
               className={cn(
-                'truncate hover:text-normal',
-                index === crumbs.length - 1 && 'text-normal',
-                isMobile && 'touch-target'
+                'truncate hover:text-normal touch-target',
+                index === crumbs.length - 1 && 'text-normal'
               )}
               title={crumb}
             >
@@ -175,10 +171,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
         <button
           type="button"
           onClick={() => refetch()}
-          className={cn(
-            'ml-auto shrink-0 hover:text-normal',
-            isMobile && 'touch-target'
-          )}
+          className="ml-auto shrink-0 hover:text-normal touch-target"
           title="Refresh"
         >
           <ArrowClockwiseIcon
@@ -195,11 +188,10 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
             type="button"
             onClick={() => setUploadTarget('drop')}
             className={cn(
-              'px-base py-half',
+              'px-base py-half touch-target',
               uploadTarget === 'drop'
                 ? 'bg-panel text-normal'
-                : 'text-low hover:text-normal',
-              isMobile && 'touch-target'
+                : 'text-low hover:text-normal'
             )}
             title={`Upload into ${DROP_FOLDER}`}
           >
@@ -209,11 +201,10 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
             type="button"
             onClick={() => setUploadTarget('current')}
             className={cn(
-              'px-base py-half border-l',
+              'px-base py-half border-l touch-target',
               uploadTarget === 'current'
                 ? 'bg-panel text-normal'
-                : 'text-low hover:text-normal',
-              isMobile && 'touch-target'
+                : 'text-low hover:text-normal'
             )}
             title="Upload into the current folder"
           >
