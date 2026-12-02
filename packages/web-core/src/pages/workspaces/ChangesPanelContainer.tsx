@@ -583,6 +583,11 @@ const DiffFileItem = memo(function DiffFileItem({
         renderHeaderMetadata={renderHeaderMetadata}
         renderHoverUtility={expanded ? renderHoverUtility : undefined}
       />
+      {diff.hidden && expanded && (
+        <p className="px-base py-half text-sm text-low">
+          {t('diff.contentsHidden')}
+        </p>
+      )}
     </div>
   );
 });

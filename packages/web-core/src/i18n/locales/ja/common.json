@@ -315,6 +315,9 @@
     "editPlaceholder": "コメントを編集...",
     "copyToReview": "レビューにコピー"
   },
+  "diff": {
+    "contentsHidden": "内容は非表示: シークレットファイル"
+  },
   "confirm": {
     "defaultConfirm": "確認",
     "defaultCancel": "キャンセル"
