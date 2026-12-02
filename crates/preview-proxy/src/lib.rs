@@ -1066,17 +1066,24 @@ mod tests {
             .unwrap();
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
         // Only this test's child inherits the fake proxy environment.
-        let status = tokio::time::timeout(
+        let output = tokio::time::timeout(
             Duration::from_secs(15),
             tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::preview_http_client_ignores_system_proxy"])
+                .args([
+                    "--exact",
+                    "tests::preview_http_client_ignores_system_proxy",
+                    "--format",
+                    "pretty",
+                    "--color",
+                    "never",
+                ])
                 .env(CHILD, "1")
                 .env("HTTP_PROXY", &proxy_url)
                 .env("ALL_PROXY", &proxy_url)
                 .env("NO_PROXY", "")
                 .env_remove("REQUEST_METHOD")
                 .kill_on_drop(true)
-                .status(),
+                .output(),
         )
         .await
         .expect("proxy test child timed out")
@@ -1085,7 +1092,15 @@ mod tests {
             proxy.accept(),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
         ));
-        assert!(status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && stdout.lines().any(|line| {
+                    line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
+                }),
+            "expected one passing child test\n{stdout}\n{stderr}"
+        );
     }
 
     #[tokio::test]
