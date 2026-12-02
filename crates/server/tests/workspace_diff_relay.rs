@@ -91,7 +91,7 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
         "home/config",
         "home/data",
         "home/cache",
-        "repo",
+        ".docker",
     ] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
@@ -127,8 +127,9 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
         }
     }
 
-    let repo_path = root.join("repo");
+    let repo_path = root.join(".docker");
     let paths = [
+        ("config.json", true),
         (".kube/config", true),
         ("infra/admin.kubeconfig.yaml", true),
         ("prod.tfvars", true),
@@ -170,7 +171,7 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
         ],
     );
 
-    git(&root, &["clone", "--local", "--", "repo", ".kube"]);
+    git(&root, &["clone", "--local", "--", ".docker", ".kube"]);
 
     let shutdown = CancellationToken::new();
     let _shutdown_guard = shutdown.clone().drop_guard();
@@ -186,9 +187,10 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
     )
     .await
     .unwrap();
-    let repo = Repo::find_or_create(pool, &repo_path, "repo")
+    let repo = Repo::find_or_create(pool, &repo_path, ".docker")
         .await
         .unwrap();
+    assert_eq!(repo.name, ".docker");
     let refused_repo = Repo::find_or_create(pool, &root.join(".kube"), ".kube")
         .await
         .unwrap();

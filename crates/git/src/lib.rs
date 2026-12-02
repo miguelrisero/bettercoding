@@ -333,16 +333,17 @@ impl GitService {
         base_commit: &Commit,
         path_filter: Option<&[&str]>,
     ) -> Result<Vec<Diff>, GitServiceError> {
-        self.get_diffs_with_refusals(worktree_path, base_commit, path_filter, None)
+        self.get_diffs_with_refusals(worktree_path, base_commit, path_filter, None, None)
     }
 
-    /// Apply extra refusals before loading either side of a diff.
+    /// Apply refusals to client-visible paths before loading either side of a diff.
     pub fn get_diffs_with_refusals(
         &self,
         worktree_path: &Path,
         base_commit: &Commit,
         path_filter: Option<&[&str]>,
         extra_refusal: Option<fn(&str) -> bool>,
+        path_prefix: Option<&str>,
     ) -> Result<Vec<Diff>, GitServiceError> {
         // Use Git CLI to compute diff vs base to avoid sparse false deletions
         let repo = Repository::open(worktree_path)?;
@@ -362,7 +363,7 @@ impl GitService {
             .map_err(|e| GitServiceError::InvalidRepository(format!("git diff failed: {e}")))?;
         Ok(entries
             .into_iter()
-            .map(|e| Self::status_entry_to_diff(&repo, &base_tree, e, extra_refusal))
+            .map(|e| Self::status_entry_to_diff(&repo, &base_tree, e, extra_refusal, path_prefix))
             .collect())
     }
 
@@ -459,6 +460,7 @@ impl GitService {
         base_tree: &git2::Tree,
         e: StatusDiffEntry,
         extra_refusal: Option<fn(&str) -> bool>,
+        path_prefix: Option<&str>,
     ) -> Diff {
         // Map ChangeType to DiffChangeKind
         let mut change = match e.change {
@@ -489,6 +491,13 @@ impl GitService {
             .into_iter()
             .flatten()
             .any(|path| {
+                let prefixed;
+                let path = if let Some(prefix) = path_prefix {
+                    prefixed = format!("{prefix}/{path}");
+                    prefixed.as_str()
+                } else {
+                    path.as_str()
+                };
                 // A replacement character from lossy decoding can point to a different file.
                 path.contains('\u{FFFD}')
                     || is_refused_path(path)

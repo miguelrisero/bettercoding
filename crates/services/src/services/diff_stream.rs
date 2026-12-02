@@ -364,10 +364,17 @@ impl DiffStreamManager {
         let base = self.current_base_commit.clone();
         let stats_only = self.args.stats_only;
         let extra_refusal = self.args.extra_refusal;
+        let path_prefix = self.args.path_prefix.clone();
         let cumulative = self.cumulative.clone();
 
         tokio::task::spawn_blocking(move || {
-            let diffs = git.get_diffs_with_refusals(&worktree, &base, None, extra_refusal)?;
+            let diffs = git.get_diffs_with_refusals(
+                &worktree,
+                &base,
+                None,
+                extra_refusal,
+                path_prefix.as_deref(),
+            )?;
             let mut processed_diffs = Vec::with_capacity(diffs.len());
             for mut diff in diffs {
                 apply_stream_omit_policy(&mut diff, &cumulative, stats_only);
@@ -721,6 +728,7 @@ fn process_file_changes(
         base_commit,
         Some(&path_filter),
         extra_refusal,
+        path_prefix,
     )?;
 
     let mut ops = Vec::new();
