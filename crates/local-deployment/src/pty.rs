@@ -6015,22 +6015,65 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn run_supervisor_fixture(name: &str) -> bool {
+        use std::{
+            io::{Read, Seek},
+            os::unix::process::CommandExt,
+            process::Command,
+            time::Duration,
+        };
+
+        const FIXTURE: &str = "BC_SUPERVISOR_FIXTURE";
+        if std::env::var(FIXTURE).as_deref() == Ok(name) {
+            return false;
+        }
+        // The supervisor signals and reaps children of its process, so it runs alone.
+        let mut output = tempfile::tempfile_in(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1"])
+            .env(FIXTURE, name)
+            .process_group(0)
+            .stdout(output.try_clone().unwrap())
+            .stderr(output.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = process_start(pid).expect("fixture process start time");
+        let deadline = Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT + Duration::from_secs(15);
+        let (status, timed_out) = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break (status, false);
+            }
+            if Instant::now() >= deadline {
+                let signal_group = |signal| {
+                    assert_eq!(process_start(pid).as_deref(), Some(start.as_str()));
+                    assert_eq!(unsafe { libc::getpgid(pid as i32) }, pid as i32);
+                    // The unreaped direct child reserves the group ID during cleanup.
+                    let result = unsafe { libc::kill(-(pid as i32), signal) };
+                    if result != 0 {
+                        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                    }
+                };
+                signal_group(libc::SIGTERM);
+                thread::sleep(Duration::from_secs(2));
+                signal_group(libc::SIGKILL);
+                break (child.wait().unwrap(), true);
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        output.rewind().unwrap();
+        let mut log = Vec::new();
+        output.take(64 * 1024).read_to_end(&mut log).unwrap();
+        let log = String::from_utf8_lossy(&log);
+        assert!(!timed_out, "fixture {name} timed out:\n{log}");
+        assert!(status.success() && log.contains("1 passed"), "{log}");
+        true
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_returns_when_the_launcher_exits() {
-        const NAME: &str = "pty::tests::supervisor_returns_when_the_launcher_exits";
-        // The supervisor reaps and signals children of its process, so it runs alone.
-        if std::env::var_os("BC_SUPERVISOR_WAKE_TEST").is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([NAME, "--exact", "--test-threads=1"])
-                .env("BC_SUPERVISOR_WAKE_TEST", "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if run_supervisor_fixture("pty::tests::supervisor_returns_when_the_launcher_exits") {
             return;
         }
         let start = Instant::now();
@@ -6066,21 +6109,8 @@ mod tests {
             time::Duration,
         };
 
-        const NAME: &str = "pty::tests::supervisor_does_not_confirm_a_stale_claude_pin";
         const NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
-        // The supervisor signals and reaps children of its process, so it runs alone.
-        if std::env::var_os("BC_STALE_CLAUDE_PIN_TEST").is_none() {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([NAME, "--exact", "--test-threads=1"])
-                .env("BC_STALE_CLAUDE_PIN_TEST", "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if run_supervisor_fixture("pty::tests::supervisor_does_not_confirm_a_stale_claude_pin") {
             return;
         }
 
@@ -6160,19 +6190,7 @@ mod tests {
         };
 
         const NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
-        // The supervisor signals and reaps children of its process, so it runs alone.
-        if std::env::var("BC_CONFIRMED_CLAUDE_TEST").as_deref() != Ok(name) {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([name, "--exact", "--test-threads=1"])
-                .env("BC_CONFIRMED_CLAUDE_TEST", name)
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if run_supervisor_fixture(name) {
             return;
         }
 
@@ -6256,6 +6274,53 @@ mod tests {
             assert!(result.unwrap().success());
         }
         assert!(!Path::new(&format!("/proc/{}", launcher.get())).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_preserves_normal_exit_after_confirmation_deadline() {
+        use std::{cell::RefCell, io::Write, process::{Command, Stdio}};
+
+        if run_supervisor_fixture(
+            "pty::tests::supervisor_preserves_normal_exit_after_confirmation_deadline",
+        ) {
+            return;
+        }
+        const NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
+        let release = RefCell::new(None);
+        let status = supervise_claude_child(
+            &[],
+            NATIVE_ID,
+            true,
+            false,
+            |_| {
+                let mut child = Command::new("/bin/sh")
+                    .args([
+                        "-ec",
+                        r#"
+                        /bin/sh -ec 'printf claude > /proc/self/comm; read -r gate; /bin/sleep "$1"; exit 0' fixture-claude "$1" --resume "$2"
+                        /bin/sleep 2
+                        exit 7
+                        "#,
+                        "fixture-launcher",
+                        &(CLAUDE_CONFIRMATION_TIMEOUT.as_secs() + 1).to_string(),
+                        NATIVE_ID,
+                    ])
+                    .stdin(Stdio::piped())
+                    .spawn()?;
+                release.replace(child.stdin.take());
+                Ok(child)
+            },
+            Ok,
+            || {
+                // Start the Claude timer only after the supervisor pins the matching process.
+                writeln!(release.borrow_mut().take().unwrap())?;
+                Ok(())
+            },
+        )
+        .expect("a normal Claude exit must not lose identity");
+        // The launcher reaps Claude, so the supervisor returns the launcher's status.
+        assert_eq!(status.code(), Some(7));
     }
 
     #[cfg(target_os = "linux")]

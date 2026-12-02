@@ -4851,10 +4851,18 @@ async fn guarded_restore_rejects_wrong_processes(
                             .collect::<Vec<_>>()
                     })
                 };
-                // Observing the native child gives an upper bound on the launcher spawn time.
-                // Allow CLAUDE_CONFIRMATION_TIMEOUT, TERM grace, one confirmed tick, and a margin.
-                let helper_deadline =
-                    launcher_seen.unwrap() + std::time::Duration::from_secs(30 + 2 + 1 + 5);
+                // Mirrors CLAUDE_CONFIRMATION_TIMEOUT in local-deployment/src/pty.rs.
+                const CONFIRMATION_TIMEOUT: u64 = 30;
+                // Mirrors the TERM grace in reap_failed_resume in local-deployment/src/pty.rs.
+                const TERM_GRACE: u64 = 2;
+                // Mirrors the confirmed poll interval in supervise_claude_child in pty.rs.
+                const CONFIRMED_TICK: u64 = 1;
+                // Also covers the SQLite commit between launcher spawn and the clock in pty.rs.
+                const MARGIN: u64 = 5;
+                let helper_deadline = launcher_seen.unwrap()
+                    + std::time::Duration::from_secs(
+                        CONFIRMATION_TIMEOUT + TERM_GRACE + CONFIRMED_TICK + MARGIN,
+                    );
                 tokio::time::timeout_at(helper_deadline, async {
                     while receipts.exists() && !receipts.join("finished").is_file() {
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
