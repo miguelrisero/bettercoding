@@ -491,6 +491,10 @@ impl GitService {
             .into_iter()
             .flatten()
             .any(|path| {
+                // A replacement character from lossy decoding can point to a different file.
+                if path.contains('\u{FFFD}') {
+                    return true;
+                }
                 let prefixed;
                 let path = if let Some(prefix) = path_prefix {
                     prefixed = format!("{prefix}/{path}");
@@ -498,10 +502,7 @@ impl GitService {
                 } else {
                     path.as_str()
                 };
-                // A replacement character from lossy decoding can point to a different file.
-                path.contains('\u{FFFD}')
-                    || is_refused_path(path)
-                    || extra_refusal.is_some_and(|refused| refused(path))
+                is_refused_path(path) || extra_refusal.is_some_and(|refused| refused(path))
             });
 
         // Decide if we should omit content by size (either side)
