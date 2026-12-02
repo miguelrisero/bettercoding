@@ -48,6 +48,11 @@ View code changes with syntax highlighting:
 | **Context** | Surrounding unchanged lines for reference |
 | **Line numbers** | Original and new line numbers |
 
+The diff viewer never shows the contents of secret files, such as `.env`, `secrets.yaml` or `id_rsa`, or of files inside `.git` or `node_modules`.
+These files stay in the file tree with their change, and the diff shows **Contents hidden: secret file**.
+A rename hides the contents when either the old or the new name is a secret name.
+For the full list of secret names, see [Share a file with the owner](/integrations/bettercoding-mcp-server#share-a-file-with-the-owner).
+
 ## Diff View Modes
 
 Toggle between two display modes:
