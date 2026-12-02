@@ -11,7 +11,7 @@
 //!    a wake-up: a short retry for a transient rate limit, or a wake at the
 //!    parsed reset time for a usage-window limit.
 //!
-//! Opt-in per workspace (default OFF). Kill-switch: `DISABLE_LOOP_AUTOMATION`.
+//! Enabled by default per workspace. Kill-switch: `DISABLE_LOOP_AUTOMATION`.
 //! Idle-only re-prompting falls out of the design: a limit-kind wake-up is only
 //! delivered while the limit banner is still present, so a manually-resumed
 //! agent is never interrupted.
@@ -29,7 +29,8 @@ use db::{
 use uuid::Uuid;
 
 use crate::pty::{
-    CliPromptDelivery, capture_cli_pane, cli_tmux_available, cli_tmux_session_exists, send_cli_keys,
+    CliPromptDelivery, capture_cli_pane, cli_tmux_available, cli_tmux_session_exists,
+    list_cli_tmux_sessions, send_cli_keys,
 };
 
 /// How often to poll panes for limit banners and check for due wake-ups.
@@ -53,9 +54,6 @@ const OVERLOAD_BACKOFF_SECS: i64 = 240; // 4 minutes
 
 /// Env kill-switch (mirrors `DISABLE_CLI_SESSION_REAP`).
 const DISABLE_ENV: &str = "DISABLE_LOOP_AUTOMATION";
-
-/// Default continuation prompt when neither the wake-up nor the policy set one.
-const DEFAULT_CONTINUATION: &str = "Continue.";
 
 /// What a CLI pane's tail tells us about why the agent stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,7 +409,7 @@ async fn deliver_due_wakeups(db: &DBService, _now: DateTime<Utc>) -> Result<(), 
             .prompt
             .clone()
             .or_else(|| policy.as_ref().map(|p| p.continuation_prompt.clone()))
-            .unwrap_or_else(|| DEFAULT_CONTINUATION.to_string());
+            .unwrap_or_else(|| LoopAutomation::DEFAULT_CONTINUATION.to_string());
 
         // The tmux session may have been reaped before a long usage-window wake
         // came due — re-park the prompt so the next attach delivers it.
@@ -608,12 +606,18 @@ fn wakeup_stays_pending(outcome: &ReparkOutcome, is_limit: bool) -> bool {
 /// Scan each enabled workspace's pane and schedule a wake-up on a fresh limit.
 async fn detect_and_schedule(db: &DBService, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     let pool = &db.pool;
-    for policy in LoopAutomation::list_enabled(pool).await? {
-        if policy.cap_reached() {
-            continue;
+    let sessions = match list_cli_tmux_sessions().await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::warn!(%error, "loop: cannot list CLI sessions");
+            return Ok(());
         }
-        let wid = policy.workspace_id;
-        if !cli_tmux_session_exists(wid).await {
+    };
+    for (wid, _, _) in sessions {
+        let Some(policy) = LoopAutomation::get(pool, wid).await? else {
+            continue;
+        };
+        if !policy.enabled || policy.cap_reached() {
             continue;
         }
         let Some(pane) = capture_cli_pane(wid).await else {

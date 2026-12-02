@@ -2,14 +2,14 @@
 //!
 //! Two entities keep a workspace's CLI agent going when a chat stops for a
 //! non-completion reason:
-//! - [`LoopAutomation`] — the per-workspace, opt-in policy (default OFF).
+//! - [`LoopAutomation`] — the per-workspace policy (default ON).
 //! - [`ScheduledWakeup`] — a pending/delivered re-prompt at a specific time,
 //!   created by the supervisor on detecting a limit banner, or by the user
 //!   ("ping at 05:00 UTC").
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{FromRow, SqlitePool};
 use ts_rs::TS;
 use uuid::Uuid;
 
@@ -60,9 +60,8 @@ impl WakeupKind {
     }
 }
 
-/// Per-workspace loop-automation policy. A row exists only once the user has
-/// touched the toggle; absence means disabled (the default).
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+/// Per-workspace loop-automation policy. A missing row uses the default ON policy.
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct LoopAutomation {
     pub workspace_id: Uuid,
@@ -76,34 +75,30 @@ pub struct LoopAutomation {
 }
 
 impl LoopAutomation {
-    /// The effective policy for a workspace, or `None` when never configured
-    /// (treated as disabled).
-    pub async fn get(pool: &SqlitePool, workspace_id: Uuid) -> Result<Option<Self>, sqlx::Error> {
-        let row = sqlx::query!(
-            r#"SELECT
-                 workspace_id as "workspace_id!: Uuid",
-                 enabled,
-                 retry_interval_secs,
-                 continuation_prompt,
-                 max_attempts,
-                 attempts_used,
-                 updated_at as "updated_at!: DateTime<Utc>"
-               FROM loop_automations
-               WHERE workspace_id = $1"#,
-            workspace_id
-        )
-        .fetch_optional(pool)
-        .await?;
+    pub const DEFAULT_RETRY_INTERVAL_SECS: i64 = 600;
+    pub const DEFAULT_MAX_ATTEMPTS: i64 = 50;
+    pub const DEFAULT_CONTINUATION: &str = "Continue.";
 
-        Ok(row.map(|r| Self {
-            workspace_id: r.workspace_id,
-            enabled: r.enabled != 0,
-            retry_interval_secs: r.retry_interval_secs,
-            continuation_prompt: r.continuation_prompt,
-            max_attempts: r.max_attempts,
-            attempts_used: r.attempts_used,
-            updated_at: r.updated_at,
-        }))
+    /// The effective policy, or `None` if the workspace does not exist.
+    pub async fn get(pool: &SqlitePool, workspace_id: Uuid) -> Result<Option<Self>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT w.id AS workspace_id,
+                    COALESCE(p.enabled, 1) AS enabled,
+                    COALESCE(p.retry_interval_secs, ?2) AS retry_interval_secs,
+                    COALESCE(p.continuation_prompt, ?3) AS continuation_prompt,
+                    COALESCE(p.max_attempts, ?4) AS max_attempts,
+                    COALESCE(p.attempts_used, 0) AS attempts_used,
+                    COALESCE(p.updated_at, w.created_at) AS updated_at
+             FROM workspaces w
+             LEFT JOIN loop_automations p ON p.workspace_id = w.id
+             WHERE w.id = ?1",
+        )
+        .bind(workspace_id)
+        .bind(Self::DEFAULT_RETRY_INTERVAL_SECS)
+        .bind(Self::DEFAULT_CONTINUATION)
+        .bind(Self::DEFAULT_MAX_ATTEMPTS)
+        .fetch_optional(pool)
+        .await
     }
 
     /// Create or replace a workspace's policy. Editing the settings re-arms the
@@ -141,37 +136,6 @@ impl LoopAutomation {
         Ok(Self::get(pool, workspace_id).await?.expect("just upserted"))
     }
 
-    /// All workspaces with the loop enabled (the supervisor's detection set).
-    pub async fn list_enabled(pool: &SqlitePool) -> Result<Vec<Self>, sqlx::Error> {
-        let rows = sqlx::query!(
-            r#"SELECT
-                 workspace_id as "workspace_id!: Uuid",
-                 enabled,
-                 retry_interval_secs,
-                 continuation_prompt,
-                 max_attempts,
-                 attempts_used,
-                 updated_at as "updated_at!: DateTime<Utc>"
-               FROM loop_automations
-               WHERE enabled = 1"#
-        )
-        .fetch_all(pool)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| Self {
-                workspace_id: r.workspace_id,
-                enabled: r.enabled != 0,
-                retry_interval_secs: r.retry_interval_secs,
-                continuation_prompt: r.continuation_prompt,
-                max_attempts: r.max_attempts,
-                attempts_used: r.attempts_used,
-                updated_at: r.updated_at,
-            })
-            .collect())
-    }
-
     /// Whether the attempt cap has been reached (0 = uncapped).
     pub fn cap_reached(&self) -> bool {
         self.max_attempts > 0 && self.attempts_used >= self.max_attempts
@@ -182,17 +146,22 @@ impl LoopAutomation {
         pool: &SqlitePool,
         workspace_id: Uuid,
     ) -> Result<i64, sqlx::Error> {
-        let row = sqlx::query!(
-            r#"UPDATE loop_automations
-               SET attempts_used = attempts_used + 1,
-                   updated_at = datetime('now', 'subsec')
-               WHERE workspace_id = $1
-               RETURNING attempts_used"#,
-            workspace_id
+        sqlx::query_scalar(
+            "INSERT INTO loop_automations
+                 (workspace_id, enabled, retry_interval_secs, continuation_prompt,
+                  max_attempts, attempts_used)
+             VALUES (?1, 1, ?2, ?3, ?4, 1)
+             ON CONFLICT(workspace_id) DO UPDATE SET
+                 attempts_used = loop_automations.attempts_used + 1,
+                 updated_at = datetime('now', 'subsec')
+             RETURNING attempts_used",
         )
+        .bind(workspace_id)
+        .bind(Self::DEFAULT_RETRY_INTERVAL_SECS)
+        .bind(Self::DEFAULT_CONTINUATION)
+        .bind(Self::DEFAULT_MAX_ATTEMPTS)
         .fetch_one(pool)
-        .await?;
-        Ok(row.attempts_used)
+        .await
     }
 }
 
@@ -395,6 +364,47 @@ impl ScheduledWakeup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::workspace::{CreateWorkspace, Workspace};
+
+    #[tokio::test]
+    async fn unset_loop_policy_is_enabled_until_explicitly_disabled() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::run_migrations_for_tests(&pool).await.unwrap();
+        let id = Uuid::new_v4();
+        Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "test".into(),
+                name: None,
+            },
+            id,
+        )
+        .await
+        .unwrap();
+
+        let policy = LoopAutomation::get(&pool, id)
+            .await
+            .unwrap()
+            .expect("an unset workspace must have an effective policy");
+        assert!(policy.enabled);
+        assert_eq!(policy.attempts_used, 0);
+        let stored_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loop_automations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored_rows, 0);
+
+        LoopAutomation::increment_attempts(&pool, id).await.unwrap();
+        let policy = LoopAutomation::get(&pool, id).await.unwrap().unwrap();
+        assert!(policy.enabled);
+        assert_eq!(policy.attempts_used, 1);
+
+        LoopAutomation::upsert(&pool, id, false, 600, "Continue.", 50)
+            .await
+            .unwrap();
+        let policy = LoopAutomation::get(&pool, id).await.unwrap().unwrap();
+        assert!(!policy.enabled);
+    }
 
     #[test]
     fn wakeup_kind_parse_roundtrips_known_variants() {
