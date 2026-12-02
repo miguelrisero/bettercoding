@@ -315,6 +315,9 @@
     "editPlaceholder": "Editar comentario...",
     "copyToReview": "Copiar a revisión"
   },
+  "diff": {
+    "contentsHidden": "Contenido oculto: archivo secreto"
+  },
   "confirm": {
     "defaultConfirm": "Confirmar",
     "defaultCancel": "Cancelar"

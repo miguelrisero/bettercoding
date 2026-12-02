@@ -315,6 +315,9 @@
     "editPlaceholder": "編輯評論...",
     "copyToReview": "複製到審查"
   },
+  "diff": {
+    "contentsHidden": "內容已隱藏：機密檔案"
+  },
   "confirm": {
     "defaultConfirm": "確認",
     "defaultCancel": "取消"

@@ -329,6 +329,9 @@
     "editPlaceholder": "Edit comment...",
     "copyToReview": "Copy to review"
   },
+  "diff": {
+    "contentsHidden": "Contents hidden: secret file"
+  },
   "confirm": {
     "defaultConfirm": "Confirm",
     "defaultCancel": "Cancel"

@@ -315,6 +315,9 @@
     "editPlaceholder": "코멘트 편집...",
     "copyToReview": "리뷰로 복사"
   },
+  "diff": {
+    "contentsHidden": "내용 숨김: 비밀 파일"
+  },
   "confirm": {
     "defaultConfirm": "확인",
     "defaultCancel": "취소"
