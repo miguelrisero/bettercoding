@@ -464,7 +464,12 @@ export type LoopAutomationStatus = {
 /**
  * The effective policy, or `None` if the workspace does not exist.
  */
-policy: LoopAutomation | null, pending_wakeups: Array<ScheduledWakeup>, };
+policy: LoopAutomation | null, pending_wakeups: Array<ScheduledWakeup>, 
+/**
+ * A prompt parked by an earlier build, which may be automatic retry text.
+ * It waits until the user sends or discards it.
+ */
+held_prompt: string | null, };
 
 export type UpsertLoopAutomationRequest = { 
 /**

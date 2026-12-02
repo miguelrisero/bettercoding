@@ -5,6 +5,8 @@ import {
   ClockIcon,
   GearSixIcon,
   MoonIcon,
+  PaperPlaneRightIcon,
+  TrashIcon,
   XIcon,
 } from '@phosphor-icons/react';
 
@@ -53,14 +55,26 @@ function formatUtcTime(iso: string): string {
  * Compact "Keep going" loop-automation control for the CLI pane header.
  *
  * Surfaces a toggle (default ON), a settings popover (retry interval,
- * continuation prompt, max attempts) and a status line for the next scheduled
- * wakeup. All persistence flows through the workspace's loop-automation policy.
+ * continuation prompt, max attempts), a status line for the next scheduled
+ * wakeup, and a prompt an earlier build parked, which waits for the user to
+ * send or discard it. All persistence flows through the workspace's
+ * loop-automation policy.
  */
 export function LoopAutomationControl({
   workspaceId,
 }: LoopAutomationControlProps) {
   const { t } = useTranslation('common');
-  const { status, updatePolicy, deleteWakeup } = useLoopAutomation(workspaceId);
+  const {
+    status,
+    updatePolicy,
+    deleteWakeup,
+    sendHeldPrompt,
+    discardHeldPrompt,
+  } = useLoopAutomation(workspaceId);
+  // Older hosts omit the field.
+  const heldPrompt = status?.held_prompt ?? null;
+  const heldPromptBusy =
+    sendHeldPrompt.isPending || discardHeldPrompt.isPending;
 
   const policy = status?.policy ?? null;
   // Every host with default ON returns a policy; an older host returns none
@@ -152,6 +166,32 @@ export function LoopAutomationControl({
 
   return (
     <div className="flex items-center gap-1.5 md:gap-2 min-w-0">
+      {heldPrompt && (
+        <span
+          className="flex items-center gap-1 text-xs text-low min-w-0"
+          title={heldPrompt}
+        >
+          <span className="hidden md:inline whitespace-nowrap">
+            {t('loopAutomation.heldPrompt')}
+          </span>
+          <span className="truncate max-w-32 text-normal">{heldPrompt}</span>
+          <IconButton
+            icon={PaperPlaneRightIcon}
+            aria-label={t('loopAutomation.sendHeldPrompt')}
+            title={t('loopAutomation.sendHeldPrompt')}
+            onClick={() => sendHeldPrompt.mutate(heldPrompt)}
+            disabled={heldPromptBusy}
+          />
+          <IconButton
+            icon={TrashIcon}
+            aria-label={t('loopAutomation.discardHeldPrompt')}
+            title={t('loopAutomation.discardHeldPrompt')}
+            onClick={() => discardHeldPrompt.mutate(heldPrompt)}
+            disabled={heldPromptBusy}
+          />
+        </span>
+      )}
+
       {enabled && nextWakeup && (
         <span className="flex items-center gap-1 text-xs text-low whitespace-nowrap shrink-0">
           {isUsageLimitWake ? (

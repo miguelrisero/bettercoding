@@ -49,7 +49,10 @@
     "retryingAt": "將在 {{time}} 重試",
     "wakingAt": "將在 {{time}} UTC 恢復",
     "attempts": "嘗試 {{used}}/{{max}}",
-    "cancelWakeup": "取消已排程的重試"
+    "cancelWakeup": "取消已排程的重試",
+    "heldPrompt": "暫存的提示",
+    "sendHeldPrompt": "傳送暫存的提示",
+    "discardHeldPrompt": "捨棄暫存的提示"
   },
   "editorNames": {
     "custom": "自訂"

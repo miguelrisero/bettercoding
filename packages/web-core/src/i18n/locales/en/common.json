@@ -49,7 +49,10 @@
     "retryingAt": "Retrying at {{time}}",
     "wakingAt": "Waking at {{time}} UTC",
     "attempts": "attempt {{used}}/{{max}}",
-    "cancelWakeup": "Cancel scheduled retry"
+    "cancelWakeup": "Cancel scheduled retry",
+    "heldPrompt": "Held prompt",
+    "sendHeldPrompt": "Send held prompt",
+    "discardHeldPrompt": "Discard held prompt"
   },
   "editorNames": {
     "custom": "Custom"

@@ -49,8 +49,9 @@ export function upsertBody(
 
 /**
  * Status query + mutations for a workspace's loop-automation ("Keep going")
- * policy. The PUT endpoint returns the full, freshly-resolved status, so we
- * seed the cache from its response; the wakeup mutations invalidate to refetch.
+ * policy. The PUT and held-prompt endpoints return the full, freshly-resolved
+ * status, so we seed the cache from their responses; the wakeup mutations
+ * invalidate to refetch.
  */
 export function useLoopAutomation(workspaceId: string | undefined) {
   const queryClient = useQueryClient();
@@ -68,16 +69,18 @@ export function useLoopAutomation(workspaceId: string | undefined) {
     });
   };
 
+  const setStatus = (status: LoopAutomationStatus) => {
+    if (!workspaceId) return;
+    queryClient.setQueryData(
+      loopAutomationKeys.byWorkspace(workspaceId),
+      status
+    );
+  };
+
   const updatePolicy = useMutation({
     mutationFn: (input: UpdateLoopPolicyInput) =>
       loopAutomationApi.updatePolicy(workspaceId!, upsertBody(input)),
-    onSuccess: (status) => {
-      if (!workspaceId) return;
-      queryClient.setQueryData(
-        loopAutomationKeys.byWorkspace(workspaceId),
-        status
-      );
-    },
+    onSuccess: setStatus,
     onError: (err) => {
       console.error('Failed to update loop automation:', err);
     },
@@ -100,11 +103,34 @@ export function useLoopAutomation(workspaceId: string | undefined) {
     },
   });
 
+  // A failure means the held prompt changed elsewhere, so refetch it.
+  const sendHeldPrompt = useMutation({
+    mutationFn: (prompt: string) =>
+      loopAutomationApi.heldPrompt(workspaceId!, 'send', prompt),
+    onSuccess: setStatus,
+    onError: (err) => {
+      console.error('Failed to send held prompt:', err);
+      invalidate();
+    },
+  });
+
+  const discardHeldPrompt = useMutation({
+    mutationFn: (prompt: string) =>
+      loopAutomationApi.heldPrompt(workspaceId!, 'discard', prompt),
+    onSuccess: setStatus,
+    onError: (err) => {
+      console.error('Failed to discard held prompt:', err);
+      invalidate();
+    },
+  });
+
   return {
     status: statusQuery.data,
     isLoading: statusQuery.isLoading,
     updatePolicy,
     addWakeup,
     deleteWakeup,
+    sendHeldPrompt,
+    discardHeldPrompt,
   };
 }

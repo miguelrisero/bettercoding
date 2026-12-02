@@ -1318,6 +1318,21 @@ export const loopAutomationApi = {
     );
     return handleApiResponse<void>(response);
   },
+
+  heldPrompt: async (
+    workspaceId: string,
+    action: 'send' | 'discard',
+    prompt: string
+  ): Promise<LoopAutomationStatus> => {
+    const response = await makeRequest(
+      `/api/workspaces/${workspaceId}/loop-automation/held-prompt/${action}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ prompt }),
+      }
+    );
+    return handleApiResponse<LoopAutomationStatus>(response);
+  },
 };
 
 // MCP Servers APIs

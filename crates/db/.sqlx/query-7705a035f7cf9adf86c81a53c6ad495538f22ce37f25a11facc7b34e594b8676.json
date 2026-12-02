@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!: Uuid\", pending_cli_prompt AS \"prompt!: String\",\n                      pending_cli_prompt_source AS \"source?: String\"\n               FROM sessions\n               WHERE workspace_id = $1 AND pending_cli_prompt IS NOT NULL\n               ORDER BY created_at DESC\n               LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: Uuid",
+        "ordinal": 0,
+        "type_info": "Blob"
+      },
+      {
+        "name": "prompt!: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "source?: String",
+        "ordinal": 2,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "7705a035f7cf9adf86c81a53c6ad495538f22ce37f25a11facc7b34e594b8676"
+}

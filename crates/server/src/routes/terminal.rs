@@ -17,7 +17,6 @@ use db::models::{
     claude_session_link::{ClaudeSessionBoundVia, ClaudeSessionLink},
     cli_pane_binding::{CliPaneBinding, CliPaneBoundVia},
     execution_process::ExecutionProcess,
-    loop_automation::LoopAutomation,
     session::Session,
     workspace::Workspace,
     workspace_cli_activity::{
@@ -1195,31 +1194,17 @@ async fn prepare_cli_attach(
         match CliPromptDelivery::try_claim(workspace.id) {
             Some(claim) => {
                 match Session::peek_pending_cli_prompt_for_workspace(pool, workspace.id).await {
-                    Ok(Some((owning_session_id, prompt))) => {
-                        // An earlier build parked automatic retry text here. It
-                        // stays parked, unsent, while Keep going is OFF or the
-                        // workspace is archived. A failed check also holds it.
-                        match LoopAutomation::holds_parked_prompt(pool, workspace.id, &prompt).await
-                        {
-                            Ok(false) => Some((prompt, claim, owning_session_id)),
-                            Ok(true) => {
-                                tracing::info!(
-                                    "Holding parked retry text for workspace {}: Keep going is \
-                                     OFF or the workspace is archived",
-                                    workspace.id
-                                );
-                                None
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to check parked prompt for workspace {}: {}",
-                                    workspace.id,
-                                    e
-                                );
-                                None
-                            }
-                        }
+                    // An earlier build parked this prompt without a source, so
+                    // it may be automatic retry text. It stays parked, unsent,
+                    // until the user sends or discards it.
+                    Ok(Some(parked)) if parked.held => {
+                        tracing::info!(
+                            "Holding a parked prompt without a source for workspace {}",
+                            workspace.id
+                        );
+                        None
                     }
+                    Ok(Some(parked)) => Some((parked.prompt, claim, parked.session_id)),
                     // Nothing parked: release the claim (drop).
                     Ok(None) => None,
                     Err(e) => {

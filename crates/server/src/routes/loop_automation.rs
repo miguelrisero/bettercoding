@@ -9,8 +9,12 @@ use axum::{
     routing::{delete, get, post},
 };
 use chrono::{DateTime, Utc};
-use db::models::loop_automation::{LoopAutomation, ScheduledWakeup, WakeupKind};
+use db::models::{
+    loop_automation::{LoopAutomation, ScheduledWakeup, WakeupKind},
+    session::Session,
+};
 use deployment::Deployment;
+use local_deployment::pty::{CliPromptDelivery, send_cli_keys};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use ts_rs::TS;
@@ -26,6 +30,9 @@ pub struct LoopAutomationStatus {
     /// The effective policy, or `None` if the workspace does not exist.
     pub policy: Option<LoopAutomation>,
     pub pending_wakeups: Vec<ScheduledWakeup>,
+    /// A prompt parked by an earlier build, which may be automatic retry text.
+    /// It waits until the user sends or discards it.
+    pub held_prompt: Option<String>,
 }
 
 #[derive(Debug, Deserialize, TS)]
@@ -58,6 +65,12 @@ pub struct CreateWakeupRequest {
     pub prompt: Option<String>,
 }
 
+/// The held prompt the user acts on, as the status showed it.
+#[derive(Debug, Deserialize)]
+pub struct HeldPromptRequest {
+    pub prompt: String,
+}
+
 /// Lower bound on the retry interval so a misconfiguration can't hammer the pane.
 const MIN_RETRY_INTERVAL_SECS: i64 = 60;
 /// Upper bound on the retry interval (one week), so the supervisor's time math
@@ -65,15 +78,19 @@ const MIN_RETRY_INTERVAL_SECS: i64 = 60;
 const MAX_RETRY_INTERVAL_SECS: i64 = 7 * 24 * 60 * 60;
 
 async fn status_for(
-    deployment: &DeploymentImpl,
+    pool: &SqlitePool,
     workspace_id: Uuid,
-) -> Result<LoopAutomationStatus, ApiError> {
-    let pool = &deployment.db().pool;
+) -> Result<LoopAutomationStatus, sqlx::Error> {
     let policy = LoopAutomation::get(pool, workspace_id).await?;
     let pending_wakeups = ScheduledWakeup::list_for_workspace(pool, workspace_id, false).await?;
+    let held_prompt = Session::peek_pending_cli_prompt_for_workspace(pool, workspace_id)
+        .await?
+        .filter(|parked| parked.held)
+        .map(|parked| parked.prompt);
     Ok(LoopAutomationStatus {
         policy,
         pending_wakeups,
+        held_prompt,
     })
 }
 
@@ -82,7 +99,7 @@ pub async fn get_status(
     Path(workspace_id): Path<Uuid>,
 ) -> Result<ResponseJson<ApiResponse<LoopAutomationStatus>>, ApiError> {
     Ok(ResponseJson(ApiResponse::success(
-        status_for(&deployment, workspace_id).await?,
+        status_for(&deployment.db().pool, workspace_id).await?,
     )))
 }
 
@@ -93,7 +110,7 @@ pub async fn upsert_policy(
 ) -> Result<ResponseJson<ApiResponse<LoopAutomationStatus>>, ApiError> {
     apply_upsert(&deployment.db().pool, workspace_id, payload).await?;
     Ok(ResponseJson(ApiResponse::success(
-        status_for(&deployment, workspace_id).await?,
+        status_for(&deployment.db().pool, workspace_id).await?,
     )))
 }
 
@@ -166,6 +183,52 @@ pub async fn delete_wakeup(
     Ok(ResponseJson(ApiResponse::success(())))
 }
 
+/// Send the held prompt the user chose to send: to the agent's live pane now,
+/// or with the next terminal attach.
+pub async fn send_held_prompt(
+    State(deployment): State<DeploymentImpl>,
+    Path(workspace_id): Path<Uuid>,
+    Json(payload): Json<HeldPromptRequest>,
+) -> Result<ResponseJson<ApiResponse<LoopAutomationStatus>>, ApiError> {
+    let pool = &deployment.db().pool;
+    let Some(_claim) = CliPromptDelivery::try_claim(workspace_id) else {
+        return Err(ApiError::Conflict(
+            "A prompt delivery is in progress".to_string(),
+        ));
+    };
+    if !Session::release_held_cli_prompt(pool, workspace_id, &payload.prompt).await? {
+        return Err(held_prompt_changed());
+    }
+    if let Some(parked) = Session::peek_pending_cli_prompt_for_workspace(pool, workspace_id).await?
+        && parked.prompt == payload.prompt
+        && send_cli_keys(workspace_id, &parked.prompt).await
+    {
+        Session::clear_pending_cli_prompt(pool, parked.session_id, &parked.prompt).await?;
+    }
+    Ok(ResponseJson(ApiResponse::success(
+        status_for(&deployment.db().pool, workspace_id).await?,
+    )))
+}
+
+pub async fn discard_held_prompt(
+    State(deployment): State<DeploymentImpl>,
+    Path(workspace_id): Path<Uuid>,
+    Json(payload): Json<HeldPromptRequest>,
+) -> Result<ResponseJson<ApiResponse<LoopAutomationStatus>>, ApiError> {
+    if !Session::discard_held_cli_prompt(&deployment.db().pool, workspace_id, &payload.prompt)
+        .await?
+    {
+        return Err(held_prompt_changed());
+    }
+    Ok(ResponseJson(ApiResponse::success(
+        status_for(&deployment.db().pool, workspace_id).await?,
+    )))
+}
+
+fn held_prompt_changed() -> ApiError {
+    ApiError::Conflict("The held prompt was sent, discarded or replaced".to_string())
+}
+
 pub fn router() -> Router<DeploymentImpl> {
     Router::new()
         .route(
@@ -175,6 +238,14 @@ pub fn router() -> Router<DeploymentImpl> {
         .route(
             "/workspaces/{workspace_id}/loop-automation/wakeups",
             post(create_wakeup),
+        )
+        .route(
+            "/workspaces/{workspace_id}/loop-automation/held-prompt/send",
+            post(send_held_prompt),
+        )
+        .route(
+            "/workspaces/{workspace_id}/loop-automation/held-prompt/discard",
+            post(discard_held_prompt),
         )
         .route(
             "/loop-automation/wakeups/{wakeup_id}",

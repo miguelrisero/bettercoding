@@ -745,13 +745,13 @@ fn is_box_border(line: &str) -> bool {
 
 /// "Parked prompt delivers first": a wake-up sent ahead of an undelivered
 /// parked prompt would reach the agent out of order. The wake-up stays pending
-/// until a terminal attach delivers the parked prompt. A parked retry text that
-/// attach holds is never delivered, so it does not block the wake-up.
+/// until a terminal attach delivers the parked prompt. A held prompt waits for
+/// the user, never for an attach, so it does not block the wake-up.
 async fn parked_prompt_waits(pool: &sqlx::SqlitePool, wid: Uuid) -> Result<bool, sqlx::Error> {
-    let Some((_, parked)) = Session::peek_pending_cli_prompt_for_workspace(pool, wid).await? else {
-        return Ok(false);
-    };
-    if LoopAutomation::holds_parked_prompt(pool, wid, &parked).await? {
+    let delivers_first = Session::peek_pending_cli_prompt_for_workspace(pool, wid)
+        .await?
+        .is_some_and(|parked| !parked.held);
+    if !delivers_first {
         return Ok(false);
     }
     tracing::debug!("loop: workspace {wid} has a parked prompt; deferring wake-up");
