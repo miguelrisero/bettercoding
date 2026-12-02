@@ -512,6 +512,7 @@ function InputViewer({
 }) {
   const host = useHostId();
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
   const [priorityBusy, setPriorityBusy] = useState(false);
   const [priorityError, setPriorityError] = useState<string | null>(null);
   const [reviewMessage, setReviewMessage] = useState<string | null>(null);
@@ -526,7 +527,11 @@ function InputViewer({
   };
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col"
+      // Phones scroll the header, page and answer form as one column.
+      className={cn(
+        'flex min-h-0 flex-1 flex-col',
+        isMobile && 'overflow-y-auto overscroll-contain'
+      )}
       onTouchStart={(event) => {
         touchStart.current = null;
         if (
@@ -801,6 +806,7 @@ function InputBody({
 }) {
   const host = useHostId();
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
   const frame = useRef<HTMLIFrameElement>(null);
   const bridge = useRef<InputBridge>(
     createInputBridge(detail.input.id, detail.version.version)
@@ -1208,9 +1214,25 @@ function InputBody({
     drafts,
     busy
   );
+  // Phones: the page and the answer form flow in the viewer's scroll column,
+  // and `contents` makes the whole body the sticky submit bar's containing
+  // block, so the bar stays pinned from the top of the page. The sandboxed
+  // page cannot report its height, so its frame keeps a fixed tall height.
   return (
-    <div className="flex-1 min-h-0 flex flex-col md:flex-row">
-      <div className="relative flex-1 min-h-24 bg-white">
+    <div
+      className={
+        isMobile
+          ? 'flex shrink-0 flex-col'
+          : 'flex-1 min-h-0 flex flex-col md:flex-row'
+      }
+    >
+      <div
+        className={
+          isMobile
+            ? 'relative h-[70dvh] shrink-0 bg-white'
+            : 'relative flex-1 min-h-24 bg-white'
+        }
+      >
         {navigated ? (
           <p role="alert" className="p-double text-black">
             Page navigated away. Use Reload page in Input actions to load it
@@ -1232,9 +1254,18 @@ function InputBody({
       </div>
       <aside
         aria-label="Your answer"
-        className="md:w-96 shrink-0 flex flex-col max-h-[55dvh] md:max-h-none overflow-y-auto border-t md:border-t-0 md:border-l bg-primary"
+        className={
+          isMobile
+            ? 'contents'
+            : 'md:w-96 shrink-0 flex flex-col max-h-[55dvh] md:max-h-none overflow-y-auto border-t md:border-t-0 md:border-l bg-primary'
+        }
       >
-        <div className="flex-1 p-base md:p-double space-y-double">
+        <div
+          className={cn(
+            'flex-1 p-base md:p-double space-y-double',
+            isMobile && 'border-t bg-primary'
+          )}
+        >
           {!navigated && fileLinkFallback && (
             <a
               className={cn(
