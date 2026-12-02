@@ -174,10 +174,21 @@ pub async fn list_files(
     let (base, canonical_base, filesystem_lock) =
         canonical_workspace(&deployment, &workspace).await?;
     let _read_guard = filesystem_lock.read_owned().await;
-    let dir = file_policy::resolve_existing_path(&base, &query.path)?;
+    let listing = list_dir(&base, &canonical_base, &query.path).await?;
+    Ok(ResponseJson(ApiResponse::success(listing)))
+}
+
+async fn list_dir(
+    base: &Path,
+    canonical_base: &Path,
+    relative: &str,
+) -> Result<WorkspaceDirListing, ApiError> {
+    let dir = file_policy::resolve_existing_path(base, relative)?;
     if !dir.is_dir() {
         return Err(ApiError::BadRequest("Path is not a directory".to_string()));
     }
+    let dir_path = relative_to(canonical_base, &dir)?;
+    let parent = dir_path.rsplit('/').next();
 
     let mut entries = Vec::new();
     let mut truncated = false;
@@ -187,7 +198,7 @@ pub async fn list_files(
 
     while let Some(entry) = read_dir.next_entry().await? {
         let name = entry.file_name().to_string_lossy().to_string();
-        if file_policy::is_hidden(&name) || file_policy::is_denied_component(&name) {
+        if file_policy::is_hidden(&name) || file_policy::is_refused(parent, &name) {
             continue;
         }
         if entries.len() >= MAX_LIST_ENTRIES {
@@ -201,7 +212,7 @@ pub async fn list_files(
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
         entries.push(WorkspaceFileEntry {
-            path: relative_to(&canonical_base, &entry.path())?,
+            path: relative_to(canonical_base, &entry.path())?,
             name,
             is_dir: meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
             is_symlink,
@@ -219,11 +230,11 @@ pub async fn list_files(
         _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
     });
 
-    Ok(ResponseJson(ApiResponse::success(WorkspaceDirListing {
-        path: relative_to(&canonical_base, &dir)?,
+    Ok(WorkspaceDirListing {
+        path: dir_path,
         entries,
         truncated,
-    })))
+    })
 }
 
 // --- GET /download ---
@@ -254,7 +265,15 @@ pub async fn download_file(
     let (base, _canonical_base, filesystem_lock) =
         canonical_workspace(&deployment, &workspace).await?;
     let read_guard = filesystem_lock.read_owned().await;
-    let path = file_policy::resolve_existing_path(&base, &query.path)?;
+    download_response(&base, &query.path, read_guard).await
+}
+
+async fn download_response(
+    base: &Path,
+    relative: &str,
+    read_guard: OwnedRwLockReadGuard<()>,
+) -> Result<Response, ApiError> {
+    let path = file_policy::resolve_existing_path(base, relative)?;
     // Open once, then read metadata from the handle so the streamed bytes and
     // the Content-Length come from the same inode (no reopen/swap race).
     let file = tokio::fs::File::open(&path)
@@ -487,23 +506,31 @@ pub async fn file_link(
 ) -> Result<ResponseJson<ApiResponse<WorkspaceFileLink>>, ApiError> {
     let (_, canonical_base, filesystem_lock) = canonical_workspace(&deployment, &workspace).await?;
     let _read_guard = filesystem_lock.read_owned().await;
-    let full = file_policy::resolve_link_path(&canonical_base, &query.path)?;
-    let path = relative_to(&canonical_base, &full)?;
+    let link = link_for(&canonical_base, workspace.id, &query.path, &headers)?;
+    Ok(ResponseJson(ApiResponse::success(link)))
+}
+
+#[allow(clippy::result_large_err)]
+fn link_for(
+    canonical_base: &Path,
+    workspace_id: Uuid,
+    relative: &str,
+    headers: &HeaderMap,
+) -> Result<WorkspaceFileLink, ApiError> {
+    let full = file_policy::resolve_link_path(canonical_base, relative)?;
+    let path = relative_to(canonical_base, &full)?;
     let allowed_origins = std::env::var("BC_ALLOWED_ORIGINS").ok();
-    let base = file_policy::preview_base(allowed_origins.as_deref(), request_host(&headers))
+    let base = file_policy::preview_base(allowed_origins.as_deref(), request_host(headers))
         .ok_or_else(|| ApiError::BadRequest("A valid Host header is required".to_string()))?;
     let encoded = path
         .split('/')
         .map(percent_encode)
         .collect::<Vec<_>>()
         .join("/");
-    Ok(ResponseJson(ApiResponse::success(WorkspaceFileLink {
-        url: format!(
-            "{base}/api/workspaces/{}/files/preview/{encoded}",
-            workspace.id
-        ),
+    Ok(WorkspaceFileLink {
+        url: format!("{base}/api/workspaces/{workspace_id}/files/preview/{encoded}"),
         path,
-    })))
+    })
 }
 
 // --- GET /download-zip ---
@@ -533,7 +560,7 @@ fn zip_entry_name(root: &Path, path: &Path) -> Result<String, ApiError> {
 }
 
 /// Build a bounded zip of `root` into an anonymous temp file (auto-deleted when the
-/// returned handle drops). Skips `.git`/`node_modules`/hidden/symlinks. Fails loud
+/// returned handle drops). Skips refused (`.git`, secrets)/hidden/symlinks. Fails loud
 /// when any cap is exceeded rather than emitting a silent partial archive.
 #[allow(clippy::result_large_err)]
 fn build_zip(root: &Path) -> Result<std::fs::File, ApiError> {
@@ -554,7 +581,12 @@ fn build_zip(root: &Path) -> Result<std::fs::File, ApiError> {
                 return true; // never skip the chosen root itself
             }
             let name = e.file_name().to_string_lossy();
-            !(file_policy::is_denied_component(&name) || file_policy::is_hidden(&name))
+            let parent = e
+                .path()
+                .parent()
+                .and_then(Path::file_name)
+                .map(|parent| parent.to_string_lossy());
+            !(file_policy::is_refused(parent.as_deref(), &name) || file_policy::is_hidden(&name))
         });
 
     for entry in walker {
@@ -827,6 +859,29 @@ async fn publish_streamed_upload(
         .map_err(|error| map_upload_publish_error(error, name, overwrite))
 }
 
+/// Name one uploaded file in `target_dir`; a taken name is a conflict unless `overwrite`.
+/// A refused name gets 403 before the existence check, so a 409 never reveals it.
+async fn upload_name(
+    canonical_base: &Path,
+    target_dir: &Path,
+    raw_name: &str,
+    overwrite: bool,
+) -> Result<String, ApiError> {
+    let name = file_policy::safe_basename(raw_name)?;
+    let folder = relative_to(canonical_base, target_dir)?;
+    if file_policy::is_refused(folder.rsplit('/').next(), &name) {
+        return Err(file_policy::refused_error());
+    }
+    if !overwrite
+        && tokio::fs::try_exists(target_dir.join(&name))
+            .await
+            .unwrap_or(false)
+    {
+        return Err(ApiError::Conflict(format!("File '{name}' already exists")));
+    }
+    Ok(name)
+}
+
 pub async fn upload_files(
     Extension(workspace): Extension<Workspace>,
     State(deployment): State<DeploymentImpl>,
@@ -854,16 +909,7 @@ pub async fn upload_files(
                 "Too many files (max {MAX_UPLOAD_FILES})"
             )));
         }
-        let name = file_policy::safe_basename(&raw_name)?;
-        let prospective_final_path = target_dir.join(&name);
-
-        if !query.overwrite
-            && tokio::fs::try_exists(&prospective_final_path)
-                .await
-                .unwrap_or(false)
-        {
-            return Err(ApiError::Conflict(format!("File '{name}' already exists")));
-        }
+        let name = upload_name(&canonical_base, &target_dir, &raw_name, query.overwrite).await?;
 
         // Stream to a temp file in the target dir (same filesystem → atomic rename).
         let tmp_name = format!(".bc-upload-{}.tmp", Uuid::new_v4());
@@ -1211,6 +1257,189 @@ mod tests {
             assert_eq!(response.status(), status, "{path}");
             assert!(!response.headers().contains_key(header::LOCATION));
         }
+    }
+
+    /// Test routes that call the production list, download and link helpers.
+    fn files_app(base: PathBuf) -> Router {
+        Router::new()
+            .route(
+                "/list",
+                get(
+                    |State(base): State<PathBuf>, Query(query): Query<PathQuery>| async move {
+                        let listing = list_dir(&base, &base, &query.path).await?;
+                        Ok::<_, ApiError>(ResponseJson(
+                            ApiResponse::<WorkspaceDirListing>::success(listing),
+                        ))
+                    },
+                ),
+            )
+            .route(
+                "/download",
+                get(
+                    |State(base): State<PathBuf>, Query(query): Query<PathQuery>| async move {
+                        let guard = Arc::new(RwLock::new(())).read_owned().await;
+                        download_response(&base, &query.path, guard).await
+                    },
+                ),
+            )
+            .route(
+                "/link",
+                get(
+                    |State(base): State<PathBuf>,
+                     Query(query): Query<PathQuery>,
+                     headers: HeaderMap| async move {
+                        let link = link_for(&base, Uuid::nil(), &query.path, &headers)?;
+                        Ok::<_, ApiError>(ResponseJson(ApiResponse::<WorkspaceFileLink>::success(
+                            link,
+                        )))
+                    },
+                ),
+            )
+            .with_state(base)
+    }
+
+    /// A canonical temp workspace with secret files next to ordinary ones.
+    fn secret_workspace() -> (tempfile::TempDir, PathBuf) {
+        let tempdir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tempdir.path()).unwrap();
+        fs::create_dir_all(base.join("config")).unwrap();
+        fs::create_dir_all(base.join(".claude")).unwrap();
+        for name in [
+            ".env",
+            "readme.md",
+            "config/.env",
+            "config/server.key",
+            "config/id_rsa",
+            "config/app.toml",
+            ".claude/settings.local.json",
+            ".claude/other.json",
+        ] {
+            fs::write(base.join(name), b"value").unwrap();
+        }
+        (tempdir, base)
+    }
+
+    async fn get_response(app: &Router, uri: &str) -> Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::HOST, "localhost:4111")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn listed_names(app: &Router, path: &str) -> Vec<String> {
+        let response = get_response(app, &format!("/list?path={path}")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn list_omits_secret_files() {
+        let (_tempdir, base) = secret_workspace();
+        let app = files_app(base);
+        assert_eq!(listed_names(&app, "").await, ["config", "readme.md"]);
+        assert_eq!(listed_names(&app, "config").await, ["app.toml"]);
+        assert_eq!(listed_names(&app, ".claude").await, ["other.json"]);
+    }
+
+    #[tokio::test]
+    async fn preview_refuses_secret_files() {
+        let (_tempdir, base) = secret_workspace();
+        let app = preview_app(base);
+        let prefix = format!("/api/workspaces/{}/files/preview", Uuid::nil());
+        for path in [".env", "config/server.key", ".claude/settings.local.json"] {
+            let response = get_response(&app, &format!("{prefix}/{path}")).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        let response = get_response(&app, &format!("{prefix}/.claude/other.json")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn download_refuses_secret_files() {
+        let (_tempdir, base) = secret_workspace();
+        let app = files_app(base);
+        for path in [
+            ".env",
+            "config/id_rsa",
+            ".claude/settings.local.json",
+            ".CLAUDE/Settings.Local.json",
+        ] {
+            let response = get_response(&app, &format!("/download?path={path}")).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        let response = get_response(&app, "/download?path=.claude/other.json").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .unwrap(),
+            "value"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_secret_names_before_existence_check() {
+        let (_tempdir, base) = secret_workspace();
+        for overwrite in [false, true] {
+            for (folder, name) in [
+                ("", ".env"),
+                ("config", "server.key"),
+                (".claude", "settings.local.json"),
+                ("config", "new.KEY"),
+            ] {
+                let err = upload_name(&base, &base.join(folder), name, overwrite)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, ApiError::Forbidden(_)),
+                    "{folder}/{name} overwrite={overwrite}"
+                );
+                assert!(!err.to_string().contains(name), "{err}");
+            }
+        }
+        assert!(matches!(
+            upload_name(&base, &base, "readme.md", false).await,
+            Err(ApiError::Conflict(_))
+        ));
+        assert_eq!(
+            upload_name(&base, &base.join(".claude"), "other.json", true)
+                .await
+                .unwrap(),
+            "other.json"
+        );
+        assert_eq!(
+            upload_name(&base, &base.join("config"), "settings.local.json", false)
+                .await
+                .unwrap(),
+            "settings.local.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn link_refuses_secret_files() {
+        let (_tempdir, base) = secret_workspace();
+        let app = files_app(base);
+        for path in [".env", "config/server.key"] {
+            let response = get_response(&app, &format!("/link?path={path}")).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        let response = get_response(&app, "/link?path=readme.md").await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     fn inputs_app(base: PathBuf) -> Router {
@@ -1614,23 +1843,36 @@ mod tests {
         fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
         fs::write(root.join("node_modules/pkg/index.js"), b"x").unwrap();
         fs::write(root.join(".secret"), b"shh").unwrap();
+        for secret in [".env", "server.key", "id_rsa", "sub/.env", "sub/server.key"] {
+            fs::write(root.join(secret), b"secret").unwrap();
+        }
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        fs::write(root.join(".claude/settings.local.json"), b"{}").unwrap();
+        fs::write(root.join(".claude/other.json"), b"{}").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("keep.txt"), root.join("link.txt")).unwrap();
 
-        let file = build_zip(root).unwrap();
-        let mut archive = zip::ZipArchive::new(file).unwrap();
-        let names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
-            .collect();
+        let zip_names = |root: &Path| -> Vec<String> {
+            let file = build_zip(root).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            (0..archive.len())
+                .map(|i| archive.by_index(i).unwrap().name().to_string())
+                .collect()
+        };
+        let names = zip_names(root);
 
         assert!(names.contains(&"keep.txt".to_string()));
         assert!(names.contains(&"sub/inner.txt".to_string()));
-        // denylisted, hidden, and symlinked entries are never archived
+        // denylisted, hidden, secret, and symlinked entries are never archived
         assert!(names.iter().all(|n| !n.contains(".git")));
         assert!(names.iter().all(|n| !n.contains("node_modules")));
         assert!(!names.contains(&".secret".to_string()));
+        for secret in [".env", "server.key", "id_rsa", "sub/.env", "sub/server.key"] {
+            assert!(!names.contains(&secret.to_string()), "{secret}");
+        }
         #[cfg(unix)]
         assert!(!names.contains(&"link.txt".to_string()));
+        assert_eq!(zip_names(&root.join(".claude")), ["other.json"]);
     }
 
     #[test]
