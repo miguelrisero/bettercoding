@@ -193,6 +193,32 @@ async fn workspace_files_routes_preserve_paths_conditionals_and_input_limits() {
         }
     }
 
+    // A `path` query that is not UTF-8 never decodes to a U+FFFD name.
+    fs::write(base.join("a\u{FFFD}b"), b"replacement character").unwrap();
+    for uri in [
+        format!("{prefix}/list?path=%FF"),
+        format!("{prefix}/download?path=a%FFb"),
+        format!("{prefix}/download-zip?path=%FF"),
+        format!("{prefix}/link?path=a%FFb"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("{prefix}/download?path=a%EF%BF%BDb"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
     let body = format!("\"{}\"", "a".repeat(256 * 1024 - 2));
     let response = app
         .clone()

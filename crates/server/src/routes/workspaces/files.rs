@@ -35,6 +35,7 @@ use chrono::{DateTime, Utc};
 use db::models::workspace::Workspace;
 use deployment::Deployment;
 use futures_util::StreamExt;
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use services::services::{container::ContainerService, file::FileError};
 use tokio::{
@@ -1076,6 +1077,22 @@ async fn guard_relay_requests(mut request: Request, next: Next) -> Result<Respon
     Ok(next.run(request).await.into_response())
 }
 
+/// `Query` decodes invalid UTF-8 into U+FFFD, which could select a file whose
+/// name holds U+FFFD, so a `path` query value must decode to valid UTF-8.
+async fn refuse_lossy_query_path(request: Request, next: Next) -> Result<Response, ApiError> {
+    let lossy = request.uri().query().is_some_and(|query| {
+        query.split('&').any(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            percent_decode_str(key).decode_utf8_lossy() == "path"
+                && percent_decode_str(value).decode_utf8().is_err()
+        })
+    });
+    if lossy {
+        return Err(ApiError::BadRequest("Invalid path encoding".to_string()));
+    }
+    Ok(next.run(request).await)
+}
+
 pub fn router(deployment: &DeploymentImpl) -> Router<DeploymentImpl> {
     Router::new()
         .route("/list", get(list_files))
@@ -1096,6 +1113,7 @@ pub fn router(deployment: &DeploymentImpl) -> Router<DeploymentImpl> {
             deployment.clone(),
             load_workspace_middleware,
         ))
+        .layer(from_fn(refuse_lossy_query_path))
         .layer(from_fn(guard_relay_requests))
 }
 

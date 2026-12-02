@@ -8883,6 +8883,7 @@ dependencies = [
  "mcp",
  "mime_guess",
  "os_info",
+ "percent-encoding",
  "preview-proxy",
  "rand 0.8.5",
  "relay-client",
