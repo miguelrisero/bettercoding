@@ -58,6 +58,16 @@ fn init_repo_main(root: &TempDir) -> PathBuf {
     let s = GitService::new();
     s.initialize_repo_with_main_branch(&path).unwrap();
     configure_user(&path, "Test User", "test@example.com");
+    // A developer's global ignore (for example `.env` or `*.bak`) must not hide
+    // test files; git skips a missing excludes file.
+    let repo = git2::Repository::open(&path).unwrap();
+    repo.config()
+        .unwrap()
+        .set_str(
+            "core.excludesFile",
+            root.path().join("no-global-excludes").to_str().unwrap(),
+        )
+        .unwrap();
     checkout_branch(&path, "main");
     path
 }
@@ -424,6 +434,36 @@ fn worktree_diff_hides_secret_file_contents() {
     assert_eq!(app.old_content.as_deref(), Some("fn main() {}\n"));
     assert_eq!(app.new_content.as_deref(), Some("fn main() { run(); }\n"));
     assert!(!format!("{diffs:?}").contains("hunter2"));
+}
+
+#[test]
+fn filtered_worktree_diff_keeps_a_rename_from_a_secret_name_hidden() {
+    let td = TempDir::new().unwrap();
+    let repo_path = init_repo_main(&td);
+    let s = GitService::new();
+    write_file(&repo_path, ".pgpass", "hunter2-pg\n");
+    let _ = s.commit(&repo_path, "baseline").unwrap();
+    create_branch(&repo_path, "feature");
+    fs::rename(repo_path.join(".pgpass"), repo_path.join("pgpass.txt")).unwrap();
+
+    let base_commit = s.get_base_commit(&repo_path, "feature", "main").unwrap();
+    // The diff stream filters by the changed path only: either side of the
+    // rename must still return the rename, so the entry stays hidden.
+    for filter in ["pgpass.txt", ".pgpass"] {
+        let diffs = s
+            .get_diffs(Path::new(&repo_path), &base_commit, Some(&[filter]))
+            .unwrap();
+        assert_eq!(diffs.len(), 1, "{filter}");
+        let d = &diffs[0];
+        assert!(matches!(d.change, DiffChangeKind::Renamed), "{filter}");
+        assert_eq!(d.old_path.as_deref(), Some(".pgpass"), "{filter}");
+        assert_eq!(d.new_path.as_deref(), Some("pgpass.txt"), "{filter}");
+        assert!(d.hidden && d.content_omitted, "{filter}");
+        assert!(
+            d.old_content.is_none() && d.new_content.is_none(),
+            "{filter}"
+        );
+    }
 }
 
 #[cfg(unix)]
