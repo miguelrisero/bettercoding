@@ -360,8 +360,17 @@ async fn serve_preview(
     if meta.len() == 0 {
         request.headers_mut().remove(header::RANGE);
     }
-    // Use the requested extension so relative URLs and the declared format agree.
-    let (content_type, class) = file_policy::preview_type(Path::new(relative));
+    // A refused name in the requested path or its target never runs as script
+    // or markup; any refusing-resolver error previews as text.
+    let (content_type, class) = if file_policy::resolve_existing_path(base, relative).is_err() {
+        (
+            "text/plain; charset=utf-8",
+            file_policy::PreviewClass::Inline,
+        )
+    } else {
+        // Use the requested extension so relative URLs and the declared format agree.
+        file_policy::preview_type(Path::new(relative))
+    };
     let csp = file_policy::preview_csp(class, request_host(request.headers()), workspace_id);
     let mime = content_type.parse().expect("static preview MIME type");
     let mut response = ServeFile::new_with_mime(&path, &mime)
@@ -1504,6 +1513,39 @@ mod tests {
             response.headers()[header::CONTENT_DISPOSITION],
             "inline; filename*=UTF-8''.env"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refused_paths_preview_as_plain_text() {
+        let (_tempdir, base) = secret_workspace();
+        fs::create_dir(base.join("docs")).unwrap();
+        std::os::unix::fs::symlink("../.env", base.join("docs/x.js")).unwrap();
+        fs::write(base.join("secrets.js"), b"value").unwrap();
+        fs::write(base.join("readme.js"), b"value").unwrap();
+        let app = preview_app(base);
+        for (path, content_type) in [
+            ("docs/x.js", "text/plain; charset=utf-8"),
+            ("secrets.js", "text/plain; charset=utf-8"),
+            ("readme.js", "text/javascript; charset=utf-8"),
+        ] {
+            let response = get_response(
+                &app,
+                &format!("/api/workspaces/{}/files/preview/{path}", Uuid::nil()),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let headers = response.headers();
+            assert_eq!(headers[header::CONTENT_TYPE], content_type, "{path}");
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert!(
+                headers[header::CONTENT_DISPOSITION]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("inline;"),
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
