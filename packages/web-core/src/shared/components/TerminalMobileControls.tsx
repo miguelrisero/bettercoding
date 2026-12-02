@@ -161,7 +161,7 @@ export function TerminalMobileControls({
     <div
       className={
         isMobile
-          ? 'relative order-first flex shrink-0 items-center justify-end gap-1 pb-1'
+          ? 'relative flex shrink-0 items-center justify-end gap-1 pb-1'
           : 'absolute top-1 right-1 z-10 flex items-center gap-1'
       }
       style={

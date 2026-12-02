@@ -491,11 +491,11 @@ export function XTermInstance({
       {/* Phones stack the touch controls in a row above the terminal; the
           container takes the remaining height and the observer refits. */}
       <div className="relative flex-1 min-h-0 max-md:flex max-md:flex-col">
+        <TerminalMobileControls terminal={liveTerminal} refit={fitTerminal} />
         <div
           ref={containerRef}
           className="w-full h-full max-md:min-h-0 max-md:flex-1"
         />
-        <TerminalMobileControls terminal={liveTerminal} refit={fitTerminal} />
       </div>
       {footer}
       {/* Touch-only hotkey row (renders null off-touch). Sits at the pane's
