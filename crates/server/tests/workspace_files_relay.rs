@@ -65,22 +65,18 @@ async fn zipped(app: &Router, prefix: &str, dir: &str, relayed: bool) -> Option<
     Some(names)
 }
 
-/// Removes the workspace short temporary directory when the test ends, also
-/// after a failed assertion. The cleanup helper supports only Linux.
-struct ShortTmpCleanup(Uuid);
+/// Own the exact directory the container uses so teardown covers every Unix target.
+#[cfg(unix)]
+fn short_tmp_fixture(workspace_id: Uuid) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
 
-impl Drop for ShortTmpCleanup {
-    fn drop(&mut self) {
-        if cfg!(target_os = "linux")
-            && let Err(error) = utils::workspace_tmp::remove(self.0)
-        {
-            if std::thread::panicking() {
-                eprintln!("could not remove the short temporary directory: {error}");
-            } else {
-                panic!("could not remove the short temporary directory: {error}");
-            }
-        }
-    }
+    let path = utils::workspace_tmp::path(workspace_id);
+    tempfile::Builder::new()
+        .prefix(path.file_name().unwrap())
+        .rand_bytes(0)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(path.parent().unwrap())
+        .unwrap()
 }
 
 #[tokio::test]
@@ -93,9 +89,12 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(&worktrees).unwrap();
     fs::create_dir_all(home.join("config")).unwrap();
+    let global_git_config = root.join("gitconfig");
+    fs::File::create(&global_git_config).unwrap();
     // This integration target owns its environment before deployment caches initialise.
-    // A private home keeps the user's global git settings and transcripts out of the fixture.
     unsafe {
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::set_var("GIT_CONFIG_GLOBAL", &global_git_config);
         std::env::set_var("BC_DATA_DIR", &data);
         std::env::set_var("BC_WORKTREE_BASE", &worktrees);
         std::env::set_var("HOME", &home);
@@ -135,7 +134,8 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
     let shutdown = CancellationToken::new();
     let deployment = LocalDeployment::new(shutdown.child_token()).await.unwrap();
     let workspace_id = Uuid::new_v4();
-    let _short_tmp = ShortTmpCleanup(workspace_id);
+    #[cfg(unix)]
+    let short_tmp = short_tmp_fixture(workspace_id);
     let workspace = Workspace::create(
         &deployment.db().pool,
         &CreateWorkspace {
@@ -307,4 +307,6 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
     );
 
     shutdown.cancel();
+    #[cfg(unix)]
+    short_tmp.close().unwrap();
 }
