@@ -219,6 +219,26 @@ async fn workspace_files_routes_preserve_paths_conditionals_and_input_limits() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
+    let upload_dir = base.join("a\u{FFFD}dir");
+    fs::create_dir(&upload_dir).unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("{prefix}/upload?path=a%FFdir"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=fixture")
+                .body(Body::from(concat!(
+                    "--fixture\r\n",
+                    "Content-Disposition: form-data; name=\"files\"; filename=\"sample.txt\"\r\n",
+                    "\r\nsample\r\n",
+                    "--fixture--\r\n",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(fs::read_dir(upload_dir).unwrap().next().is_none());
+
     let body = format!("\"{}\"", "a".repeat(256 * 1024 - 2));
     let response = app
         .clone()

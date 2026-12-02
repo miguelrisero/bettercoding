@@ -191,7 +191,14 @@ pub fn resolve_remote_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError> 
     resolve_contained(base, rel, is_refused_remote)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RESOLUTION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn resolve_contained(base: &Path, rel: &str, refused: Refusal) -> Result<PathBuf, ApiError> {
+    #[cfg(test)]
+    RESOLUTION_COUNT.with(|count| count.set(count.get() + 1));
     let cleaned = validate_relative(refused, rel)?;
     let joined = base.join(cleaned);
 

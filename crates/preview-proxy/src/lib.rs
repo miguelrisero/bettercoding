@@ -861,6 +861,8 @@ fn detect_rsc_redirect_in_body(body: &[u8]) -> Option<RscRedirectInfo> {
 
 #[cfg(test)]
 mod tests {
+    use std::{future::Future, time::Duration};
+
     use axum::{
         extract::ws::{Message, rejection::WebSocketUpgradeRejection},
         http::header::{
@@ -873,9 +875,24 @@ mod tests {
 
     use super::*;
 
+    const TUNNEL_SIGNING_HEADERS: [&str; 4] = [
+        "x-vk-sig-session",
+        "x-vk-sig-ts",
+        "x-vk-sig-nonce",
+        "x-vk-sig-signature",
+    ];
+
+    async fn network_deadline<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), future)
+            .await
+            .expect("network operation timed out")
+    }
+
     /// Serve `app` on a new loopback port.
     async fn serve(app: axum::Router) -> u16 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = network_deadline(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .await
+            .unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         port
@@ -886,19 +903,26 @@ mod tests {
         serve(axum::Router::new().fallback(move || async move { text })).await
     }
 
-    /// Answer every HTTP request and WebSocket with the WebRTC relay marker
-    /// value it arrived with, or `none`.
+    /// Report the exact relay marker set that reaches the upstream.
     async fn marker_server() -> u16 {
         serve(axum::Router::new().fallback(
             |headers: HeaderMap, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
-                let marker = headers
-                    .get(WEBRTC_RELAY_HEADER)
-                    .map_or("none", |value| value.to_str().unwrap())
-                    .to_string();
+                let marker = if headers.contains_key("x-vk-relayed")
+                    || TUNNEL_SIGNING_HEADERS.iter().any(|name| headers.contains_key(*name))
+                {
+                    "unexpected tunnel headers"
+                } else {
+                    let mut values = headers.get_all(WEBRTC_RELAY_HEADER).iter();
+                    match (values.next(), values.next()) {
+                        (None, None) => "none",
+                        (Some(value), None) if value == "1" => "1",
+                        _ => "unexpected WebRTC headers",
+                    }
+                };
                 match ws {
                     Ok(ws) => ws
                         .on_upgrade(|mut socket| async move {
-                            let _ = socket.send(Message::Text(marker.into())).await;
+                            let _ = network_deadline(socket.send(Message::Text(marker.into()))).await;
                         })
                         .into_response(),
                     Err(_) => marker.into_response(),
@@ -909,7 +933,7 @@ mod tests {
     }
 
     async fn body_text(response: Response) -> String {
-        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        let bytes = network_deadline(axum::body::to_bytes(response.into_body(), 1024))
             .await
             .unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
@@ -932,9 +956,14 @@ mod tests {
         }
         if let Some((name, value)) = marker {
             request.headers_mut().insert(name, value.parse().unwrap());
+            for name in TUNNEL_SIGNING_HEADERS {
+                request.headers_mut().insert(name, HeaderValue::from_static("fixture"));
+            }
         }
-        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let message = socket.next().await.unwrap().unwrap();
+        let (mut socket, _) = network_deadline(tokio_tungstenite::connect_async(request))
+            .await
+            .unwrap();
+        let message = network_deadline(socket.next()).await.unwrap().unwrap();
         message.into_text().unwrap().as_str().to_owned()
     }
 
@@ -975,6 +1004,9 @@ mod tests {
                 let mut request = Request::builder().uri("/hmr").header(header::HOST, host);
                 if let Some((name, value)) = marker {
                     request = request.header(name, value);
+                    for name in TUNNEL_SIGNING_HEADERS {
+                        request = request.header(name, "fixture");
+                    }
                 }
                 request.body(Body::empty()).unwrap()
             };
@@ -982,17 +1014,19 @@ mod tests {
             let not_ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
                 .await
                 .unwrap_err();
-            let response = api::proxy_api_request(
+            let response = network_deadline(api::proxy_api_request(
                 &service,
                 dev,
                 "hmr".into(),
                 Err(not_ws),
                 Request::from_parts(parts, body),
-            )
+            ))
             .await;
             assert_eq!(body_text(response).await, expected, "api {marker:?}");
-            let response =
-                proxy_subdomain_request(&service, backend_addr, 2, request(&dev_host)).await;
+            let response = network_deadline(proxy_subdomain_request(
+                &service, backend_addr, 2, request(&dev_host),
+            ))
+            .await;
             assert_eq!(body_text(response).await, expected, "subdomain {marker:?}");
             assert_eq!(
                 first_ws_message(api_proxy, None, marker).await,
@@ -1005,6 +1039,53 @@ mod tests {
                 "subdomain ws {marker:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn preview_http_client_ignores_system_proxy() {
+        const CHILD: &str = "BC_TEST_PREVIEW_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dev = text_server("direct").await;
+            let service = PreviewProxyService::new();
+            let response = network_deadline(
+                service
+                    .http_client()
+                    .get(format!("http://127.0.0.1:{dev}/"))
+                    .send(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(network_deadline(response.text()).await.unwrap(), "direct");
+            return;
+        }
+
+        let proxy = network_deadline(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .await
+            .unwrap()
+            .into_std()
+            .unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        // Only this test's child inherits the fake proxy environment.
+        let status = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::preview_http_client_ignores_system_proxy"])
+                .env(CHILD, "1")
+                .env("HTTP_PROXY", &proxy_url)
+                .env("ALL_PROXY", &proxy_url)
+                .env("NO_PROXY", "")
+                .env_remove("REQUEST_METHOD")
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .expect("proxy test child timed out")
+        .unwrap();
+        assert!(matches!(
+            proxy.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(status.success());
     }
 
     #[tokio::test]
@@ -1032,15 +1113,12 @@ mod tests {
                 .header(header::HOST, format!("{port}.localhost:{proxy}"))
                 .body(Body::empty())
                 .unwrap();
-            let response = proxy_subdomain_request(&service, backend_addr, proxy, request).await;
+            let response = network_deadline(proxy_subdomain_request(
+                &service, backend_addr, proxy, request,
+            ))
+            .await;
             assert_eq!(response.status(), status, "{port}");
-            assert_eq!(
-                axum::body::to_bytes(response.into_body(), 1024)
-                    .await
-                    .unwrap(),
-                text,
-                "{port}"
-            );
+            assert_eq!(body_text(response).await, text, "{port}");
         }
     }
 
@@ -1057,6 +1135,7 @@ mod tests {
                 StatusCode::BAD_REQUEST,
             ),
             (format!("{dev}.localhost"), "/./b", StatusCode::BAD_REQUEST),
+            (format!("{dev}.localhost"), r"/a\b", StatusCode::BAD_REQUEST),
             (
                 format!("{dev}.localhost"),
                 "/a/%2E%2e/b",
@@ -1080,7 +1159,10 @@ mod tests {
                 .header(header::HOST, &host)
                 .body(Body::empty())
                 .unwrap();
-            let response = proxy_subdomain_request(&service, backend_addr, 2, request).await;
+            let response = network_deadline(proxy_subdomain_request(
+                &service, backend_addr, 2, request,
+            ))
+            .await;
             assert_eq!(response.status(), status, "{host}{path}");
         }
     }
