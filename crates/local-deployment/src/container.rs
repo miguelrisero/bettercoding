@@ -2599,6 +2599,13 @@ impl ContainerService for LocalContainerService {
                 }
             };
 
+            // Files checks the repository directory as part of the workspace-relative path.
+            let extra_refusal: Option<for<'a> fn(&'a str) -> bool> =
+                if extra_refusal.is_some_and(|refusal| refusal(&repo.name)) {
+                    Some(|_| true)
+                } else {
+                    extra_refusal
+                };
             let stream = self
                 .create_live_diff_stream(diff_stream::DiffStreamArgs {
                     git_service: self.git().clone(),

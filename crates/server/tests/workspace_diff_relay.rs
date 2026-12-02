@@ -1,4 +1,4 @@
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{collections::HashMap, fs, path::Path, process::Command, time::Duration};
 
 use axum::{Router, http::HeaderValue};
 use db::models::{
@@ -40,7 +40,7 @@ fn short_tmp_fixture(workspace_id: Uuid) -> tempfile::TempDir {
         .unwrap()
 }
 
-async fn diff_snapshot(url: &str, marker: Option<&'static str>) -> Value {
+async fn diff_snapshots(url: &str, marker: Option<&'static str>) -> HashMap<String, Value> {
     let mut request = url.into_client_request().unwrap();
     if let Some(marker) = marker {
         request
@@ -49,18 +49,30 @@ async fn diff_snapshot(url: &str, marker: Option<&'static str>) -> Value {
     }
     timeout(Duration::from_secs(10), async {
         let (mut socket, _) = connect_async(request).await.expect("diff upgrade failed");
-        let text = socket
-            .next()
-            .await
-            .expect("diff stream closed before the snapshot")
-            .expect("diff frame failed")
-            .into_text()
-            .ok()
-            .expect("expected a text frame");
+        let mut snapshots = HashMap::new();
+        while snapshots.len() < 2 {
+            let text = socket
+                .next()
+                .await
+                .expect("diff stream closed before both snapshots")
+                .expect("diff frame failed")
+                .into_text()
+                .ok()
+                .expect("expected a text frame");
+            let frame: Value = serde_json::from_str(text.as_str())
+                .ok()
+                .expect("expected a JSON frame");
+            let patch = &frame["JsonPatch"][0];
+            if patch["op"] == "replace"
+                && let Some(repo) = patch["path"]
+                    .as_str()
+                    .and_then(|path| path.strip_prefix("/entries/"))
+            {
+                snapshots.insert(repo.to_owned(), patch["value"].clone());
+            }
+        }
         socket.close(None).await.expect("diff close failed");
-        serde_json::from_str(text.as_str())
-            .ok()
-            .expect("expected a JSON frame")
+        snapshots
     })
     .await
     .expect("diff snapshot timed out")
@@ -158,6 +170,8 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
         ],
     );
 
+    git(&root, &["clone", "--local", "--", "repo", ".kube"]);
+
     let shutdown = CancellationToken::new();
     let _shutdown_guard = shutdown.clone().drop_guard();
     let deployment = LocalDeployment::new(shutdown.child_token()).await.unwrap();
@@ -175,13 +189,17 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
     let repo = Repo::find_or_create(pool, &repo_path, "repo")
         .await
         .unwrap();
+    let refused_repo = Repo::find_or_create(pool, &root.join(".kube"), ".kube")
+        .await
+        .unwrap();
+    assert_eq!(refused_repo.name, ".kube");
     WorkspaceRepo::create_many(
         pool,
         workspace.id,
-        &[CreateWorkspaceRepo {
-            repo_id: repo.id,
+        &[repo.id, refused_repo.id].map(|repo_id| CreateWorkspaceRepo {
+            repo_id,
             target_branch: "main".into(),
-        }],
+        }),
     )
     .await
     .unwrap();
@@ -191,6 +209,7 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
         .await
         .unwrap();
     let worktree = Path::new(&workspace_root).join(&repo.name);
+    fs::write(Path::new(&workspace_root).join(".kube/README.md"), after).unwrap();
     for (path, _) in paths {
         fs::write(worktree.join(path), after).unwrap();
     }
@@ -220,8 +239,26 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
         Some(relay_webrtc::WEBRTC_RELAY_HEADER),
         Some(relay_client::RELAY_HEADER),
     ] {
-        let frame = diff_snapshot(&url, marker).await;
-        let snapshot = frame["JsonPatch"][0]["value"]
+        let snapshots = diff_snapshots(&url, marker).await;
+        let refused_snapshot = &snapshots[".kube"]["README.md"]["content"];
+        assert_eq!(refused_snapshot["change"].as_str(), Some("modified"));
+        assert_eq!(refused_snapshot["oldPath"].as_str(), Some(".kube/README.md"));
+        assert_eq!(refused_snapshot["newPath"].as_str(), Some(".kube/README.md"));
+        assert_eq!(
+            refused_snapshot["contentOmitted"].as_bool(),
+            Some(marker.is_some()),
+            ".kube/README.md, marker={marker:?}"
+        );
+        assert_eq!(refused_snapshot["hidden"].as_bool(), Some(marker.is_some()));
+        if marker.is_some() {
+            assert!(refused_snapshot["oldContent"].is_null(), "old contents sent");
+            assert!(refused_snapshot["newContent"].is_null(), "new contents sent");
+        } else {
+            assert!(refused_snapshot["oldContent"].as_str() == Some(before));
+            assert!(refused_snapshot["newContent"].as_str() == Some(after));
+        }
+
+        let snapshot = snapshots[&repo.name]
             .as_object()
             .expect("expected a repo snapshot");
         for (path, remote_only) in paths {
