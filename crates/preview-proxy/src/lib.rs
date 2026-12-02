@@ -41,8 +41,10 @@ impl Default for PreviewProxyService {
 
 impl PreviewProxyService {
     pub fn new() -> Self {
+        // Every upstream is a loopback address, so a system proxy must not see it.
         let http_client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .expect("failed to build preview proxy HTTP client");
         Self { http_client }
