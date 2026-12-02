@@ -52,6 +52,36 @@ pub fn is_denied_component(name: &str) -> bool {
         .any(|denied| denied.eq_ignore_ascii_case(name))
 }
 
+/// Case-insensitive secret-file names: secrets are never served by the Files browser.
+pub fn is_secret_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with(".env")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || (name.starts_with("id_") && (!name.contains('.') || name.ends_with(".pub")))
+        || name.starts_with("credentials")
+        || matches!(
+            name.as_str(),
+            ".npmrc" | ".netrc" | "auth.json" | ".mcp.json"
+        )
+}
+
+/// True if the Files routes must refuse the component `name` whose parent
+/// component is `parent`: denied directories, secret names, and Claude's
+/// `.claude/settings.local.json`.
+pub fn is_refused(parent: Option<&str>, name: &str) -> bool {
+    is_denied_component(name)
+        || is_secret_name(name)
+        || (name.eq_ignore_ascii_case("settings.local.json")
+            && parent.is_some_and(|parent| parent.eq_ignore_ascii_case(".claude")))
+}
+
+/// The 403 for a refused name. The text is fixed so a symlink never reveals
+/// the name it resolves to.
+pub fn refused_error() -> ApiError {
+    ApiError::Forbidden("Access to this file is not allowed".to_string())
+}
+
 /// True for dotfiles/dot-dirs, which are hidden from listings by default. The
 /// upload drop folder is exempt so users can browse what they uploaded.
 pub fn is_hidden(name: &str) -> bool {
@@ -59,22 +89,22 @@ pub fn is_hidden(name: &str) -> bool {
 }
 
 /// Validate a caller-supplied relative path string. Rejects absolute paths,
-/// `..`/root/prefix components, non-UTF-8 segments, and denied components
-/// (`.git`, `node_modules`). `.`/empty segments are ignored. Returns the cleaned
+/// `..`/root/prefix components, non-UTF-8 segments, and refused components
+/// (see [`is_refused`]). `.`/empty segments are ignored. Returns the cleaned
 /// relative `PathBuf` (no filesystem access).
 fn validate_relative(rel: &str) -> Result<PathBuf, ApiError> {
     let mut out = PathBuf::new();
+    let mut parent = None;
     for comp in Path::new(rel).components() {
         match comp {
             Component::Normal(seg) => {
                 let s = seg
                     .to_str()
                     .ok_or_else(|| ApiError::BadRequest("Invalid path encoding".to_string()))?;
-                if is_denied_component(s) {
-                    return Err(ApiError::Forbidden(format!(
-                        "Access to '{s}' is not allowed"
-                    )));
+                if is_refused(parent, s) {
+                    return Err(refused_error());
                 }
+                parent = Some(s);
                 out.push(seg);
             }
             Component::CurDir => {}
@@ -111,21 +141,21 @@ pub fn resolve_existing_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError
     }
 
     // Re-check the *canonical* (symlink-resolved) components against the
-    // denylist: a symlink under the worktree could resolve to `.git`/`node_modules`
-    // while staying under canonical_base, bypassing the validate_relative check.
+    // refusal rule: a symlink under the worktree could resolve to `.git` or a
+    // secret file while staying under canonical_base, bypassing validate_relative.
     let canonical_rel = canonical
         .strip_prefix(&canonical_base)
         .map_err(|_| ApiError::File(FileError::NotFound))?;
+    let mut parent = None;
     for comp in canonical_rel.components() {
         if let Component::Normal(seg) = comp {
             let s = seg
                 .to_str()
                 .ok_or_else(|| ApiError::BadRequest("Invalid path encoding".to_string()))?;
-            if is_denied_component(s) {
-                return Err(ApiError::Forbidden(format!(
-                    "Access to '{s}' is not allowed"
-                )));
+            if is_refused(parent, s) {
+                return Err(refused_error());
             }
+            parent = Some(s);
         }
     }
 
@@ -438,6 +468,116 @@ mod tests {
     }
     fn is_not_found(err: &ApiError) -> bool {
         matches!(err, ApiError::File(FileError::NotFound))
+    }
+
+    #[test]
+    fn secret_names_match_case_insensitively() {
+        for name in [
+            ".env",
+            ".env.local",
+            ".ENV.production",
+            "server.pem",
+            "server.key",
+            "SERVER.KEY",
+            "id_rsa",
+            "id_ed25519",
+            "id_rsa.pub",
+            "ID_RSA",
+            "credentials",
+            "credentials.json",
+            "credentials-service",
+            ".npmrc",
+            ".netrc",
+            "auth.json",
+            ".mcp.json",
+            ".NPMRC",
+        ] {
+            assert!(is_secret_name(name), "{name}");
+        }
+        for name in [
+            "id_mapping.rs",
+            ".scratch",
+            "env.md",
+            "key.rs",
+            "monkey.md",
+            "keys.txt",
+            "my.env",
+            "settings.local.json",
+            "npmrc",
+            "auth.json.md",
+        ] {
+            assert!(!is_secret_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn refuses_claude_local_settings_only_under_claude() {
+        assert!(is_refused(Some(".claude"), "settings.local.json"));
+        assert!(is_refused(Some(".Claude"), "Settings.Local.json"));
+        assert!(!is_refused(Some(".claude"), "other.json"));
+        assert!(!is_refused(Some(".claude"), "settings.json"));
+        assert!(!is_refused(Some("config"), "settings.local.json"));
+        assert!(!is_refused(None, "settings.local.json"));
+        assert!(is_refused(None, ".git"));
+        assert!(is_refused(None, ".env"));
+    }
+
+    #[test]
+    fn rejects_secret_paths_and_keeps_other_claude_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(base.join(".claude")).unwrap();
+        fs::create_dir_all(base.join("config")).unwrap();
+        for name in [
+            ".env",
+            "config/server.key",
+            "config/id_rsa",
+            ".claude/settings.local.json",
+            ".claude/other.json",
+        ] {
+            fs::write(base.join(name), b"x").unwrap();
+        }
+        for path in [
+            ".env",
+            "./.env",
+            "config/server.key",
+            "config/id_rsa",
+            ".claude/settings.local.json",
+            "missing/.env",
+        ] {
+            let err = resolve_existing_path(&base, path).unwrap_err();
+            assert!(is_forbidden(&err), "{path}");
+        }
+        assert_eq!(
+            resolve_existing_path(&base, ".claude/other.json").unwrap(),
+            base.join(".claude/other.json")
+        );
+        let absolute = base.join(".env");
+        let err = resolve_link_path(&base, absolute.to_str().unwrap()).unwrap_err();
+        assert!(is_forbidden(&err));
+        assert!(is_forbidden(&resolve_link_path(&base, ".env").unwrap_err()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_to_secret_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        fs::write(base.join(".env.production"), b"x").unwrap();
+        fs::create_dir_all(base.join(".claude")).unwrap();
+        fs::write(base.join(".claude/settings.local.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(base.join(".env.production"), base.join("env.txt")).unwrap();
+        std::os::unix::fs::symlink(base.join(".claude"), base.join("claude")).unwrap();
+        for path in ["env.txt", "claude/settings.local.json"] {
+            let err = resolve_existing_path(&base, path).unwrap_err();
+            assert!(is_forbidden(&err), "{path}");
+            // The 403 text must not reveal the resolved name behind a symlink.
+            let message = err.to_string();
+            assert!(
+                !message.contains(".env") && !message.contains("settings.local"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
