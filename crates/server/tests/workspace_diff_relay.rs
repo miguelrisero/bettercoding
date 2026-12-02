@@ -242,8 +242,14 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
         let snapshots = diff_snapshots(&url, marker).await;
         let refused_snapshot = &snapshots[".kube"]["README.md"]["content"];
         assert_eq!(refused_snapshot["change"].as_str(), Some("modified"));
-        assert_eq!(refused_snapshot["oldPath"].as_str(), Some(".kube/README.md"));
-        assert_eq!(refused_snapshot["newPath"].as_str(), Some(".kube/README.md"));
+        assert_eq!(
+            refused_snapshot["oldPath"].as_str(),
+            Some(".kube/README.md")
+        );
+        assert_eq!(
+            refused_snapshot["newPath"].as_str(),
+            Some(".kube/README.md")
+        );
         assert_eq!(
             refused_snapshot["contentOmitted"].as_bool(),
             Some(marker.is_some()),
@@ -251,8 +257,14 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
         );
         assert_eq!(refused_snapshot["hidden"].as_bool(), Some(marker.is_some()));
         if marker.is_some() {
-            assert!(refused_snapshot["oldContent"].is_null(), "old contents sent");
-            assert!(refused_snapshot["newContent"].is_null(), "new contents sent");
+            assert!(
+                refused_snapshot["oldContent"].is_null(),
+                "old contents sent"
+            );
+            assert!(
+                refused_snapshot["newContent"].is_null(),
+                "new contents sent"
+            );
         } else {
             assert!(refused_snapshot["oldContent"].as_str() == Some(before));
             assert!(refused_snapshot["newContent"].as_str() == Some(after));
