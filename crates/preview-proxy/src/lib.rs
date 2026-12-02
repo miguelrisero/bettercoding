@@ -21,7 +21,7 @@ use ws_bridge::{UpstreamWsConnectError, WsBridgeError, bridge_axum_ws, connect_u
 
 pub use crate::proxy_common::{UpstreamWsUrl, WEBRTC_RELAY_HEADER, is_relayed};
 use crate::proxy_common::{
-    build_local_upstream_url, extract_ws_protocols, normalized_proxy_path,
+    build_local_upstream_url, extract_ws_protocols, has_dot_segment, normalized_proxy_path,
     should_forward_request_header,
 };
 
@@ -406,6 +406,9 @@ pub async fn proxy_subdomain_request(
             refuse_own_listener(target.port, [Some(backend_addr.port()), Some(proxy_port)])
     {
         return refused;
+    }
+    if has_dot_segment(request.uri().path()) {
+        return (StatusCode::BAD_REQUEST, "Invalid preview path").into_response();
     }
 
     let path = normalized_proxy_path(request.uri().path()).to_string();
@@ -1036,6 +1039,47 @@ mod tests {
                 text,
                 "{port}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn subdomain_proxy_refuses_dot_segments() {
+        let dev = text_server("dev").await;
+        let service = PreviewProxyService::new();
+        let backend_addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let relay_host = format!("{dev}--{}.localhost", Uuid::nil());
+        for (host, path, status) in [
+            (
+                format!("{dev}.localhost"),
+                "/a/../b",
+                StatusCode::BAD_REQUEST,
+            ),
+            (format!("{dev}.localhost"), "/./b", StatusCode::BAD_REQUEST),
+            (
+                format!("{dev}.localhost"),
+                "/a/%2E%2e/b",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("{dev}.localhost"),
+                "/a/.%2e",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                relay_host.clone(),
+                "/../../workspaces",
+                StatusCode::BAD_REQUEST,
+            ),
+            (relay_host, "/%2e%2e/workspaces", StatusCode::BAD_REQUEST),
+            (format!("{dev}.localhost"), "/a/..b/.c", StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .uri(path)
+                .header(header::HOST, &host)
+                .body(Body::empty())
+                .unwrap();
+            let response = proxy_subdomain_request(&service, backend_addr, 2, request).await;
+            assert_eq!(response.status(), status, "{host}{path}");
         }
     }
 
