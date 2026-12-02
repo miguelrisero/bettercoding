@@ -6,7 +6,8 @@
 //! or rate limit. Each tick this:
 //!
 //! 1. **Delivers** any due [`ScheduledWakeup`] by typing the continuation prompt
-//!    into the live tmux pane (or re-parking it if the session died).
+//!    into the live tmux pane. If the session died, a manual wake-up re-parks
+//!    for the next attach and an automatic retry waits for a live pane.
 //! 2. **Detects** limit banners in every enabled workspace's pane and schedules
 //!    a wake-up: a short retry for a transient rate limit, or a wake at the
 //!    parsed reset time for a usage-window limit.
@@ -406,15 +407,20 @@ async fn deliver_due_wakeups(db: &DBService, _now: DateTime<Utc>) -> Result<(), 
             .or_else(|| policy.as_ref().map(|p| p.continuation_prompt.clone()))
             .unwrap_or_else(|| LoopAutomation::DEFAULT_CONTINUATION.to_string());
 
-        // The tmux session may have been reaped before a long usage-window wake
-        // came due — re-park the prompt so the next attach delivers it.
+        // The tmux session may have exited before the wake-up came due. An
+        // automatic retry waits here for a live pane, where turning the loop OFF
+        // still cancels it. A manual wake-up re-parks so the next attach
+        // delivers it.
         if !cli_tmux_session_exists(wid).await {
+            if is_limit {
+                continue;
+            }
             let outcome = repark_prompt(pool, wid, &prompt).await;
-            if wakeup_stays_pending(&outcome, is_limit) {
+            if wakeup_stays_pending(&outcome) {
                 // Not re-parked and not deliverable now (transient DB error, or
-                // a manual wake-up blocked behind an already-parked prompt):
-                // leave it pending so a later tick delivers it, rather than
-                // marking it fired and dropping the user's prompt.
+                // blocked behind an already-parked prompt): leave it pending so
+                // a later tick delivers it, rather than marking it fired and
+                // dropping the user's prompt.
                 tracing::warn!(
                     "loop: workspace {wid} session gone; wake-up not re-parked ({outcome:?}), \
                      leaving pending"
@@ -489,16 +495,21 @@ async fn deliver_due_wakeups(db: &DBService, _now: DateTime<Utc>) -> Result<(), 
                 "loop: delivered {} wake-up to workspace {wid}",
                 wakeup.kind.as_str()
             );
+        } else if is_limit {
+            // Never park an automatic retry on a session row: OFF could not
+            // cancel it there. Detection schedules a new retry while the banner
+            // stays.
+            tracing::warn!("loop: failed to deliver automatic retry to workspace {wid}");
         } else {
             // Delivery failed (e.g. tmux rejected an over-long send). Re-park the
             // prompt so the next terminal attach delivers it rather than dropping
             // the wake-up — mirrors the session-gone branch above.
             tracing::warn!("loop: failed to deliver wake-up to workspace {wid}; re-parking");
             let outcome = repark_prompt(pool, wid, &prompt).await;
-            if wakeup_stays_pending(&outcome, is_limit) {
-                // Transient DB error, or a manual wake-up blocked behind an
-                // already-parked prompt: leave it pending for a later tick
-                // instead of marking it fired and dropping it.
+            if wakeup_stays_pending(&outcome) {
+                // Transient DB error, or blocked behind an already-parked
+                // prompt: leave it pending for a later tick instead of marking
+                // it fired and dropping it.
                 tracing::warn!(
                     "loop: wake-up for workspace {wid} not re-parked ({outcome:?}); leaving pending"
                 );
@@ -517,10 +528,9 @@ enum ReparkOutcome {
     /// This wake-up's prompt is now parked for the next attach to deliver.
     Parked,
     /// The workspace already had an undelivered prompt parked, so this wake-up's
-    /// prompt was NOT parked (the parked one delivers first). Fine to drop a
-    /// limit-kind continuation (the loop re-detects its banner afterwards), but
-    /// a MANUAL wake-up is the user's explicit prompt and must not be dropped —
-    /// the caller leaves it pending until the slot frees.
+    /// prompt was NOT parked (the parked one delivers first). A manual wake-up
+    /// is the user's explicit prompt and must not be dropped — the caller
+    /// leaves it pending until the slot frees.
     AlreadyParked,
     /// No session row exists to park on — nothing more the loop can do.
     NoSession,
@@ -529,18 +539,18 @@ enum ReparkOutcome {
     Failed,
 }
 
-/// Best-effort: park `prompt` on the workspace's latest session so a terminal
-/// attach delivers it (the attach path pastes a parked prompt into a live
-/// agent pane, or hands it to the next fresh launch). Shared by both wake-up
-/// failure branches so the re-park policy has exactly one owner.
+/// Best-effort: park a manual wake-up's `prompt` on the workspace's latest
+/// session so a terminal attach delivers it (the attach path pastes a parked
+/// prompt into a live agent pane, or hands it to the next fresh launch). Shared
+/// by both wake-up failure branches so the re-park policy has exactly one
+/// owner. Automatic retries never park here.
 ///
 /// Parks only when the workspace has NO undelivered prompt anywhere: attach
 /// delivery peeks the workspace's newest pending prompt across ALL its session
-/// rows ([`Session::peek_pending_cli_prompt_for_workspace`]), so parking
-/// continuation boilerplate onto a newer, empty session while an OLDER session
-/// still holds an undelivered user prompt would let the continuation be
-/// delivered first. Skipping keeps the user prompt ahead; the loop re-detects
-/// its limit banner afterwards.
+/// rows ([`Session::peek_pending_cli_prompt_for_workspace`]), so parking onto a
+/// newer, empty session while an OLDER session still holds an undelivered
+/// prompt would let this one be delivered first. Skipping keeps the older
+/// prompt ahead.
 async fn repark_prompt(pool: &sqlx::SqlitePool, wid: Uuid, prompt: &str) -> ReparkOutcome {
     // Workspace-scoped guard, matching the workspace-scoped delivery peek — not
     // just the latest session row's slot (which `set_pending_cli_prompt_if_empty`
@@ -584,18 +594,12 @@ async fn repark_prompt(pool: &sqlx::SqlitePool, wid: Uuid, prompt: &str) -> Repa
     }
 }
 
-/// Whether a wake-up whose re-park had this `outcome` must be left PENDING (not
-/// marked fired). A transient DB error always retries. `AlreadyParked` drops a
-/// limit-kind continuation (self-heals — the loop re-detects its banner) but
-/// keeps a MANUAL wake-up pending, since a manual wake-up is the user's explicit
-/// prompt and there is no second parking slot to hold it while the existing
-/// prompt delivers.
-fn wakeup_stays_pending(outcome: &ReparkOutcome, is_limit: bool) -> bool {
-    match outcome {
-        ReparkOutcome::Failed => true,
-        ReparkOutcome::AlreadyParked => !is_limit,
-        ReparkOutcome::Parked | ReparkOutcome::NoSession => false,
-    }
+/// Whether a manual wake-up whose re-park had this `outcome` must be left
+/// PENDING (not marked fired). A transient DB error retries. `AlreadyParked`
+/// also waits: the wake-up is the user's explicit prompt and there is no
+/// second parking slot to hold it while the existing prompt delivers.
+fn wakeup_stays_pending(outcome: &ReparkOutcome) -> bool {
+    matches!(outcome, ReparkOutcome::Failed | ReparkOutcome::AlreadyParked)
 }
 
 /// Scan each enabled workspace's pane and schedule a wake-up on a fresh limit.
@@ -757,19 +761,13 @@ mod tests {
     }
 
     #[test]
-    fn wakeup_pending_policy_keeps_manual_but_drops_limit_when_already_parked() {
-        // Transient DB error: always retry, regardless of kind.
-        assert!(wakeup_stays_pending(&ReparkOutcome::Failed, true));
-        assert!(wakeup_stays_pending(&ReparkOutcome::Failed, false));
-        // Already-parked: a limit continuation self-heals (re-detected), so
-        // drop it; a manual wake-up is the user's prompt, so keep it pending.
-        assert!(!wakeup_stays_pending(&ReparkOutcome::AlreadyParked, true));
-        assert!(wakeup_stays_pending(&ReparkOutcome::AlreadyParked, false));
-        // Parked / no-session are final for both kinds.
-        assert!(!wakeup_stays_pending(&ReparkOutcome::Parked, true));
-        assert!(!wakeup_stays_pending(&ReparkOutcome::Parked, false));
-        assert!(!wakeup_stays_pending(&ReparkOutcome::NoSession, true));
-        assert!(!wakeup_stays_pending(&ReparkOutcome::NoSession, false));
+    fn manual_wakeup_stays_pending_until_it_parks() {
+        // Transient DB error, or a prompt already parked: keep the user's prompt.
+        assert!(wakeup_stays_pending(&ReparkOutcome::Failed));
+        assert!(wakeup_stays_pending(&ReparkOutcome::AlreadyParked));
+        // Parked / no-session are final.
+        assert!(!wakeup_stays_pending(&ReparkOutcome::Parked));
+        assert!(!wakeup_stays_pending(&ReparkOutcome::NoSession));
     }
 
     #[test]
