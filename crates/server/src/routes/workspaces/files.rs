@@ -164,7 +164,7 @@ async fn canonical_workspace(
 /// Set by [`guard_relay_requests`] on every Files request: true when the
 /// request arrived through the WebRTC host relay.
 #[derive(Clone, Copy, Debug)]
-struct HostRelayed(bool);
+pub struct HostRelayed(pub bool);
 
 /// Resolve a viewer read: host-relay requests keep the refusing resolver.
 #[allow(clippy::result_large_err)]
