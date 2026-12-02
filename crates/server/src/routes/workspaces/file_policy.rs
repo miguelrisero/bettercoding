@@ -3,9 +3,12 @@
 //!
 //! Every list/download/zip/upload handler routes filesystem access through these
 //! helpers so the rules live in exactly one auditable place. The core guarantee:
-//! a caller-supplied relative path can never escape the workspace worktree root,
-//! reach git/control directories or secret file names (see `is_refused` in
-//! `crates/utils/src/path.rs`), or follow a symlink out of bounds.
+//! a caller-supplied relative path can never escape the workspace worktree root
+//! or follow a symlink out of bounds. The viewer reads ([`resolve_viewer_path`])
+//! open every name inside the root, including dot files, `.git`, `node_modules`
+//! and secret file names. Writes and share links ([`resolve_existing_path`])
+//! refuse git/control directories and secret file names (see `is_refused` in
+//! `crates/utils/src/path.rs`).
 //!
 //! These helpers return `Result<_, ApiError>`; `ApiError` is a large enum, so
 //! `clippy::result_large_err` is allowed module-wide (matching `error.rs`'s
@@ -19,7 +22,7 @@ use std::{
 
 use services::services::file::FileError;
 // The refused-name rule is shared with the workspace diff stream (crates/git).
-pub use utils::path::{is_refused, is_secret_name};
+pub use utils::path::{is_denied_component, is_refused, is_secret_name};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -52,19 +55,31 @@ pub fn refused_error() -> ApiError {
     ApiError::Forbidden("Access to this file is not allowed".to_string())
 }
 
-/// True for dotfiles/dot-dirs, which are hidden from listings by default. The
-/// upload drop folder is exempt so users can browse what they uploaded.
+/// True for dotfiles/dot-dirs. The upload drop folder is exempt so users can
+/// browse what they uploaded.
 pub fn is_hidden(name: &str) -> bool {
     name.starts_with('.') && name != UPLOADS_DIR
 }
 
-/// Check one path segment: 400 for non-UTF-8, then 403 if it is refused under
-/// `parent`. On success the segment becomes the next segment's parent.
-fn refuse_segment<'a>(parent: &mut Option<&'a str>, seg: &'a OsStr) -> Result<(), ApiError> {
+/// Decides whether the component `name` under `parent` is refused.
+type Refusal = fn(Option<&str>, &str) -> bool;
+
+/// The viewer refuses no name.
+fn refuse_nothing(_: Option<&str>, _: &str) -> bool {
+    false
+}
+
+/// Check one path segment: 400 for non-UTF-8, then 403 if `refused` matches it
+/// under `parent`. On success the segment becomes the next segment's parent.
+fn refuse_segment<'a>(
+    refused: Refusal,
+    parent: &mut Option<&'a str>,
+    seg: &'a OsStr,
+) -> Result<(), ApiError> {
     let s = seg
         .to_str()
         .ok_or_else(|| ApiError::BadRequest("Invalid path encoding".to_string()))?;
-    if is_refused(*parent, s) {
+    if refused(*parent, s) {
         return Err(refused_error());
     }
     *parent = Some(s);
@@ -73,27 +88,27 @@ fn refuse_segment<'a>(parent: &mut Option<&'a str>, seg: &'a OsStr) -> Result<()
 
 /// Run [`refuse_segment`] over the named segments of `path`, skipping `.`,
 /// `..` and the root.
-fn refuse_segments(path: &Path) -> Result<(), ApiError> {
+fn refuse_segments(refused: Refusal, path: &Path) -> Result<(), ApiError> {
     let mut parent = None;
     for comp in path.components() {
         if let Component::Normal(seg) = comp {
-            refuse_segment(&mut parent, seg)?;
+            refuse_segment(refused, &mut parent, seg)?;
         }
     }
     Ok(())
 }
 
 /// Validate a caller-supplied relative path string. Rejects absolute paths,
-/// `..`/root/prefix components, non-UTF-8 segments, and refused components
-/// (see [`is_refused`]). `.`/empty segments are ignored. Returns the cleaned
+/// `..`/root/prefix components, non-UTF-8 segments, and components that
+/// `refused` matches. `.`/empty segments are ignored. Returns the cleaned
 /// relative `PathBuf` (no filesystem access).
-fn validate_relative(rel: &str) -> Result<PathBuf, ApiError> {
+fn validate_relative(refused: Refusal, rel: &str) -> Result<PathBuf, ApiError> {
     let mut out = PathBuf::new();
     let mut parent = None;
     for comp in Path::new(rel).components() {
         match comp {
             Component::Normal(seg) => {
-                refuse_segment(&mut parent, seg)?;
+                refuse_segment(refused, &mut parent, seg)?;
                 out.push(seg);
             }
             Component::CurDir => {}
@@ -107,17 +122,29 @@ fn validate_relative(rel: &str) -> Result<PathBuf, ApiError> {
     Ok(out)
 }
 
-/// Resolve `rel` under `base` for a READ (list/download/zip): the target must
-/// exist. Canonicalizes both sides and enforces containment. Any canonicalize
-/// error is a hard reject (never falls back to the raw join). Returns the
-/// canonical absolute path.
+/// Resolve `rel` under `base` with the refusing rule (see [`is_refused`]): the
+/// target must exist. Used by upload targets, share links and input images.
+/// Canonicalizes both sides and enforces containment. Any canonicalize error is
+/// a hard reject (never falls back to the raw join). Returns the canonical
+/// absolute path.
 ///
 /// A residual check-then-open symlink TOCTOU remains (a worktree process could
 /// swap a component to an escaping symlink after this returns). This is accepted
 /// for the local single-user threat model — the user already owns the machine
 /// and worktree, so escaping it grants no access they don't already have.
 pub fn resolve_existing_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError> {
-    let cleaned = validate_relative(rel)?;
+    resolve_contained(base, rel, is_refused)
+}
+
+/// Resolve `rel` under `base` for a viewer READ (list/preview/download/zip):
+/// the same traversal, non-UTF-8, containment and symlink-escape checks as
+/// [`resolve_existing_path`], with no name refusal.
+pub fn resolve_viewer_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError> {
+    resolve_contained(base, rel, refuse_nothing)
+}
+
+fn resolve_contained(base: &Path, rel: &str, refused: Refusal) -> Result<PathBuf, ApiError> {
+    let cleaned = validate_relative(refused, rel)?;
     let joined = base.join(cleaned);
 
     let canonical =
@@ -135,7 +162,7 @@ pub fn resolve_existing_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError
     let canonical_rel = canonical
         .strip_prefix(&canonical_base)
         .map_err(|_| ApiError::File(FileError::NotFound))?;
-    refuse_segments(canonical_rel)?;
+    refuse_segments(refused, canonical_rel)?;
 
     Ok(canonical)
 }
@@ -277,7 +304,7 @@ pub fn resolve_link_path(base: &Path, path: &str) -> Result<PathBuf, ApiError> {
             }
             stripped => {
                 if let Ok(inside) = stripped {
-                    refuse_segments(inside)?;
+                    refuse_segments(is_refused, inside)?;
                 }
                 std::fs::canonicalize(path)
                     .map_err(|_| ApiError::File(FileError::NotFound))?
@@ -698,6 +725,33 @@ mod tests {
         // A symlink that escapes base must be rejected (canonicalize + starts_with).
         let err = resolve_existing_path(&base, "link/secret.txt").unwrap_err();
         assert!(is_not_found(&err));
+    }
+
+    #[test]
+    fn viewer_path_keeps_containment() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for path in ["../etc/passwd", "/etc/passwd", "sub/../../escape"] {
+            let err = resolve_viewer_path(&base, path).unwrap_err();
+            assert!(is_bad_request(&err), "{path}");
+        }
+        #[cfg(unix)]
+        {
+            let base = fs::canonicalize(&base).unwrap();
+            fs::write(outside.join("notes.txt"), b"x").unwrap();
+            fs::write(base.join(".env"), b"x").unwrap();
+            std::os::unix::fs::symlink(&outside, base.join("escape")).unwrap();
+            std::os::unix::fs::symlink(base.join(".env"), base.join("env.txt")).unwrap();
+            let err = resolve_viewer_path(&base, "escape/notes.txt").unwrap_err();
+            assert!(is_not_found(&err));
+            assert_eq!(
+                resolve_viewer_path(&base, "env.txt").unwrap(),
+                base.join(".env")
+            );
+        }
     }
 
     #[test]
