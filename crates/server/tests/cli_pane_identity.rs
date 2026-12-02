@@ -4853,11 +4853,11 @@ async fn guarded_restore_rejects_wrong_processes(
                 };
                 // Mirrors CLAUDE_CONFIRMATION_TIMEOUT in local-deployment/src/pty.rs.
                 const CONFIRMATION_TIMEOUT: u64 = 30;
-                // Mirrors the TERM grace in reap_failed_resume in local-deployment/src/pty.rs.
+                // Mirrors RESUME_TERM_GRACE in local-deployment/src/pty.rs.
                 const TERM_GRACE: u64 = 2;
-                // Mirrors the confirmed poll interval in supervise_claude_child in pty.rs.
-                // Allow two intervals for the two-tick rule.
-                const CONFIRMED_TICK: u64 = 2;
+                // Mirrors CONFIRMED_POLL_INTERVAL in local-deployment/src/pty.rs.
+                // Allow one interval for persistence and one poll to observe it.
+                const CONFIRMED_TICK: u64 = 1 + 1;
                 // Also covers the SQLite commit between launcher spawn and the clock in pty.rs.
                 const MARGIN: u64 = 15;
                 let helper_deadline = launcher_seen.unwrap()

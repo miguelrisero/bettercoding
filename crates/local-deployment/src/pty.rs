@@ -291,6 +291,10 @@ const CLAUDE_RESUME_COMMAND: &str = "claude-resume";
 const CLAUDE_RESUME_BLOCKED: i32 = 125;
 #[cfg(target_os = "linux")]
 const CLAUDE_CONFIRMATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(target_os = "linux")]
+const CONFIRMED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const RESUME_TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Error)]
@@ -1630,7 +1634,7 @@ fn supervise_claude_child(
 
     let mut native = HashMap::new();
     let mut native_status = None;
-    let mut mismatch_ticks = 0u8;
+    let mut mismatch_since: Option<Instant> = None;
     let result = (|| loop {
         anyhow::ensure!(
             PENDING.load(Ordering::Relaxed) & (1 << libc::SIGUSR1) == 0,
@@ -1737,25 +1741,30 @@ fn supervise_claude_child(
         {
             return Ok(native_status.unwrap_or(status));
         }
-        // Wait for two ticks because Linux can clear argv before the pidfd reports exit.
-        mismatch_ticks = if live_mismatch && !live_native {
-            mismatch_ticks.saturating_add(1)
+        let now = Instant::now();
+        // Linux can clear argv before the pidfd reports exit. Early wakes must not shorten the wait.
+        if live_mismatch && !live_native {
+            mismatch_since.get_or_insert(now);
         } else {
-            0
-        };
+            mismatch_since = None;
+        }
         if confirmed
             && launcher_status.is_none()
-            && mismatch_ticks >= 2
-            && Instant::now() >= confirmation_deadline
+            && now >= confirmation_deadline
+            && mismatch_since.is_some_and(|since| now - since >= CONFIRMED_POLL_INTERVAL)
         {
             return Err(ClaudeIdentityLost.into());
         }
         // A signal during ppoll interrupts it. A signal just before ppoll waits at most one tick.
         // A launcher or native exit wakes it at once, so the lock follows Claude's exit.
-        let interval = if confirmed { 1_000_000_000 } else { 25_000_000 };
+        let interval = if confirmed {
+            CONFIRMED_POLL_INTERVAL
+        } else {
+            std::time::Duration::from_millis(25)
+        };
         let timeout = libc::timespec {
-            tv_sec: interval / 1_000_000_000,
-            tv_nsec: interval % 1_000_000_000,
+            tv_sec: interval.as_secs() as libc::time_t,
+            tv_nsec: interval.subsec_nanos() as _,
         };
         let mut exits = native
             .iter()
@@ -2002,7 +2011,7 @@ fn signal_resume_descendants(root: u32, signal: i32) {
 #[cfg(target_os = "linux")]
 fn reap_failed_resume() {
     // Kill from the leaves up. The subreaper catches children that fork or detach.
-    let grace = Instant::now() + std::time::Duration::from_secs(2);
+    let grace = Instant::now() + RESUME_TERM_GRACE;
     loop {
         signal_resume_descendants(
             std::process::id(),
@@ -6203,6 +6212,8 @@ mod tests {
         };
 
         const NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
+        let decision_bound = CLAUDE_CONFIRMATION_TIMEOUT + 2 * CONFIRMED_POLL_INTERVAL;
+        let cleanup_allowance = RESUME_TERM_GRACE + Duration::from_secs(3);
         if run_supervisor_fixture(name) {
             return;
         }
@@ -6231,8 +6242,7 @@ mod tests {
                         .spawn()?;
                     launcher.set(child.id());
                     release.replace(child.stdin.take());
-                    release_at
-                        .set(Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT + Duration::from_secs(3));
+                    release_at.set(Instant::now() + decision_bound + cleanup_allowance);
                     Ok(child)
                 },
                 Ok,
