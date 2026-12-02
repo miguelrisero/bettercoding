@@ -319,11 +319,15 @@ async fn serve_preview(
     base: &Path,
     relative: &str,
     workspace_id: Uuid,
-    request: Request,
+    mut request: Request,
 ) -> Result<Response, ApiError> {
     let path = file_policy::resolve_existing_path(base, relative)?;
-    if !path.is_file() {
+    let Some(meta) = std::fs::metadata(&path).ok().filter(|meta| meta.is_file()) else {
         return Err(ApiError::File(FileError::NotFound));
+    };
+    // ServeFile answers a range on an empty file with 206 and a body it never sends.
+    if meta.len() == 0 {
+        request.headers_mut().remove(header::RANGE);
     }
     // Use the requested extension so relative URLs and the declared format agree.
     let (content_type, class) = file_policy::preview_type(Path::new(relative));
@@ -1162,6 +1166,40 @@ mod tests {
         );
         assert!(
             axum::body::to_bytes(response.into_body(), 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_serves_empty_file_to_range_request_as_ok() {
+        let tempdir = tempfile::tempdir().unwrap();
+        fs::write(tempdir.path().join("empty.md"), b"").unwrap();
+        let response = preview_app(tempdir.path().to_path_buf())
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/workspaces/{}/files/preview/empty.md",
+                        Uuid::nil()
+                    ))
+                    .header(header::RANGE, "bytes=0-1048575")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::CONTENT_RANGE));
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .is_none_or(|length| length == "0")
+        );
+        assert!(
+            axum::body::to_bytes(response.into_body(), 1)
                 .await
                 .unwrap()
                 .is_empty()
