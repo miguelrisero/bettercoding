@@ -139,7 +139,10 @@ impl LoopAutomation {
         .execute(pool)
         .await?;
 
-        Ok(Self::get(pool, workspace_id).await?.expect("just upserted"))
+        // A workspace deleted since the write has no policy to return.
+        Self::get(pool, workspace_id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)
     }
 
     /// Whether the attempt cap has been reached (0 = uncapped).
@@ -215,10 +218,20 @@ impl ScheduledWakeup {
     ) -> Result<Self, sqlx::Error> {
         let id = Uuid::new_v4();
         let kind_s = kind.as_str();
-        sqlx::query!(
+        // RETURNING, not a second read: OFF can delete the row right after insert.
+        let r = sqlx::query!(
             r#"INSERT INTO scheduled_wakeups
                  (id, workspace_id, fire_at, kind, prompt, attempt, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6, datetime('now', 'subsec'))"#,
+               VALUES ($1, $2, $3, $4, $5, $6, datetime('now', 'subsec'))
+               RETURNING
+                 id as "id!: Uuid",
+                 workspace_id as "workspace_id!: Uuid",
+                 fire_at as "fire_at!: DateTime<Utc>",
+                 kind as "kind!: String",
+                 prompt as "prompt?: String",
+                 attempt as "attempt!: i64",
+                 fired_at as "fired_at?: DateTime<Utc>",
+                 created_at as "created_at!: DateTime<Utc>""#,
             id,
             workspace_id,
             fire_at,
@@ -226,10 +239,18 @@ impl ScheduledWakeup {
             prompt,
             attempt
         )
-        .execute(pool)
+        .fetch_one(pool)
         .await?;
-
-        Ok(Self::find_by_id(pool, id).await?.expect("just inserted"))
+        Ok(Self {
+            id: r.id,
+            workspace_id: r.workspace_id,
+            fire_at: r.fire_at,
+            kind: WakeupKind::parse(&r.kind),
+            prompt: r.prompt,
+            attempt: r.attempt,
+            fired_at: r.fired_at,
+            created_at: r.created_at,
+        })
     }
 
     pub async fn find_by_id(pool: &SqlitePool, id: Uuid) -> Result<Option<Self>, sqlx::Error> {

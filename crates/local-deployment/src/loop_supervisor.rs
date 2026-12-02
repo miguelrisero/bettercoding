@@ -416,8 +416,12 @@ impl LoopSupervisor {
 
             loop {
                 interval.tick().await;
-                if let Err(e) = tick(&db, &Tmux).await {
-                    tracing::warn!("loop automation tick failed: {e}");
+                // Each tick runs in its own task, so even a panic ends only that tick.
+                let db = db.clone();
+                match tokio::spawn(async move { tick(&db, &Tmux).await }).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!("loop automation tick failed: {e}"),
+                    Err(e) => tracing::error!("loop automation tick panicked: {e}"),
                 }
             }
         });
@@ -437,136 +441,148 @@ async fn deliver_due_wakeups<P: Panes>(
     panes: &P,
     _now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    let pool = &db.pool;
-    for wakeup in ScheduledWakeup::list_due(pool).await? {
-        let wid = wakeup.workspace_id;
-        let policy = LoopAutomation::get(pool, wid).await.unwrap_or(None);
-        let is_limit = !matches!(wakeup.kind, WakeupKind::Manual);
-
-        // A limit-kind wake-up only fires while automatic retries are allowed
-        // (the user may have disabled the loop or archived the workspace since).
-        if is_limit && !policy.as_ref().is_some_and(LoopAutomation::retries_allowed) {
-            ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
-            continue;
-        }
-
-        let prompt = wakeup
-            .prompt
-            .clone()
-            .or_else(|| policy.as_ref().map(|p| p.continuation_prompt.clone()))
-            .unwrap_or_else(|| LoopAutomation::DEFAULT_CONTINUATION.to_string());
-
-        // The tmux session may have exited before the wake-up came due. An
-        // automatic retry waits here for a live pane, where turning the loop OFF
-        // still cancels it. A manual wake-up re-parks so the next attach
-        // delivers it.
-        if !panes.exists(wid).await {
-            if is_limit {
-                continue;
-            }
-            let outcome = repark_prompt(pool, wid, &prompt).await;
-            if wakeup_stays_pending(&outcome) {
-                // Not re-parked and not deliverable now (transient DB error, or
-                // blocked behind an already-parked prompt): leave it pending so
-                // a later tick delivers it, rather than marking it fired and
-                // dropping the user's prompt.
-                tracing::warn!(
-                    "loop: workspace {wid} session gone; wake-up not re-parked ({outcome:?}), \
-                     leaving pending"
-                );
-                continue;
-            }
-            tracing::info!("loop: workspace {wid} session gone; re-park outcome {outcome:?}");
-            ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
-            continue;
-        }
-
-        // For a limit-kind wake, only re-prompt if the SAME kind of limit is
-        // still showing — a manually-resumed agent must not be interrupted, and
-        // an overload retry must not fire into a now-different (usage/rate)
-        // limit, which would waste an attempt and re-hit a real cap. Matching
-        // the visible signal's kind also makes an `Unknown` wake (no signal maps
-        // to it) skip itself. Manual wake-ups are the user's explicit intent and
-        // always deliver.
-        if is_limit {
-            // A failed capture is transient (the session still exists — that was
-            // checked above); leave the wake-up pending and retry next tick
-            // rather than marking it fired and losing the retry.
-            let Some(pane) = panes.capture(wid).await else {
-                tracing::warn!("loop: pane capture failed for due wake-up on workspace {wid}");
-                continue;
-            };
-            let still_matches =
-                detect_limit(&pane).is_some_and(|sig| sig.wakeup_kind() == wakeup.kind);
-            if !still_matches {
-                ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
-                continue;
-            }
-        }
-
-        // Serialize with any in-flight parked-prompt delivery (terminal
-        // attach): two concurrent paste+Enter pairs into the same pane would
-        // interleave into one garbled submission. If a delivery holds the
-        // claim, leave the wake-up pending — the next tick retries after the
-        // delivery window closes.
-        let Some(_claim) = CliPromptDelivery::try_claim(wid) else {
-            tracing::debug!(
-                "loop: prompt delivery in flight for workspace {wid}; deferring wake-up"
+    for wakeup in ScheduledWakeup::list_due(&db.pool).await? {
+        // One wake-up's error must not stop the others or the supervisor.
+        if let Err(e) = deliver_wakeup(&db.pool, panes, &wakeup).await {
+            tracing::warn!(
+                "loop: wake-up {} for workspace {} failed: {e}",
+                wakeup.id,
+                wakeup.workspace_id
             );
-            continue;
-        };
-
-        // "Parked prompt delivers first" holds on the SEND path too: if the
-        // workspace has an undelivered prompt queued (an earlier delivery went
-        // unconfirmed and left it parked), don't send the wake-up ahead of it —
-        // that would reach the agent out of order. Leave the wake-up pending;
-        // a terminal attach delivers and clears the parked prompt, then a later
-        // tick delivers the wake-up. (Transient DB error: also retry.)
-        match Session::peek_pending_cli_prompt_for_workspace(pool, wid).await {
-            Ok(Some(_)) => {
-                tracing::debug!(
-                    "loop: workspace {wid} has a parked prompt; deferring wake-up until it delivers"
-                );
-                continue;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!("loop: failed to check parked prompt for workspace {wid}: {e}");
-                continue;
-            }
         }
-
-        if panes.send(wid, &prompt).await {
-            if is_limit {
-                let _ = LoopAutomation::increment_attempts(pool, wid).await;
-            }
-            tracing::info!(
-                "loop: delivered {} wake-up to workspace {wid}",
-                wakeup.kind.as_str()
-            );
-        } else if is_limit {
-            // Never park an automatic retry on a session row: OFF could not
-            // cancel it there. Detection schedules a new retry while the banner
-            // stays.
-            tracing::warn!("loop: failed to deliver automatic retry to workspace {wid}");
-        } else {
-            // Delivery failed (e.g. tmux rejected an over-long send). Re-park the
-            // prompt so the next terminal attach delivers it rather than dropping
-            // the wake-up — mirrors the session-gone branch above.
-            tracing::warn!("loop: failed to deliver wake-up to workspace {wid}; re-parking");
-            let outcome = repark_prompt(pool, wid, &prompt).await;
-            if wakeup_stays_pending(&outcome) {
-                // Transient DB error, or blocked behind an already-parked
-                // prompt: leave it pending for a later tick instead of marking
-                // it fired and dropping it.
-                tracing::warn!(
-                    "loop: wake-up for workspace {wid} not re-parked ({outcome:?}); leaving pending"
-                );
-                continue;
-            }
-        }
-        ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
     }
+    Ok(())
+}
+
+async fn deliver_wakeup<P: Panes>(
+    pool: &sqlx::SqlitePool,
+    panes: &P,
+    wakeup: &ScheduledWakeup,
+) -> Result<(), sqlx::Error> {
+    let wid = wakeup.workspace_id;
+    let policy = LoopAutomation::get(pool, wid).await?;
+    let is_limit = !matches!(wakeup.kind, WakeupKind::Manual);
+
+    // A limit-kind wake-up only fires while automatic retries are allowed
+    // (the user may have disabled the loop or archived the workspace since).
+    if is_limit && !policy.as_ref().is_some_and(LoopAutomation::retries_allowed) {
+        ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
+        return Ok(());
+    }
+
+    let prompt = wakeup
+        .prompt
+        .clone()
+        .or_else(|| policy.as_ref().map(|p| p.continuation_prompt.clone()))
+        .unwrap_or_else(|| LoopAutomation::DEFAULT_CONTINUATION.to_string());
+
+    // The tmux session may have exited before the wake-up came due. An
+    // automatic retry waits here for a live pane, where turning the loop OFF
+    // still cancels it. A manual wake-up re-parks so the next attach
+    // delivers it.
+    if !panes.exists(wid).await {
+        if is_limit {
+            return Ok(());
+        }
+        let outcome = repark_prompt(pool, wid, &prompt).await;
+        if wakeup_stays_pending(&outcome) {
+            // Not re-parked and not deliverable now (transient DB error, or
+            // blocked behind an already-parked prompt): leave it pending so
+            // a later tick delivers it, rather than marking it fired and
+            // dropping the user's prompt.
+            tracing::warn!(
+                "loop: workspace {wid} session gone; wake-up not re-parked ({outcome:?}), \
+                     leaving pending"
+            );
+            return Ok(());
+        }
+        tracing::info!("loop: workspace {wid} session gone; re-park outcome {outcome:?}");
+        ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
+        return Ok(());
+    }
+
+    // For a limit-kind wake, only re-prompt if the SAME kind of limit is
+    // still showing — a manually-resumed agent must not be interrupted, and
+    // an overload retry must not fire into a now-different (usage/rate)
+    // limit, which would waste an attempt and re-hit a real cap. Matching
+    // the visible signal's kind also makes an `Unknown` wake (no signal maps
+    // to it) skip itself. Manual wake-ups are the user's explicit intent and
+    // always deliver.
+    if is_limit {
+        // A failed capture is transient (the session still exists — that was
+        // checked above); leave the wake-up pending and retry next tick
+        // rather than marking it fired and losing the retry.
+        let Some(pane) = panes.capture(wid).await else {
+            tracing::warn!("loop: pane capture failed for due wake-up on workspace {wid}");
+            return Ok(());
+        };
+        let still_matches = detect_limit(&pane).is_some_and(|sig| sig.wakeup_kind() == wakeup.kind);
+        if !still_matches {
+            ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
+            return Ok(());
+        }
+    }
+
+    // Serialize with any in-flight parked-prompt delivery (terminal
+    // attach): two concurrent paste+Enter pairs into the same pane would
+    // interleave into one garbled submission. If a delivery holds the
+    // claim, leave the wake-up pending — the next tick retries after the
+    // delivery window closes.
+    let Some(_claim) = CliPromptDelivery::try_claim(wid) else {
+        tracing::debug!("loop: prompt delivery in flight for workspace {wid}; deferring wake-up");
+        return Ok(());
+    };
+
+    // "Parked prompt delivers first" holds on the SEND path too: if the
+    // workspace has an undelivered prompt queued (an earlier delivery went
+    // unconfirmed and left it parked), don't send the wake-up ahead of it —
+    // that would reach the agent out of order. Leave the wake-up pending;
+    // a terminal attach delivers and clears the parked prompt, then a later
+    // tick delivers the wake-up. (Transient DB error: also retry.)
+    match Session::peek_pending_cli_prompt_for_workspace(pool, wid).await {
+        Ok(Some(_)) => {
+            tracing::debug!(
+                "loop: workspace {wid} has a parked prompt; deferring wake-up until it delivers"
+            );
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("loop: failed to check parked prompt for workspace {wid}: {e}");
+            return Ok(());
+        }
+    }
+
+    if panes.send(wid, &prompt).await {
+        if is_limit {
+            let _ = LoopAutomation::increment_attempts(pool, wid).await;
+        }
+        tracing::info!(
+            "loop: delivered {} wake-up to workspace {wid}",
+            wakeup.kind.as_str()
+        );
+    } else if is_limit {
+        // Never park an automatic retry on a session row: OFF could not
+        // cancel it there. Detection schedules a new retry while the banner
+        // stays.
+        tracing::warn!("loop: failed to deliver automatic retry to workspace {wid}");
+    } else {
+        // Delivery failed (e.g. tmux rejected an over-long send). Re-park the
+        // prompt so the next terminal attach delivers it rather than dropping
+        // the wake-up — mirrors the session-gone branch above.
+        tracing::warn!("loop: failed to deliver wake-up to workspace {wid}; re-parking");
+        let outcome = repark_prompt(pool, wid, &prompt).await;
+        if wakeup_stays_pending(&outcome) {
+            // Transient DB error, or blocked behind an already-parked
+            // prompt: leave it pending for a later tick instead of marking
+            // it fired and dropping it.
+            tracing::warn!(
+                "loop: wake-up for workspace {wid} not re-parked ({outcome:?}); leaving pending"
+            );
+            return Ok(());
+        }
+    }
+    ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
     Ok(())
 }
 
@@ -660,7 +676,6 @@ async fn detect_and_schedule<P: Panes>(
     panes: &P,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    let pool = &db.pool;
     let sessions = match panes.sessions().await {
         Ok(sessions) => sessions,
         Err(error) => {
@@ -669,39 +684,53 @@ async fn detect_and_schedule<P: Panes>(
         }
     };
     for wid in sessions {
-        let Some(policy) = LoopAutomation::get(pool, wid).await? else {
-            continue;
-        };
-        if !policy.retries_allowed() {
-            continue;
+        // One workspace's error must not stop the others or the supervisor.
+        if let Err(e) = schedule_retry(&db.pool, panes, wid, now).await {
+            tracing::warn!("loop: limit detection for workspace {wid} failed: {e}");
         }
-        let Some(pane) = panes.capture(wid).await else {
-            continue;
-        };
-
-        // All three limit kinds schedule the same way — dedupe by kind, then
-        // create one wake-up — differing only in when to fire, so compute the
-        // kind + fire time and share the insert.
-        let Some(signal) = detect_limit_at(&pane, now, local_offset()) else {
-            continue;
-        };
-        let kind = signal.wakeup_kind();
-        if ScheduledWakeup::has_pending(pool, wid, kind).await? {
-            continue;
-        }
-        let fire_at = match &signal {
-            LimitSignal::RateLimited => {
-                now + chrono::Duration::seconds(policy.retry_interval_secs.max(1))
-            }
-            LimitSignal::Overloaded => now + chrono::Duration::seconds(OVERLOAD_BACKOFF_SECS),
-            LimitSignal::UsageLimited { reset_at } => usage_wake_at(*reset_at, now),
-        };
-        ScheduledWakeup::create(pool, wid, fire_at, kind, None, policy.attempts_used + 1).await?;
-        tracing::info!(
-            "loop: {} on workspace {wid}; wake at {fire_at}",
-            kind.as_str()
-        );
     }
+    Ok(())
+}
+
+/// Schedule one wake-up for the limit `wid`'s pane shows, if it shows one.
+async fn schedule_retry<P: Panes>(
+    pool: &sqlx::SqlitePool,
+    panes: &P,
+    wid: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let Some(policy) = LoopAutomation::get(pool, wid).await? else {
+        return Ok(());
+    };
+    if !policy.retries_allowed() {
+        return Ok(());
+    }
+    let Some(pane) = panes.capture(wid).await else {
+        return Ok(());
+    };
+
+    // All three limit kinds schedule the same way — dedupe by kind, then
+    // create one wake-up — differing only in when to fire, so compute the
+    // kind + fire time and share the insert.
+    let Some(signal) = detect_limit_at(&pane, now, local_offset()) else {
+        return Ok(());
+    };
+    let kind = signal.wakeup_kind();
+    if ScheduledWakeup::has_pending(pool, wid, kind).await? {
+        return Ok(());
+    }
+    let fire_at = match &signal {
+        LimitSignal::RateLimited => {
+            now + chrono::Duration::seconds(policy.retry_interval_secs.max(1))
+        }
+        LimitSignal::Overloaded => now + chrono::Duration::seconds(OVERLOAD_BACKOFF_SECS),
+        LimitSignal::UsageLimited { reset_at } => usage_wake_at(*reset_at, now),
+    };
+    ScheduledWakeup::create(pool, wid, fire_at, kind, None, policy.attempts_used + 1).await?;
+    tracing::info!(
+        "loop: {} on workspace {wid}; wake at {fire_at}",
+        kind.as_str()
+    );
     Ok(())
 }
 
