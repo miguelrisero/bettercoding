@@ -153,6 +153,16 @@ impl LoopAutomation {
         self.enabled && !self.cap_reached() && !self.workspace_archived
     }
 
+    /// Whether a terminal attach must hold a parked `prompt` instead of
+    /// sending it.
+    pub async fn holds_parked_prompt(
+        _pool: &SqlitePool,
+        _workspace_id: Uuid,
+        _prompt: &str,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(false)
+    }
+
     /// Record one delivered automatic re-prompt; returns the new count.
     pub async fn increment_attempts(
         pool: &SqlitePool,

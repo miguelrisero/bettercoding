@@ -29,6 +29,18 @@ export interface UpdateLoopPolicyInput {
 const toBigint = (value: number | null | undefined): bigint | null =>
   value == null ? null : (value as unknown as bigint);
 
+/** The PUT body for a policy save. */
+export function upsertBody(
+  input: UpdateLoopPolicyInput
+): UpsertLoopAutomationRequest {
+  return {
+    enabled: input.enabled ?? null,
+    retry_interval_secs: toBigint(input.retryIntervalSecs),
+    continuation_prompt: input.continuationPrompt ?? null,
+    max_attempts: toBigint(input.maxAttempts),
+  };
+}
+
 /**
  * Status query + mutations for a workspace's loop-automation ("Keep going")
  * policy. The PUT endpoint returns the full, freshly-resolved status, so we
@@ -51,15 +63,8 @@ export function useLoopAutomation(workspaceId: string | undefined) {
   };
 
   const updatePolicy = useMutation({
-    mutationFn: (input: UpdateLoopPolicyInput) => {
-      const body: UpsertLoopAutomationRequest = {
-        enabled: input.enabled ?? null,
-        retry_interval_secs: toBigint(input.retryIntervalSecs),
-        continuation_prompt: input.continuationPrompt ?? null,
-        max_attempts: toBigint(input.maxAttempts),
-      };
-      return loopAutomationApi.updatePolicy(workspaceId!, body);
-    },
+    mutationFn: (input: UpdateLoopPolicyInput) =>
+      loopAutomationApi.updatePolicy(workspaceId!, upsertBody(input)),
     onSuccess: (status) => {
       if (!workspaceId) return;
       queryClient.setQueryData(

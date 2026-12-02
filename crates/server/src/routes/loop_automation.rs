@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use db::models::loop_automation::{LoopAutomation, ScheduledWakeup, WakeupKind};
 use deployment::Deployment;
 use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
 use ts_rs::TS;
 use utils::response::ApiResponse;
 use uuid::Uuid;
@@ -83,8 +84,17 @@ pub async fn upsert_policy(
     Path(workspace_id): Path<Uuid>,
     Json(payload): Json<UpsertLoopAutomationRequest>,
 ) -> Result<ResponseJson<ApiResponse<LoopAutomationStatus>>, ApiError> {
-    let pool = &deployment.db().pool;
+    apply_upsert(&deployment.db().pool, workspace_id, payload).await?;
+    Ok(ResponseJson(ApiResponse::success(
+        status_for(&deployment, workspace_id).await?,
+    )))
+}
 
+async fn apply_upsert(
+    pool: &SqlitePool,
+    workspace_id: Uuid,
+    payload: UpsertLoopAutomationRequest,
+) -> Result<(), sqlx::Error> {
     let retry_interval_secs = payload
         .retry_interval_secs
         .unwrap_or(LoopAutomation::DEFAULT_RETRY_INTERVAL_SECS)
@@ -113,10 +123,7 @@ pub async fn upsert_policy(
     if payload.enabled == Some(false) {
         ScheduledWakeup::delete_pending_for_workspace(pool, workspace_id).await?;
     }
-
-    Ok(ResponseJson(ApiResponse::success(
-        status_for(&deployment, workspace_id).await?,
-    )))
+    Ok(())
 }
 
 pub async fn create_wakeup(

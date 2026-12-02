@@ -31,8 +31,53 @@ use uuid::Uuid;
 
 use crate::pty::{
     CliPromptDelivery, capture_cli_pane, cli_tmux_available, cli_tmux_session_exists,
-    list_cli_tmux_sessions, send_cli_keys,
+    list_cli_tmux_sessions, now_unix_secs, send_cli_keys,
 };
+
+/// What the supervisor reads from and types into CLI panes. Production uses
+/// tmux; tests use a fake, so no test touches a real tmux server.
+trait Panes {
+    /// Workspaces with a live CLI tmux session.
+    async fn sessions(&self) -> Result<Vec<Uuid>, String>;
+    async fn exists(&self, workspace_id: Uuid) -> bool;
+    async fn capture(&self, workspace_id: Uuid) -> Option<String>;
+    /// Unix seconds of the last client keystroke or attach on the session.
+    /// tmux sends (`send-keys`, `paste-buffer`) do not move it.
+    async fn last_input(&self, workspace_id: Uuid) -> Option<i64>;
+    /// Type and submit `text`. `true` when the text reached the pane.
+    async fn send(&self, workspace_id: Uuid, text: &str) -> bool;
+}
+
+struct Tmux;
+
+impl Panes for Tmux {
+    async fn sessions(&self) -> Result<Vec<Uuid>, String> {
+        let sessions = list_cli_tmux_sessions().await?;
+        Ok(sessions.into_iter().map(|(wid, _, _)| wid).collect())
+    }
+
+    async fn exists(&self, workspace_id: Uuid) -> bool {
+        cli_tmux_session_exists(workspace_id).await
+    }
+
+    async fn capture(&self, workspace_id: Uuid) -> Option<String> {
+        capture_cli_pane(workspace_id).await
+    }
+
+    async fn last_input(&self, workspace_id: Uuid) -> Option<i64> {
+        // `idle_secs` comes from tmux `session_activity`, which only client
+        // input and attaches advance.
+        let sessions = list_cli_tmux_sessions().await.ok()?;
+        let (_, _, idle_secs) = sessions
+            .into_iter()
+            .find(|(wid, _, _)| *wid == workspace_id)?;
+        Some(now_unix_secs() - idle_secs)
+    }
+
+    async fn send(&self, workspace_id: Uuid, text: &str) -> bool {
+        send_cli_keys(workspace_id, text).await
+    }
+}
 
 /// How often to poll panes for limit banners and check for due wake-ups.
 const POLL_INTERVAL: Duration = Duration::from_secs(20);
@@ -371,7 +416,7 @@ impl LoopSupervisor {
 
             loop {
                 interval.tick().await;
-                if let Err(e) = tick(&db).await {
+                if let Err(e) = tick(&db, &Tmux).await {
                     tracing::warn!("loop automation tick failed: {e}");
                 }
             }
@@ -379,15 +424,19 @@ impl LoopSupervisor {
     }
 }
 
-async fn tick(db: &DBService) -> Result<(), sqlx::Error> {
+async fn tick<P: Panes>(db: &DBService, panes: &P) -> Result<(), sqlx::Error> {
     let now = Utc::now();
-    deliver_due_wakeups(db, now).await?;
-    detect_and_schedule(db, now).await?;
+    deliver_due_wakeups(db, panes, now).await?;
+    detect_and_schedule(db, panes, now).await?;
     Ok(())
 }
 
 /// Deliver (or skip) every wake-up whose fire time has passed.
-async fn deliver_due_wakeups(db: &DBService, _now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+async fn deliver_due_wakeups<P: Panes>(
+    db: &DBService,
+    panes: &P,
+    _now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
     let pool = &db.pool;
     for wakeup in ScheduledWakeup::list_due(pool).await? {
         let wid = wakeup.workspace_id;
@@ -411,7 +460,7 @@ async fn deliver_due_wakeups(db: &DBService, _now: DateTime<Utc>) -> Result<(), 
         // automatic retry waits here for a live pane, where turning the loop OFF
         // still cancels it. A manual wake-up re-parks so the next attach
         // delivers it.
-        if !cli_tmux_session_exists(wid).await {
+        if !panes.exists(wid).await {
             if is_limit {
                 continue;
             }
@@ -443,7 +492,7 @@ async fn deliver_due_wakeups(db: &DBService, _now: DateTime<Utc>) -> Result<(), 
             // A failed capture is transient (the session still exists — that was
             // checked above); leave the wake-up pending and retry next tick
             // rather than marking it fired and losing the retry.
-            let Some(pane) = capture_cli_pane(wid).await else {
+            let Some(pane) = panes.capture(wid).await else {
                 tracing::warn!("loop: pane capture failed for due wake-up on workspace {wid}");
                 continue;
             };
@@ -487,7 +536,7 @@ async fn deliver_due_wakeups(db: &DBService, _now: DateTime<Utc>) -> Result<(), 
             }
         }
 
-        if send_cli_keys(wid, &prompt).await {
+        if panes.send(wid, &prompt).await {
             if is_limit {
                 let _ = LoopAutomation::increment_attempts(pool, wid).await;
             }
@@ -606,23 +655,27 @@ fn wakeup_stays_pending(outcome: &ReparkOutcome) -> bool {
 }
 
 /// Scan each enabled workspace's pane and schedule a wake-up on a fresh limit.
-async fn detect_and_schedule(db: &DBService, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+async fn detect_and_schedule<P: Panes>(
+    db: &DBService,
+    panes: &P,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
     let pool = &db.pool;
-    let sessions = match list_cli_tmux_sessions().await {
+    let sessions = match panes.sessions().await {
         Ok(sessions) => sessions,
         Err(error) => {
             tracing::warn!(%error, "loop: cannot list CLI sessions");
             return Ok(());
         }
     };
-    for (wid, _, _) in sessions {
+    for wid in sessions {
         let Some(policy) = LoopAutomation::get(pool, wid).await? else {
             continue;
         };
         if !policy.retries_allowed() {
             continue;
         }
-        let Some(pane) = capture_cli_pane(wid).await else {
+        let Some(pane) = panes.capture(wid).await else {
             continue;
         };
 
@@ -664,6 +717,45 @@ mod tests {
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+
+    /// A pane double: `live` workspaces show `pane`; sends are recorded.
+    #[derive(Default)]
+    struct FakePanes {
+        live: Vec<Uuid>,
+        pane: String,
+        last_input: Option<i64>,
+        send_fails: bool,
+        sent: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Panes for FakePanes {
+        async fn sessions(&self) -> Result<Vec<Uuid>, String> {
+            Ok(self.live.clone())
+        }
+
+        async fn exists(&self, workspace_id: Uuid) -> bool {
+            self.live.contains(&workspace_id)
+        }
+
+        async fn capture(&self, workspace_id: Uuid) -> Option<String> {
+            self.live.contains(&workspace_id).then(|| self.pane.clone())
+        }
+
+        async fn last_input(&self, _workspace_id: Uuid) -> Option<i64> {
+            self.last_input
+        }
+
+        async fn send(&self, _workspace_id: Uuid, text: &str) -> bool {
+            self.sent.lock().unwrap().push(text.to_string());
+            !self.send_fails
+        }
+    }
+
+    impl FakePanes {
+        fn sent(&self) -> Vec<String> {
+            self.sent.lock().unwrap().clone()
+        }
     }
 
     /// A workspace with one session row and a due automatic retry, but no
@@ -725,7 +817,9 @@ mod tests {
         let (db, wid, retry) = due_retry_without_pane().await;
         Workspace::set_archived(&db.pool, wid, true).await.unwrap();
 
-        deliver_due_wakeups(&db, Utc::now()).await.unwrap();
+        deliver_due_wakeups(&db, &FakePanes::default(), Utc::now())
+            .await
+            .unwrap();
 
         assert!(!retry_pending(&db, retry).await);
         assert_eq!(parked_prompt(&db, wid).await, None);
@@ -734,8 +828,9 @@ mod tests {
     #[tokio::test]
     async fn turning_off_cancels_a_retry_whose_pane_exited() {
         let (db, wid, retry) = due_retry_without_pane().await;
+        let panes = FakePanes::default();
 
-        deliver_due_wakeups(&db, Utc::now()).await.unwrap();
+        deliver_due_wakeups(&db, &panes, Utc::now()).await.unwrap();
         assert!(retry_pending(&db, retry).await);
         assert_eq!(parked_prompt(&db, wid).await, None);
 
@@ -743,7 +838,7 @@ mod tests {
         ScheduledWakeup::delete_pending_for_workspace(&db.pool, wid)
             .await
             .unwrap();
-        deliver_due_wakeups(&db, Utc::now()).await.unwrap();
+        deliver_due_wakeups(&db, &panes, Utc::now()).await.unwrap();
         assert_eq!(parked_prompt(&db, wid).await, None);
     }
 
