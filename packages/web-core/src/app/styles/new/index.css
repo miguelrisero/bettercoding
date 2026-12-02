@@ -495,7 +495,9 @@ html {
 }
 
 /* Touch phones: hide the bottom tab bar (Navbar.tsx) while a text field has
-   focus, so the page content takes its space above the keyboard. */
+   focus, so the page content takes its space above the keyboard.
+   The terminal's hidden input (xterm-helper-textarea) is excluded, so the bar
+   stays visible while the terminal has focus. */
 @media (pointer: coarse) and (max-width: 767px) {
   body:has(
       :is(
@@ -510,7 +512,7 @@ html {
           [type='reset'],
           [type='image']
         ),
-        textarea,
+        textarea:not(.xterm-helper-textarea),
         select,
         [contenteditable]:not([contenteditable='false'])
       ):focus
