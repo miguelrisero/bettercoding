@@ -936,8 +936,10 @@ mod tests {
     use db::models::{
         session::{CreateSession, ParkedCliPrompt},
         workspace::{CreateWorkspace, Workspace},
-        workspace_cli_activity::{CliHookState, CliPhase, WorkspaceCliActivity},
+        workspace_cli_activity::WorkspaceCliActivity,
     };
+    use futures::FutureExt;
+    use serde_json::json;
 
     use super::*;
 
@@ -960,6 +962,9 @@ mod tests {
 
     /// Claude Code's rate-limit stop message.
     const RATE_LIMIT_STOP: &str = "  ⎿  API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited";
+
+    /// Claude Code's stop message after repeated 529 responses.
+    const OVERLOAD_STOP: &str = "  ⎿  API Error: Repeated 529 Overloaded errors. The API is at capacity — this is usually temporary. Try again in a moment.";
 
     /// A pane whose newest message is `stop`, above an empty input box.
     fn pane(stop: &str) -> String {
@@ -996,7 +1001,8 @@ mod tests {
     }
 
     /// A pane double: `live` workspaces show `pane`. A probe runs inline in
-    /// `capture`, and in its own task in `pin`, so it can wait on the gate.
+    /// `capture`. In `pin` it runs inline when the gate is free, and in its
+    /// own task, waiting on the gate, when the delivery holds the gate.
     #[derive(Default)]
     struct FakePanes {
         live: Vec<Uuid>,
@@ -1032,10 +1038,12 @@ mod tests {
         async fn pin(&self, workspace_id: Uuid) -> Option<Uuid> {
             let probe = self.probe.lock().unwrap().take();
             if let Some(probe) = probe {
-                let write = tokio::spawn(probe.run(self.events.clone()));
-                self.writes.lock().unwrap().push(write);
-                // Time for the write to land unless it waits on the gate.
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if retry_gate().now_or_never().is_some() {
+                    probe.run(self.events.clone()).await;
+                } else {
+                    let write = tokio::spawn(probe.run(self.events.clone()));
+                    self.writes.lock().unwrap().push(write);
+                }
             }
             self.live.contains(&workspace_id).then_some(workspace_id)
         }
@@ -1125,43 +1133,48 @@ mod tests {
         )
         .await
         .unwrap();
-        report_phase(pool, workspace.id, CliPhase::RateLimit, 1, stopped()).await;
+        report(pool, workspace.id, stop_failure("rate_limit"), 1, stopped()).await;
         (workspace.id, session.id)
     }
 
-    async fn report_phase(
+    /// Record the agent's hook report as the activity route does.
+    async fn report(
         pool: &sqlx::SqlitePool,
         wid: Uuid,
-        phase: CliPhase,
+        payload: serde_json::Value,
         seq: i64,
         at: DateTime<Utc>,
     ) {
-        let hook = CliHookState {
-            agent_session_id: "agent".into(),
-            transcript_path: None,
-            phase,
-            tasks: None,
-            crons: None,
-            seq,
-        };
-        WorkspaceCliActivity::upsert_hook(pool, wid, &hook, false, false, at)
+        WorkspaceCliActivity::record_hook(pool, wid, &payload, seq, at)
             .await
             .unwrap();
     }
 
-    /// A due automatic retry for the fixture's workspace.
+    /// A Claude Code hook report of `event` in the fixture's conversation.
+    fn hook(event: &str) -> serde_json::Value {
+        json!({ "session_id": "agent", "hook_event_name": event })
+    }
+
+    /// A `StopFailure` report with the raw `error` reason.
+    fn stop_failure(reason: &str) -> serde_json::Value {
+        let mut report = hook("StopFailure");
+        report["error"] = json!(reason);
+        report
+    }
+
+    /// The automatic retry detection queues for the fixture's stop, due at [`now`].
     async fn due_retry(f: &Fixture) -> Uuid {
-        ScheduledWakeup::create(
-            &f.db.pool,
-            f.wid,
-            at(2026, 1, 1, 0, 5),
-            WakeupKind::RateLimitRetry,
-            None,
-            1,
-        )
-        .await
-        .unwrap()
-        .id
+        let interval = chrono::Duration::seconds(LoopAutomation::DEFAULT_RETRY_INTERVAL_SECS);
+        schedule_retry(&f.db.pool, &f.panes, f.wid, now() - interval)
+            .await
+            .unwrap();
+        let queued = pending(&f.db, f.wid).await;
+        let retry = queued
+            .iter()
+            .find(|wakeup| wakeup.kind == WakeupKind::RateLimitRetry)
+            .expect("detection queues a retry");
+        assert_eq!(retry.fire_at, now());
+        retry.id
     }
 
     /// A due manual wake-up for the fixture's workspace.
@@ -1258,8 +1271,8 @@ mod tests {
     #[tokio::test]
     async fn turning_off_cancels_a_retry_whose_pane_exited() {
         let mut f = fixture().await;
-        f.panes.live.clear();
         let retry = due_retry(&f).await;
+        f.panes.live.clear();
 
         deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
         assert!(retry_pending(&f.db, retry).await);
@@ -1330,7 +1343,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let healthy = due_retry(&f).await;
+        let healthy = ScheduledWakeup::create(
+            &f.db.pool,
+            f.wid,
+            at(2026, 1, 1, 0, 5),
+            WakeupKind::RateLimitRetry,
+            None,
+            1,
+        )
+        .await
+        .unwrap()
+        .id;
         sqlx::query(
             "CREATE TRIGGER broken_wakeup BEFORE UPDATE ON scheduled_wakeups
              WHEN OLD.attempt = 99 BEGIN SELECT RAISE(ABORT, 'broken row'); END",
@@ -1434,10 +1457,10 @@ mod tests {
     #[tokio::test]
     async fn no_retry_is_queued_while_the_agent_works() {
         let f = fixture().await;
-        report_phase(
+        report(
             &f.db.pool,
             f.wid,
-            CliPhase::Working,
+            hook("UserPromptSubmit"),
             2,
             at(2026, 1, 1, 0, 1),
         )
@@ -1491,8 +1514,7 @@ mod tests {
     async fn a_banner_without_its_stop_reason_queues_no_retry() {
         let mut f = fixture().await;
         // A 529 overload stops with a server error, never with a rate limit.
-        f.panes.pane =
-            pane("  ⎿  API Error: Repeated 529 Overloaded errors. The API is at capacity");
+        f.panes.pane = pane(OVERLOAD_STOP);
 
         detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
 
@@ -1529,12 +1551,122 @@ mod tests {
         let retry = due_retry(&f).await;
         // The agent resumed and stopped on a new limit after the retry was queued.
         let later = Utc::now() + chrono::Duration::minutes(1);
-        report_phase(&f.db.pool, f.wid, CliPhase::RateLimit, 2, later).await;
+        report(&f.db.pool, f.wid, stop_failure("rate_limit"), 2, later).await;
 
         deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
 
         assert!(f.panes.sent().is_empty());
         assert!(!retry_pending(&f.db, retry).await);
+    }
+
+    #[tokio::test]
+    async fn an_overload_retry_needs_a_server_error_stop() {
+        let mut f = fixture().await;
+        f.panes.pane = pane(OVERLOAD_STOP);
+        // Any other API error leaves the 529 message above the box unanswered.
+        report(
+            &f.db.pool,
+            f.wid,
+            stop_failure("invalid_request"),
+            2,
+            stopped(),
+        )
+        .await;
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+        assert!(pending(&f.db, f.wid).await.is_empty());
+
+        report(
+            &f.db.pool,
+            f.wid,
+            stop_failure("server_error"),
+            3,
+            stopped(),
+        )
+        .await;
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+        let queued = pending(&f.db, f.wid).await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].kind, WakeupKind::OverloadRetry);
+    }
+
+    #[tokio::test]
+    async fn a_retry_answers_only_the_stop_it_was_queued_for() {
+        let f = fixture().await;
+        let retry = due_retry(&f).await;
+        // Another conversation in the pane stops on its own limit. Its reports
+        // carry no time later than the retry's.
+        let mut start = hook("SessionStart");
+        start["session_id"] = json!("next");
+        report(&f.db.pool, f.wid, start, 2, stopped()).await;
+        let mut stop = stop_failure("rate_limit");
+        stop["session_id"] = json!("next");
+        report(&f.db.pool, f.wid, stop, 3, stopped()).await;
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(f.panes.sent().is_empty());
+        assert!(!retry_pending(&f.db, retry).await);
+    }
+
+    #[tokio::test]
+    async fn the_idle_notice_after_a_stop_keeps_its_retry() {
+        let f = fixture().await;
+        due_retry(&f).await;
+        // Claude Code reports an idle prompt about a minute after it stops.
+        let mut idle = hook("Notification");
+        idle["notification_type"] = json!("idle_prompt");
+        let later = Utc::now() + chrono::Duration::minutes(1);
+        report(&f.db.pool, f.wid, idle, 2, later).await;
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert_eq!(f.panes.sent(), ["Continue."]);
+    }
+
+    #[tokio::test]
+    async fn a_retry_whose_text_cannot_be_staged_is_never_claimed() {
+        let mut f = fixture().await;
+        f.panes.send_outcome = Some(Sent::NotStarted);
+        let retry = due_retry(&f).await;
+        // Nothing may return a claimed retry to pending.
+        sqlx::query(
+            "CREATE TRIGGER no_unclaim BEFORE UPDATE OF fired_at ON scheduled_wakeups
+             WHEN OLD.fired_at IS NOT NULL AND NEW.fired_at IS NULL
+             BEGIN SELECT RAISE(ABORT, 'unclaimed'); END",
+        )
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(retry_pending(&f.db, retry).await);
+        assert_eq!(attempts_used(&f.db, f.wid).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_manual_wakeup_whose_prompt_cannot_be_read_stays_pending() {
+        let f = fixture().await;
+        let manual = ScheduledWakeup::create(
+            &f.db.pool,
+            f.wid,
+            at(2026, 1, 1, 0, 5),
+            WakeupKind::Manual,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        // A wake-up without its own prompt sends the policy's prompt.
+        sqlx::query("ALTER TABLE loop_automations RENAME TO loop_automations_unreadable")
+            .execute(&f.db.pool)
+            .await
+            .unwrap();
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(f.panes.sent().is_empty());
+        assert!(retry_pending(&f.db, manual.id).await);
     }
 
     #[tokio::test]

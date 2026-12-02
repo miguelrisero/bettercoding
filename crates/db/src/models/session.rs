@@ -770,42 +770,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_and_discard_touch_only_the_shown_held_prompt() {
+    async fn discard_drops_only_the_shown_held_row() {
         let (pool, workspace_id, session_id) = parked_workspace().await;
         park_without_source(&pool, session_id, "Continue.").await;
 
+        // The row ID and the shown text must both match.
+        for (row, prompt) in [(session_id, "Go on."), (workspace_id, "Continue.")] {
+            assert!(
+                !Session::discard_held_cli_prompt(&pool, row, prompt)
+                    .await
+                    .unwrap()
+            );
+        }
         assert!(
-            !Session::release_held_cli_prompt(&pool, workspace_id, "Go on.")
-                .await
-                .unwrap()
-        );
-        assert!(
-            Session::release_held_cli_prompt(&pool, workspace_id, "Continue.")
-                .await
-                .unwrap()
-        );
-        let released = parked(&pool, workspace_id).await.unwrap();
-        assert_eq!(
-            (released.prompt.as_str(), released.held),
-            ("Continue.", false)
-        );
-
-        // A released prompt is no longer held, so discard leaves it for delivery.
-        assert!(
-            !Session::discard_held_cli_prompt(&pool, workspace_id, "Continue.")
-                .await
-                .unwrap()
-        );
-        Session::clear_pending_cli_prompt(&pool, session_id, "Continue.")
-            .await
-            .unwrap();
-
-        park_without_source(&pool, session_id, "Go on.").await;
-        assert!(
-            Session::discard_held_cli_prompt(&pool, workspace_id, "Go on.")
+            Session::discard_held_cli_prompt(&pool, session_id, "Continue.")
                 .await
                 .unwrap()
         );
         assert_eq!(parked(&pool, workspace_id).await, None);
+
+        // A prompt with a source delivers, so it is not held.
+        Session::set_pending_cli_prompt(&pool, session_id, "Fix the login test.")
+            .await
+            .unwrap();
+        assert!(
+            !Session::discard_held_cli_prompt(&pool, session_id, "Fix the login test.")
+                .await
+                .unwrap()
+        );
     }
 }

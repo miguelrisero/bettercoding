@@ -592,29 +592,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_released_retry_is_pending_and_uncounted() {
-        let (pool, id) = workspace().await;
-        let retry =
-            ScheduledWakeup::create(&pool, id, Utc::now(), WakeupKind::RateLimitRetry, None, 1)
-                .await
-                .unwrap();
-        ScheduledWakeup::claim_retry(&pool, retry.id, id)
-            .await
-            .unwrap();
-
-        ScheduledWakeup::release_retry(&pool, retry.id, id)
-            .await
-            .unwrap();
-        ScheduledWakeup::release_retry(&pool, retry.id, id)
-            .await
-            .unwrap();
-
-        assert_eq!(attempts_used(&pool, id).await, 0);
-        let retry = ScheduledWakeup::find_by_id(&pool, retry.id).await.unwrap();
-        assert!(retry.unwrap().fired_at.is_none());
-    }
-
-    #[tokio::test]
     async fn due_wakeups_follow_the_given_clock() {
         let (pool, id) = workspace().await;
         let fire_at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 5, 0).unwrap();
@@ -634,6 +611,29 @@ mod tests {
                 .await
                 .unwrap()
                 .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wakeup_due_later_in_the_same_second_is_not_due_yet() {
+        let (pool, id) = workspace().await;
+        let second = Utc.with_ymd_and_hms(2026, 1, 1, 0, 5, 0).unwrap();
+        let fire_at = second + chrono::Duration::milliseconds(900);
+        ScheduledWakeup::create(&pool, id, fire_at, WakeupKind::Manual, None, 1)
+            .await
+            .unwrap();
+
+        let early = second + chrono::Duration::milliseconds(100);
+        assert!(
+            ScheduledWakeup::list_due(&pool, early)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let late = fire_at + chrono::Duration::milliseconds(1);
+        assert_eq!(
+            ScheduledWakeup::list_due(&pool, late).await.unwrap().len(),
             1
         );
     }

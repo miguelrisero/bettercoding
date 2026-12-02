@@ -7087,6 +7087,138 @@ mod tests {
         );
     }
 
+    /// Run a tmux command on `socket` and require it to succeed in time.
+    /// `wait-for` commands make these tests wait for a pane without sleeping.
+    async fn tmux_on(socket: &str, args: &[&str]) {
+        let argv: Vec<&str> = ["-L", socket]
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect();
+        if let Err(error) = run_cli_tmux(&argv).await {
+            panic!("tmux {args:?}: {error}");
+        }
+    }
+
+    /// A directory with a `claude` that is `/bin/sh` under the agent's name.
+    fn fake_claude() -> (tempfile::TempDir, String) {
+        let bin = tempfile::tempdir().unwrap();
+        let claude = bin.path().join("claude");
+        std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
+        let claude = claude.display().to_string();
+        (bin, claude)
+    }
+
+    /// Pin `target`'s selected pane the way [`LockedCliPane::lock`] does.
+    async fn pin_on(target: &CliTmuxTarget) -> Option<LockedCliPane> {
+        let send_lock = cli_send_lock(target.workspace_id).lock_owned().await;
+        let (pane, pid) = selected_cli_pane(target).await?;
+        let program = owner_among(&process_listing().await?, pid, CLI_AGENT_PROGRAMS)?;
+        Some(LockedCliPane {
+            target: target.clone(),
+            pane,
+            program,
+            _send_lock: send_lock,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_send_checks_the_agent_in_the_pane_it_types_into() {
+        if !tmux_available() {
+            return;
+        }
+        let (_bin, claude) = fake_claude();
+        let server = scratch_tmux_server();
+        let socket = server.socket.as_str();
+        let target = owned_cli_tmux_target_on(Uuid::new_v4(), socket);
+        let agent = format!("{claude} -c 'tmux -L {socket} wait-for -S agent-up; sleep 600; :'");
+        tmux_on(
+            socket,
+            &["new-session", "-d", "-s", &target.session_name, &agent],
+        )
+        .await;
+        tmux_on(socket, &["wait-for", "agent-up"]).await;
+        // The agent keeps the first pane; the selected pane runs a shell.
+        tmux_on(socket, &["split-window", "-t", &target.session_name, "cat"]).await;
+
+        assert_eq!(
+            send_cli_keys_to_live_agent(&target, &["claude"], "hello").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_respawn_waits_for_a_send_in_progress() {
+        if !tmux_available() {
+            return;
+        }
+        let server = scratch_tmux_server();
+        let workspace_id = Uuid::new_v4();
+        let target = owned_cli_tmux_target_on(workspace_id, &server.socket);
+        tmux_on(
+            &server.socket,
+            &["new-session", "-d", "-s", &target.session_name, "sleep 600"],
+        )
+        .await;
+        let before = selected_cli_pane(&target).await.expect("readable pane");
+        let lock = cli_send_lock(workspace_id);
+        let send = lock.clone().lock_owned().await;
+
+        let respawn = tokio::spawn({
+            let target = target.clone();
+            async move {
+                respawn_cli_tmux_pane_on(
+                    &target.socket,
+                    &target.session_name,
+                    Path::new("/"),
+                    "sleep 600",
+                )
+                .await
+            }
+        });
+        // Barrier: the respawn has ended, or it waits on the send lock (the
+        // test, the lock table and the held guard own the first three handles).
+        while !respawn.is_finished() && Arc::strong_count(&lock) < 4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!respawn.is_finished(), "the respawn ran inside a send");
+        assert_eq!(selected_cli_pane(&target).await.as_ref(), Some(&before));
+
+        drop(send);
+        respawn.await.unwrap().unwrap();
+        let after = selected_cli_pane(&target).await.expect("readable pane");
+        assert_ne!(after.1, before.1);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_send_stops_when_the_agent_left_the_pane() {
+        if !tmux_available() {
+            return;
+        }
+        let (_bin, claude) = fake_claude();
+        let server = scratch_tmux_server();
+        let socket = server.socket.as_str();
+        let target = owned_cli_tmux_target_on(Uuid::new_v4(), socket);
+        // Like the agent bootstrap: the agent runs, then the pane's own
+        // process turns into a shell.
+        let tmux = format!("tmux -L {socket}");
+        let pane = format!(
+            "{claude} -c '{tmux} wait-for -S agent-up; {tmux} wait-for agent-quit'; \
+             {tmux} wait-for -S shell-up; exec cat"
+        );
+        tmux_on(
+            socket,
+            &["new-session", "-d", "-s", &target.session_name, &pane],
+        )
+        .await;
+        tmux_on(socket, &["wait-for", "agent-up"]).await;
+        let pinned = pin_on(&target).await.expect("the agent owns the pane");
+
+        tmux_on(socket, &["wait-for", "-S", "agent-quit"]).await;
+        tmux_on(socket, &["wait-for", "shell-up"]).await;
+
+        assert_eq!(pinned.send("Continue.").await, None);
+    }
+
     /// Bracketed segments of a Claude paste stream, split at the line feeds
     /// between them.
     fn claude_stream_lines(stream: &str) -> Vec<Vec<&str>> {

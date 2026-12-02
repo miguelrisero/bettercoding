@@ -127,18 +127,18 @@ describe('LoopAutomationControl', () => {
     );
   });
 
-  it('shows a held prompt with send and discard, even when OFF', () => {
-    const html = render({ ...unsetStatus, held_prompt: 'Continue.' });
+  it('shows a held prompt with only a discard for its row, even when OFF', () => {
+    const row = { session_id: 'session', prompt: 'Continue.' };
+    const html = render({ ...unsetStatus, held_prompt: row });
     expect(html).toContain('Continue.');
+    expect(handlers.icons['loopAutomation.sendHeldPrompt']).toBeUndefined();
 
-    handlers.icons['loopAutomation.sendHeldPrompt']?.();
-    expect(held.send).toHaveBeenCalledWith('Continue.');
     handlers.icons['loopAutomation.discardHeldPrompt']?.();
-    expect(held.discard).toHaveBeenCalledWith('Continue.');
+    expect(held.discard).toHaveBeenCalledWith(row);
   });
 
   it('shows no held prompt when the host reports none', () => {
     render(storedOnStatus);
-    expect(handlers.icons['loopAutomation.sendHeldPrompt']).toBeUndefined();
+    expect(handlers.icons['loopAutomation.discardHeldPrompt']).toBeUndefined();
   });
 });

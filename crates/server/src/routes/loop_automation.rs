@@ -397,13 +397,17 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        // The status names the held row, so Discard drops only that row.
         let held = status_for(&pool, id).await.unwrap().held_prompt;
-        assert_eq!(held.as_deref(), Some("Continue."));
+        assert_eq!(
+            serde_json::to_value(held).unwrap(),
+            json!({ "session_id": session.id, "prompt": "Continue." })
+        );
 
-        Session::release_held_cli_prompt(&pool, id, "Continue.")
+        Session::discard_held_cli_prompt(&pool, session.id, "Continue.")
             .await
             .unwrap();
-        assert_eq!(status_for(&pool, id).await.unwrap().held_prompt, None);
+        assert!(status_for(&pool, id).await.unwrap().held_prompt.is_none());
     }
 
     #[tokio::test]
