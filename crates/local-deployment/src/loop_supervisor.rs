@@ -520,15 +520,16 @@ async fn deliver_retry<P: Panes>(
         return Ok(());
     };
     let prompt = wakeup.prompt.clone().unwrap_or(policy.continuation_prompt);
+    // Every send counts one attempt, so the attempt cap also bounds failed
+    // sends. A failed retry is dropped, never resent.
+    LoopAutomation::increment_attempts(pool, wid).await?;
     if panes.send(wid, &prompt).await {
-        LoopAutomation::increment_attempts(pool, wid).await?;
         tracing::info!(
             "loop: delivered {} wake-up to workspace {wid}",
             wakeup.kind.as_str()
         );
     } else {
-        // Detection schedules a new retry while the banner stays.
-        tracing::warn!("loop: failed to deliver automatic retry to workspace {wid}");
+        tracing::warn!("loop: automatic retry to workspace {wid} not delivered; attempt counted");
     }
     Ok(())
 }

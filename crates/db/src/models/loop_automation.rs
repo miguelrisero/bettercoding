@@ -189,7 +189,7 @@ impl LoopAutomation {
         Ok(retry_text && (!policy.enabled || policy.workspace_archived))
     }
 
-    /// Record one delivered automatic re-prompt; returns the new count.
+    /// Record one automatic re-prompt send, delivered or not; returns the new count.
     pub async fn increment_attempts(
         pool: &SqlitePool,
         workspace_id: Uuid,
