@@ -859,6 +859,29 @@ async fn publish_streamed_upload(
         .map_err(|error| map_upload_publish_error(error, name, overwrite))
 }
 
+/// Name one uploaded file in `target_dir`; a taken name is a conflict unless `overwrite`.
+/// A refused name gets 403 before the existence check, so a 409 never reveals it.
+async fn upload_name(
+    canonical_base: &Path,
+    target_dir: &Path,
+    raw_name: &str,
+    overwrite: bool,
+) -> Result<String, ApiError> {
+    let name = file_policy::safe_basename(raw_name)?;
+    let folder = relative_to(canonical_base, target_dir)?;
+    if file_policy::is_refused(folder.rsplit('/').next(), &name) {
+        return Err(file_policy::refused_error());
+    }
+    if !overwrite
+        && tokio::fs::try_exists(target_dir.join(&name))
+            .await
+            .unwrap_or(false)
+    {
+        return Err(ApiError::Conflict(format!("File '{name}' already exists")));
+    }
+    Ok(name)
+}
+
 pub async fn upload_files(
     Extension(workspace): Extension<Workspace>,
     State(deployment): State<DeploymentImpl>,
@@ -886,16 +909,7 @@ pub async fn upload_files(
                 "Too many files (max {MAX_UPLOAD_FILES})"
             )));
         }
-        let name = file_policy::safe_basename(&raw_name)?;
-        let prospective_final_path = target_dir.join(&name);
-
-        if !query.overwrite
-            && tokio::fs::try_exists(&prospective_final_path)
-                .await
-                .unwrap_or(false)
-        {
-            return Err(ApiError::Conflict(format!("File '{name}' already exists")));
-        }
+        let name = upload_name(&canonical_base, &target_dir, &raw_name, query.overwrite).await?;
 
         // Stream to a temp file in the target dir (same filesystem → atomic rename).
         let tmp_name = format!(".bc-upload-{}.tmp", Uuid::new_v4());
@@ -1375,6 +1389,44 @@ mod tests {
                 .await
                 .unwrap(),
             "value"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_secret_names_before_existence_check() {
+        let (_tempdir, base) = secret_workspace();
+        for overwrite in [false, true] {
+            for (folder, name) in [
+                ("", ".env"),
+                ("config", "server.key"),
+                (".claude", "settings.local.json"),
+                ("config", "new.KEY"),
+            ] {
+                let err = upload_name(&base, &base.join(folder), name, overwrite)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, ApiError::Forbidden(_)),
+                    "{folder}/{name} overwrite={overwrite}"
+                );
+                assert!(!err.to_string().contains(name), "{err}");
+            }
+        }
+        assert!(matches!(
+            upload_name(&base, &base, "readme.md", false).await,
+            Err(ApiError::Conflict(_))
+        ));
+        assert_eq!(
+            upload_name(&base, &base.join(".claude"), "other.json", true)
+                .await
+                .unwrap(),
+            "other.json"
+        );
+        assert_eq!(
+            upload_name(&base, &base.join("config"), "settings.local.json", false)
+                .await
+                .unwrap(),
+            "settings.local.json"
         );
     }
 

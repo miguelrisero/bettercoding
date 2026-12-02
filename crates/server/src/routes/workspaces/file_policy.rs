@@ -76,6 +76,12 @@ pub fn is_refused(parent: Option<&str>, name: &str) -> bool {
             && parent.is_some_and(|parent| parent.eq_ignore_ascii_case(".claude")))
 }
 
+/// The 403 for a refused name. The text is fixed so a symlink never reveals
+/// the name it resolves to.
+pub fn refused_error() -> ApiError {
+    ApiError::Forbidden("Access to this file is not allowed".to_string())
+}
+
 /// True for dotfiles/dot-dirs, which are hidden from listings by default. The
 /// upload drop folder is exempt so users can browse what they uploaded.
 pub fn is_hidden(name: &str) -> bool {
@@ -96,9 +102,7 @@ fn validate_relative(rel: &str) -> Result<PathBuf, ApiError> {
                     .to_str()
                     .ok_or_else(|| ApiError::BadRequest("Invalid path encoding".to_string()))?;
                 if is_refused(parent, s) {
-                    return Err(ApiError::Forbidden(format!(
-                        "Access to '{s}' is not allowed"
-                    )));
+                    return Err(refused_error());
                 }
                 parent = Some(s);
                 out.push(seg);
@@ -149,9 +153,7 @@ pub fn resolve_existing_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError
                 .to_str()
                 .ok_or_else(|| ApiError::BadRequest("Invalid path encoding".to_string()))?;
             if is_refused(parent, s) {
-                return Err(ApiError::Forbidden(format!(
-                    "Access to '{s}' is not allowed"
-                )));
+                return Err(refused_error());
             }
             parent = Some(s);
         }
@@ -561,14 +563,20 @@ mod tests {
     fn rejects_symlink_to_secret_file() {
         let dir = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(dir.path()).unwrap();
-        fs::write(base.join(".env"), b"x").unwrap();
+        fs::write(base.join(".env.production"), b"x").unwrap();
         fs::create_dir_all(base.join(".claude")).unwrap();
         fs::write(base.join(".claude/settings.local.json"), b"{}").unwrap();
-        std::os::unix::fs::symlink(base.join(".env"), base.join("env.txt")).unwrap();
+        std::os::unix::fs::symlink(base.join(".env.production"), base.join("env.txt")).unwrap();
         std::os::unix::fs::symlink(base.join(".claude"), base.join("claude")).unwrap();
         for path in ["env.txt", "claude/settings.local.json"] {
             let err = resolve_existing_path(&base, path).unwrap_err();
             assert!(is_forbidden(&err), "{path}");
+            // The 403 text must not reveal the resolved name behind a symlink.
+            let message = err.to_string();
+            assert!(
+                !message.contains(".env") && !message.contains("settings.local"),
+                "{message}"
+            );
         }
     }
 
