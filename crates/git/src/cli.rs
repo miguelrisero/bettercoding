@@ -74,7 +74,7 @@ pub struct WorktreeEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct StatusDiffOptions {
-    pub path_filter: Option<Vec<String>>, // pathspecs to limit diff
+    pub path_filter: Option<Vec<String>>, // literal paths or folders; either side of a rename matches
 }
 
 impl GitCli {
@@ -212,8 +212,10 @@ impl GitCli {
             ];
             self.git_with_stdin(worktree_path, args, Some(&envs), &input)?;
         }
-        // git diff --cached
-        let mut args: Vec<OsString> = vec![
+        // git diff --cached over the whole tree, then filter the entries. A
+        // pathspec would hide the other side of a rename from `-M`, so a rename
+        // from `.pgpass` to `pgpass.txt` would come back as an added file.
+        let args: Vec<OsString> = vec![
             "-c".into(),
             "core.quotepath=false".into(),
             "diff".into(),
@@ -222,9 +224,33 @@ impl GitCli {
             "--name-status".into(),
             OsString::from(base_commit.to_string()),
         ];
-        args = Self::apply_pathspec_filter(args, opts.path_filter.as_ref());
-        let out = self.git_with_env(worktree_path, args, &envs)?;
-        Ok(Self::parse_name_status(&out))
+        let out = self.git_with_env(worktree_path, Self::apply_default_excludes(args), &envs)?;
+        let mut entries = Self::parse_name_status(&out);
+        let filters: Vec<&str> = opts
+            .path_filter
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|filter| !filter.trim().is_empty())
+            .collect();
+        if !filters.is_empty() {
+            entries.retain(|entry| {
+                std::iter::once(entry.path.as_str())
+                    .chain(entry.old_path.as_deref())
+                    .any(|path| {
+                        filters
+                            .iter()
+                            .any(|filter| Self::path_matches(path, filter))
+                    })
+            });
+        }
+        Ok(entries)
+    }
+
+    /// True if `path` is the literal path `filter` or lies under it.
+    fn path_matches(path: &str, filter: &str) -> bool {
+        path.strip_prefix(filter.trim_end_matches('/'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
     /// Return `git status --porcelain` parsed into a structured summary

@@ -1,5 +1,5 @@
 use std::{
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::OnceLock,
 };
 
@@ -39,6 +39,70 @@ pub const VIBE_ATTACHMENTS_DIR: &str = ".vibe-attachments";
 /// Directories that should always be skipped regardless of gitignore.
 /// .git is not in .gitignore but should never be watched.
 pub const ALWAYS_SKIP_DIRS: &[&str] = &[".git", "node_modules"];
+
+/// True if a path component must never be traversed/listed/written
+/// (`.git`, `node_modules`, …). Reuses the shared worktree denylist.
+///
+/// Matched case-insensitively: on macOS/Windows default (case-insensitive)
+/// filesystems `.Git` resolves to `.git`, so an exact match would be bypassable.
+pub fn is_denied_component(name: &str) -> bool {
+    ALWAYS_SKIP_DIRS
+        .iter()
+        .any(|denied| denied.eq_ignore_ascii_case(name))
+}
+
+/// Case-insensitive secret-file names: the server never serves their contents.
+pub fn is_secret_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with(".env")
+        || [".pem", ".key", ".p12", ".pfx", ".ppk", ".jks", ".keystore"]
+            .iter()
+            .any(|extension| name.ends_with(extension))
+        || (name.starts_with("id_") && (!name.contains('.') || name.ends_with(".pub")))
+        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]
+            .iter()
+            .any(|key| name.starts_with(key))
+        || name.starts_with("credentials")
+        || name.starts_with("secrets.")
+        || (name.starts_with("service-account") && name.ends_with(".json"))
+        || matches!(
+            name.as_str(),
+            ".npmrc"
+                | ".netrc"
+                | "auth.json"
+                | ".mcp.json"
+                | ".git-credentials"
+                | ".credentials.json"
+                | "application_default_credentials.json"
+                | ".pypirc"
+                | ".pgpass"
+                | ".htpasswd"
+        )
+}
+
+/// True if the server must refuse the component `name` whose parent
+/// component is `parent`: denied directories, secret names, and Claude's
+/// `.claude/settings.local.json`.
+pub fn is_refused(parent: Option<&str>, name: &str) -> bool {
+    is_denied_component(name)
+        || is_secret_name(name)
+        || (name.eq_ignore_ascii_case("settings.local.json")
+            && parent.is_some_and(|parent| parent.eq_ignore_ascii_case(".claude")))
+}
+
+/// True if any component of the relative `path` is refused (see [`is_refused`]).
+pub fn is_refused_path(path: &str) -> bool {
+    let mut parent = None;
+    Path::new(path).components().any(|component| {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let name = name.to_str().unwrap_or_default();
+        let refused = is_refused(parent, name);
+        parent = Some(name);
+        refused
+    })
+}
 
 /// Convert absolute paths to relative paths based on worktree path
 /// This is a robust implementation that handles symlinks and edge cases
@@ -191,6 +255,23 @@ pub fn expand_tilde(path_str: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_path_checks_every_component_with_its_parent() {
+        for path in [
+            ".env",
+            "config/secrets.yaml",
+            "keys/server.p12",
+            ".ssh/id_rsa.bak/notes.txt",
+            ".claude/settings.local.json",
+            "web/node_modules/pkg/index.js",
+        ] {
+            assert!(is_refused_path(path), "{path}");
+        }
+        for path in ["src/main.rs", "settings.local.json", "config/env.md", ""] {
+            assert!(!is_refused_path(path), "{path}");
+        }
+    }
 
     #[test]
     fn test_make_path_relative() {

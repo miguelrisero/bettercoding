@@ -2,7 +2,8 @@
 //!
 //! Local-only (a `reject_relay_requests` guard blocks relay/host-proxied access).
 //! All filesystem access goes through [`super::file_policy`] so path-safety, the
-//! `.git`/`node_modules` denylist, and size caps live in one place.
+//! `.git`/`node_modules` denylist, secret file names (see `is_refused` in
+//! `crates/utils/src/path.rs`), and size caps live in one place.
 
 use std::{
     collections::HashMap,
@@ -421,6 +422,10 @@ async fn write_input(base: &Path, slug: &str, body: &[u8]) -> Result<WorkspaceFi
     if !file_policy::valid_input_slug(slug) {
         return Err(ApiError::BadRequest("Invalid input name".to_string()));
     }
+    let name = format!("{slug}.json");
+    if file_policy::is_refused(Some("inputs"), &name) {
+        return Err(file_policy::refused_error());
+    }
     serde_json::from_slice::<serde_json::Value>(body)
         .map_err(|_| ApiError::BadRequest("Input body must be JSON".to_string()))?;
     let uploads = resolve_uploads_dir(base).await?;
@@ -435,7 +440,6 @@ async fn write_input(base: &Path, slug: &str, body: &[u8]) -> Result<WorkspaceFi
             "Inputs must be a real directory".to_string(),
         ));
     }
-    let name = format!("{slug}.json");
     let temp_name = format!(".bc-input-{}.tmp", Uuid::new_v4());
     let temp_path = directory.join(&temp_name);
     let mut file = tokio::fs::OpenOptions::new()
@@ -863,19 +867,16 @@ async fn publish_streamed_upload(
         .map_err(|error| map_upload_publish_error(error, name, overwrite))
 }
 
-/// Name one uploaded file in `target_dir`; a taken name is a conflict unless `overwrite`.
-/// A refused name gets 403 before the existence check, so a 409 never reveals it.
+/// Name one uploaded file in `target_dir`, whose folder goes by the names in
+/// `parents`; a taken name is a conflict unless `overwrite`. A refused name
+/// gets 403 before the existence check, so a 409 never reveals it.
 async fn upload_name(
-    canonical_base: &Path,
     target_dir: &Path,
+    parents: &[&str],
     raw_name: &str,
     overwrite: bool,
 ) -> Result<String, ApiError> {
-    let name = file_policy::safe_basename(raw_name)?;
-    let folder = relative_to(canonical_base, target_dir)?;
-    if file_policy::is_refused(folder.rsplit('/').next(), &name) {
-        return Err(file_policy::refused_error());
-    }
+    let name = file_policy::safe_basename(parents, raw_name)?;
     if !overwrite
         && tokio::fs::try_exists(target_dir.join(&name))
             .await
@@ -890,18 +891,33 @@ pub async fn upload_files(
     Extension(workspace): Extension<Workspace>,
     State(deployment): State<DeploymentImpl>,
     Query(query): Query<UploadQuery>,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Result<ResponseJson<ApiResponse<Vec<WorkspaceFileEntry>>>, ApiError> {
     let (base, canonical_base, filesystem_lock) =
         canonical_workspace(&deployment, &workspace).await?;
-    let custom_path = query.path.as_deref().filter(|path| !path.trim().is_empty());
-
     let _read_guard = filesystem_lock.read_owned().await;
+    upload_response(&base, &canonical_base, query, multipart).await
+}
 
+/// Write the multipart files; the caller holds the workspace read guard.
+async fn upload_response(
+    base: &Path,
+    canonical_base: &Path,
+    query: UploadQuery,
+    mut multipart: Multipart,
+) -> Result<ResponseJson<ApiResponse<Vec<WorkspaceFileEntry>>>, ApiError> {
+    let custom_path = query.path.as_deref().filter(|path| !path.trim().is_empty());
     let target_dir = match custom_path {
-        Some(path) => file_policy::resolve_existing_dir(&base, path)?,
-        None => resolve_uploads_dir(&canonical_base).await?,
+        Some(path) => file_policy::resolve_existing_dir(base, path)?,
+        None => resolve_uploads_dir(canonical_base).await?,
     };
+    let folder = relative_to(canonical_base, &target_dir)?;
+    // A symlinked folder has a requested and a resolved name; refuse by both.
+    let requested = custom_path
+        .and_then(|path| Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let parents = [folder.rsplit('/').next().unwrap_or_default(), requested];
 
     let mut uploaded = Vec::new();
     while let Some(mut field) = multipart.next_field().await? {
@@ -913,7 +929,7 @@ pub async fn upload_files(
                 "Too many files (max {MAX_UPLOAD_FILES})"
             )));
         }
-        let name = upload_name(&canonical_base, &target_dir, &raw_name, query.overwrite).await?;
+        let name = upload_name(&target_dir, &parents, &raw_name, query.overwrite).await?;
 
         // Stream to a temp file in the target dir (same filesystem → atomic rename).
         let tmp_name = format!(".bc-upload-{}.tmp", Uuid::new_v4());
@@ -961,7 +977,7 @@ pub async fn upload_files(
 
         let meta = tokio::fs::symlink_metadata(&final_path).await.ok();
         uploaded.push(WorkspaceFileEntry {
-            path: relative_to(&canonical_base, &final_path)?,
+            path: relative_to(canonical_base, &final_path)?,
             name,
             is_dir: false,
             is_symlink: false,
@@ -1436,11 +1452,12 @@ mod tests {
         for overwrite in [false, true] {
             for (folder, name) in [
                 ("", ".env"),
+                ("", ".git"),
                 ("config", "server.key"),
                 (".claude", "settings.local.json"),
                 ("config", "new.KEY"),
             ] {
-                let err = upload_name(&base, &base.join(folder), name, overwrite)
+                let err = upload_name(&base.join(folder), &[folder], name, overwrite)
                     .await
                     .unwrap_err();
                 assert!(
@@ -1451,20 +1468,88 @@ mod tests {
             }
         }
         assert!(matches!(
-            upload_name(&base, &base, "readme.md", false).await,
+            upload_name(&base, &[""], "readme.md", false).await,
             Err(ApiError::Conflict(_))
         ));
         assert_eq!(
-            upload_name(&base, &base.join(".claude"), "other.json", true)
+            upload_name(&base.join(".claude"), &[".claude"], "other.json", true)
                 .await
                 .unwrap(),
             "other.json"
         );
         assert_eq!(
-            upload_name(&base, &base.join("config"), "settings.local.json", false)
-                .await
-                .unwrap(),
+            upload_name(
+                &base.join("config"),
+                &["config"],
+                "settings.local.json",
+                false
+            )
+            .await
+            .unwrap(),
             "settings.local.json"
+        );
+    }
+
+    /// Upload `name` into `folder` with overwrite=true through the production
+    /// upload body and return the status.
+    async fn upload_status(base: &Path, folder: &str, name: &str) -> StatusCode {
+        let root = base.to_path_buf();
+        let app = Router::new().route(
+            "/upload",
+            post(
+                move |Query(query): Query<UploadQuery>, multipart: Multipart| async move {
+                    upload_response(&root, &root, query, multipart).await
+                },
+            ),
+        );
+        let body = format!(
+            "--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\nreplaced\r\n--x--\r\n"
+        );
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/upload?path={folder}&overwrite=true"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=x")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    }
+
+    #[tokio::test]
+    async fn upload_handler_refuses_secret_overwrite_and_keeps_bytes() {
+        let (_tempdir, base) = secret_workspace();
+        for (folder, name) in [
+            (".", ".env"),
+            ("config", ".env"),
+            (".claude", "settings.local.json"),
+        ] {
+            assert_eq!(
+                upload_status(&base, folder, name).await,
+                StatusCode::FORBIDDEN,
+                "{folder}/{name}"
+            );
+            assert_eq!(fs::read(base.join(folder).join(name)).unwrap(), b"value");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_refuses_claude_settings_through_symlinked_folder() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tempdir.path()).unwrap();
+        fs::create_dir(base.join("config")).unwrap();
+        fs::write(base.join("config/settings.local.json"), b"value").unwrap();
+        std::os::unix::fs::symlink(base.join("config"), base.join(".claude")).unwrap();
+        assert_eq!(
+            upload_status(&base, ".claude", "settings.local.json").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            fs::read(base.join("config/settings.local.json")).unwrap(),
+            b"value"
         );
     }
 
@@ -1498,6 +1583,8 @@ mod tests {
         for (name, body, status) in [
             ("../escape", "{}".to_string(), StatusCode::BAD_REQUEST),
             ("valid", "invalid JSON".to_string(), StatusCode::BAD_REQUEST),
+            ("credentials", "{}".to_string(), StatusCode::FORBIDDEN),
+            ("auth", "{}".to_string(), StatusCode::FORBIDDEN),
         ] {
             let response = app
                 .clone()
