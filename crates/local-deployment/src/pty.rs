@@ -5975,6 +5975,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn server_executable_pins_this_process_image() {
+        let startup = std::env::current_exe().unwrap();
+        assert!(server_executable().unwrap().runs_in(std::process::id()));
+        assert_eq!(server_executable_path(), Some(startup));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn replaced_executable_keeps_launching_the_pinned_build() {
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
