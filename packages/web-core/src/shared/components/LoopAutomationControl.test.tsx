@@ -7,30 +7,48 @@ import { LoopAutomationControl } from './LoopAutomationControl';
 const { mutate, handlers, passThrough } = vi.hoisted(() => ({
   mutate: vi.fn(),
   handlers: {} as {
+    checked?: boolean;
     save?: () => void;
     toggle?: (next: boolean) => void;
   },
   passThrough: ({ children }: { children?: ReactNode }) => children,
 }));
 
+// An older host returns no policy for a workspace it has never stored.
 const unsetStatus: LoopAutomationStatus = { policy: null, pending_wakeups: [] };
+const storedOnStatus: LoopAutomationStatus = {
+  policy: {
+    workspace_id: 'workspace',
+    enabled: true,
+    retry_interval_secs: BigInt(600),
+    continuation_prompt: 'Continue.',
+    max_attempts: BigInt(50),
+    attempts_used: BigInt(0),
+    updated_at: '2026-01-01T00:00:00Z',
+  },
+  pending_wakeups: [],
+};
+let status = unsetStatus;
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 vi.mock('@/shared/hooks/useLoopAutomation', () => ({
   useLoopAutomation: () => ({
-    status: unsetStatus,
+    status,
     updatePolicy: { mutate, isPending: false },
     deleteWakeup: { mutate: vi.fn(), isPending: false },
   }),
 }));
 vi.mock('@bettercoding/ui/components/Switch', () => ({
   Switch: ({
+    checked,
     onCheckedChange,
   }: {
+    checked: boolean;
     onCheckedChange: (next: boolean) => void;
   }) => {
+    handlers.checked = checked;
     handlers.toggle = onCheckedChange;
     return null;
   },
@@ -50,24 +68,38 @@ vi.mock('@bettercoding/ui/components/Popover', () => ({
   PopoverContent: passThrough,
 }));
 
+const render = (next: LoopAutomationStatus) => {
+  status = next;
+  renderToStaticMarkup(
+    createElement(LoopAutomationControl, { workspaceId: 'workspace' })
+  );
+};
+
 describe('LoopAutomationControl', () => {
   beforeEach(() => {
     mutate.mockClear();
-    renderToStaticMarkup(
-      createElement(LoopAutomationControl, { workspaceId: 'workspace' })
-    );
   });
 
-  it('saves settings without sending the switch value', () => {
+  it('shows OFF when the host returns no policy', () => {
+    render(unsetStatus);
+    expect(handlers.checked).toBe(false);
+  });
+
+  it('saves settings with the shown switch and toggled false', () => {
+    render(storedOnStatus);
     handlers.save?.();
     expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate.mock.calls[0][0]).not.toHaveProperty('enabled');
+    expect(mutate.mock.calls[0][0]).toMatchObject({
+      enabled: true,
+      toggled: false,
+    });
   });
 
-  it('sends the switch value from the toggle', () => {
+  it('sends the switch value from the toggle with toggled true', () => {
+    render(storedOnStatus);
     handlers.toggle?.(false);
     expect(mutate).toHaveBeenCalledWith(
-      expect.objectContaining({ enabled: false })
+      expect.objectContaining({ enabled: false, toggled: true })
     );
   });
 });

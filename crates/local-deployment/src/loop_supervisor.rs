@@ -711,12 +711,33 @@ mod tests {
     use db::models::{
         session::CreateSession,
         workspace::{CreateWorkspace, Workspace},
+        workspace_cli_activity::{CliHookState, CliPhase, WorkspaceCliActivity},
     };
 
     use super::*;
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+
+    /// The agent stopped on a provider limit at this time.
+    fn stopped() -> DateTime<Utc> {
+        at(2026, 1, 1, 0, 0)
+    }
+
+    /// The supervisor's clock in these tests: ten minutes after the stop.
+    fn now() -> DateTime<Utc> {
+        at(2026, 1, 1, 0, 10)
+    }
+
+    /// Claude Code's rate-limit message as the pane shows it.
+    const RATE_LIMIT_PANE: &str = "⏺ Running the suite.\n  ⎿  API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited\n";
+
+    /// A write the double makes while the supervisor reads the pane, which is
+    /// after the supervisor's first policy read and before its send.
+    enum Probe {
+        TurnOff(sqlx::SqlitePool, Uuid),
+        Archive(sqlx::SqlitePool, Uuid),
     }
 
     /// A pane double: `live` workspaces show `pane`; sends are recorded.
@@ -726,6 +747,7 @@ mod tests {
         pane: String,
         last_input: Option<i64>,
         send_fails: bool,
+        during_probe: Option<Probe>,
         sent: std::sync::Mutex<Vec<String>>,
     }
 
@@ -739,6 +761,17 @@ mod tests {
         }
 
         async fn capture(&self, workspace_id: Uuid) -> Option<String> {
+            match &self.during_probe {
+                Some(Probe::TurnOff(pool, wid)) => {
+                    LoopAutomation::upsert(pool, *wid, Some(false), 600, "Continue.", 50)
+                        .await
+                        .unwrap();
+                }
+                Some(Probe::Archive(pool, wid)) => {
+                    Workspace::set_archived(pool, *wid, true).await.unwrap();
+                }
+                None => {}
+            }
             self.live.contains(&workspace_id).then(|| self.pane.clone())
         }
 
@@ -758,17 +791,42 @@ mod tests {
         }
     }
 
-    /// A workspace with one session row and a due automatic retry, but no
-    /// live tmux pane.
-    async fn due_retry_without_pane() -> (DBService, Uuid, Uuid) {
+    /// A workspace whose agent stopped on a rate limit at [`stopped`], with one
+    /// session row and a live pane that shows the limit. Nobody typed or
+    /// attached after the stop.
+    struct Fixture {
+        db: DBService,
+        wid: Uuid,
+        session_id: Uuid,
+        panes: FakePanes,
+    }
+
+    async fn fixture() -> Fixture {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .unwrap();
         db::run_migrations_for_tests(&pool).await.unwrap();
+        let (wid, session_id) = add_stopped_workspace(&pool).await;
+        let panes = FakePanes {
+            live: vec![wid],
+            pane: RATE_LIMIT_PANE.into(),
+            last_input: Some(stopped().timestamp() - 60),
+            ..Default::default()
+        };
+        Fixture {
+            db: DBService { pool },
+            wid,
+            session_id,
+            panes,
+        }
+    }
+
+    /// A workspace and session whose agent reported a rate-limit stop.
+    async fn add_stopped_workspace(pool: &sqlx::SqlitePool) -> (Uuid, Uuid) {
         let workspace = Workspace::create(
-            &pool,
+            pool,
             &CreateWorkspace {
                 branch: "loop".into(),
                 name: None,
@@ -777,8 +835,8 @@ mod tests {
         )
         .await
         .unwrap();
-        Session::create(
-            &pool,
+        let session = Session::create(
+            pool,
             &CreateSession {
                 executor: None,
                 name: None,
@@ -788,22 +846,65 @@ mod tests {
         )
         .await
         .unwrap();
-        let retry = ScheduledWakeup::create(
-            &pool,
-            workspace.id,
-            Utc::now() - chrono::Duration::minutes(1),
+        report_phase(pool, workspace.id, CliPhase::RateLimit, 1, stopped()).await;
+        (workspace.id, session.id)
+    }
+
+    async fn report_phase(
+        pool: &sqlx::SqlitePool,
+        wid: Uuid,
+        phase: CliPhase,
+        seq: i64,
+        at: DateTime<Utc>,
+    ) {
+        let hook = CliHookState {
+            agent_session_id: "agent".into(),
+            transcript_path: None,
+            phase,
+            tasks: None,
+            crons: None,
+            seq,
+        };
+        WorkspaceCliActivity::upsert_hook(pool, wid, &hook, false, false, at)
+            .await
+            .unwrap();
+    }
+
+    /// A due automatic retry for the fixture's workspace.
+    async fn due_retry(f: &Fixture) -> Uuid {
+        ScheduledWakeup::create(
+            &f.db.pool,
+            f.wid,
+            at(2026, 1, 1, 0, 5),
             WakeupKind::RateLimitRetry,
             None,
             1,
         )
         .await
-        .unwrap();
-        (DBService { pool }, workspace.id, retry.id)
+        .unwrap()
+        .id
+    }
+
+    async fn turn_off(db: &DBService, wid: Uuid) {
+        LoopAutomation::upsert(&db.pool, wid, Some(false), 600, "Continue.", 50)
+            .await
+            .unwrap();
     }
 
     async fn retry_pending(db: &DBService, id: Uuid) -> bool {
         let retry = ScheduledWakeup::find_by_id(&db.pool, id).await.unwrap();
         retry.unwrap().fired_at.is_none()
+    }
+
+    async fn pending(db: &DBService, wid: Uuid) -> Vec<ScheduledWakeup> {
+        ScheduledWakeup::list_for_workspace(&db.pool, wid, false)
+            .await
+            .unwrap()
+    }
+
+    async fn attempts_used(db: &DBService, wid: Uuid) -> i64 {
+        let policy = LoopAutomation::get(&db.pool, wid).await.unwrap().unwrap();
+        policy.attempts_used
     }
 
     async fn parked_prompt(db: &DBService, wid: Uuid) -> Option<(Uuid, String)> {
@@ -813,33 +914,273 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archived_workspace_gets_no_automatic_retry() {
-        let (db, wid, retry) = due_retry_without_pane().await;
-        Workspace::set_archived(&db.pool, wid, true).await.unwrap();
+    async fn due_retry_is_sent_once_to_an_idle_agent() {
+        let f = fixture().await;
+        let retry = due_retry(&f).await;
 
-        deliver_due_wakeups(&db, &FakePanes::default(), Utc::now())
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert_eq!(f.panes.sent(), ["Continue."]);
+        assert!(!retry_pending(&f.db, retry).await);
+        assert_eq!(attempts_used(&f.db, f.wid).await, 1);
+    }
+
+    #[tokio::test]
+    async fn detection_queues_a_retry_for_an_idle_agent() {
+        let f = fixture().await;
+
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+
+        let queued = pending(&f.db, f.wid).await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].kind, WakeupKind::RateLimitRetry);
+    }
+
+    #[tokio::test]
+    async fn archived_workspace_gets_no_automatic_retry() {
+        let f = fixture().await;
+        let retry = due_retry(&f).await;
+        Workspace::set_archived(&f.db.pool, f.wid, true)
             .await
             .unwrap();
 
-        assert!(!retry_pending(&db, retry).await);
-        assert_eq!(parked_prompt(&db, wid).await, None);
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(f.panes.sent().is_empty());
+        assert!(!retry_pending(&f.db, retry).await);
+        assert_eq!(parked_prompt(&f.db, f.wid).await, None);
     }
 
     #[tokio::test]
     async fn turning_off_cancels_a_retry_whose_pane_exited() {
-        let (db, wid, retry) = due_retry_without_pane().await;
-        let panes = FakePanes::default();
+        let mut f = fixture().await;
+        f.panes.live.clear();
+        let retry = due_retry(&f).await;
 
-        deliver_due_wakeups(&db, &panes, Utc::now()).await.unwrap();
-        assert!(retry_pending(&db, retry).await);
-        assert_eq!(parked_prompt(&db, wid).await, None);
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+        assert!(retry_pending(&f.db, retry).await);
+        assert_eq!(parked_prompt(&f.db, f.wid).await, None);
 
         // The OFF route deletes the pending wake-ups; no automatic prompt may remain.
-        ScheduledWakeup::delete_pending_for_workspace(&db.pool, wid)
+        ScheduledWakeup::delete_pending_for_workspace(&f.db.pool, f.wid)
             .await
             .unwrap();
-        deliver_due_wakeups(&db, &panes, Utc::now()).await.unwrap();
-        assert_eq!(parked_prompt(&db, wid).await, None);
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+        assert_eq!(parked_prompt(&f.db, f.wid).await, None);
+    }
+
+    #[tokio::test]
+    async fn turning_off_while_the_pane_is_read_sends_no_retry() {
+        let mut f = fixture().await;
+        due_retry(&f).await;
+        f.panes.during_probe = Some(Probe::TurnOff(f.db.pool.clone(), f.wid));
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(f.panes.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn archiving_while_the_pane_is_read_sends_no_retry() {
+        let mut f = fixture().await;
+        due_retry(&f).await;
+        f.panes.during_probe = Some(Probe::Archive(f.db.pool.clone(), f.wid));
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(f.panes.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn archiving_during_detection_queues_no_retry() {
+        let mut f = fixture().await;
+        f.panes.during_probe = Some(Probe::Archive(f.db.pool.clone(), f.wid));
+
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(pending(&f.db, f.wid).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn turning_off_during_detection_queues_no_retry() {
+        let mut f = fixture().await;
+        f.panes.during_probe = Some(Probe::TurnOff(f.db.pool.clone(), f.wid));
+
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(pending(&f.db, f.wid).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_failing_wakeup_does_not_stop_the_others() {
+        let f = fixture().await;
+        turn_off(&f.db, f.wid).await;
+        // Both retries come due after OFF, so the supervisor drops both.
+        let broken = ScheduledWakeup::create(
+            &f.db.pool,
+            f.wid,
+            at(2026, 1, 1, 0, 1),
+            WakeupKind::RateLimitRetry,
+            None,
+            99,
+        )
+        .await
+        .unwrap();
+        let healthy = due_retry(&f).await;
+        sqlx::query(
+            "CREATE TRIGGER broken_wakeup BEFORE UPDATE ON scheduled_wakeups
+             WHEN OLD.attempt = 99 BEGIN SELECT RAISE(ABORT, 'broken row'); END",
+        )
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(retry_pending(&f.db, broken.id).await);
+        assert!(!retry_pending(&f.db, healthy).await);
+    }
+
+    #[tokio::test]
+    async fn one_failing_workspace_does_not_stop_detection() {
+        let mut f = fixture().await;
+        let (other, _) = add_stopped_workspace(&f.db.pool).await;
+        f.panes.live = vec![f.wid, other];
+        // The first workspace has used two attempts, so its retry is attempt 3.
+        for _ in 0..2 {
+            LoopAutomation::increment_attempts(&f.db.pool, f.wid)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "CREATE TRIGGER broken_insert BEFORE INSERT ON scheduled_wakeups
+             WHEN NEW.attempt = 3 BEGIN SELECT RAISE(ABORT, 'broken insert'); END",
+        )
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(pending(&f.db, f.wid).await.is_empty());
+        assert_eq!(pending(&f.db, other).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_wakeup_is_not_blocked_by_a_held_retry_text() {
+        let f = fixture().await;
+        // An earlier build parked the automatic retry text, and Keep going is OFF.
+        Session::set_pending_cli_prompt(&f.db.pool, f.session_id, "Continue.")
+            .await
+            .unwrap();
+        turn_off(&f.db, f.wid).await;
+        ScheduledWakeup::create(
+            &f.db.pool,
+            f.wid,
+            at(2026, 1, 1, 0, 5),
+            WakeupKind::Manual,
+            Some("Check the build."),
+            1,
+        )
+        .await
+        .unwrap();
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert_eq!(f.panes.sent(), ["Check the build."]);
+        let held = parked_prompt(&f.db, f.wid).await.map(|(_, text)| text);
+        assert_eq!(held.as_deref(), Some("Continue."));
+    }
+
+    #[tokio::test]
+    async fn no_retry_is_queued_while_the_agent_works() {
+        let f = fixture().await;
+        report_phase(
+            &f.db.pool,
+            f.wid,
+            CliPhase::Working,
+            2,
+            at(2026, 1, 1, 0, 1),
+        )
+        .await;
+
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(pending(&f.db, f.wid).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_retry_is_queued_after_input_since_the_stop() {
+        let mut f = fixture().await;
+        f.panes.last_input = Some(stopped().timestamp() + 5);
+
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(pending(&f.db, f.wid).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_retry_is_queued_without_a_known_input_time() {
+        let mut f = fixture().await;
+        f.panes.last_input = None;
+
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(pending(&f.db, f.wid).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_limit_quoted_in_ordinary_output_queues_no_retry() {
+        let mut f = fixture().await;
+        f.panes.pane =
+            "$ grep -n 'Rate limited' notes.txt\n12: the API rate limited us twice\n".into();
+
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(pending(&f.db, f.wid).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn input_after_the_stop_cancels_a_due_retry() {
+        let mut f = fixture().await;
+        let retry = due_retry(&f).await;
+        f.panes.last_input = Some(stopped().timestamp() + 5);
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(f.panes.sent().is_empty());
+        assert!(!retry_pending(&f.db, retry).await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_retry_send_counts_an_attempt_and_is_not_repeated() {
+        let mut f = fixture().await;
+        f.panes.send_fails = true;
+        let retry = due_retry(&f).await;
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert_eq!(f.panes.sent().len(), 1);
+        assert!(!retry_pending(&f.db, retry).await);
+        assert_eq!(attempts_used(&f.db, f.wid).await, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_retry_sends_stop_at_the_attempt_cap() {
+        let mut f = fixture().await;
+        f.panes.send_fails = true;
+        LoopAutomation::upsert(&f.db.pool, f.wid, None, 600, "Continue.", 2)
+            .await
+            .unwrap();
+
+        for _ in 0..3 {
+            detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+            deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+        }
+
+        assert_eq!(f.panes.sent().len(), 2);
     }
 
     /// A fixed UTC offset for the `default_tz` slot — keeps banner-parsing tests
@@ -875,11 +1216,45 @@ mod tests {
     }
 
     #[test]
-    fn rate_limited_phrase_alone_matches() {
-        assert_eq!(
-            detect_limit("· Rate limited, retrying"),
-            Some(LimitSignal::RateLimited)
-        );
+    fn claude_code_limit_messages_are_matched_at_the_line_start() {
+        // Claude Code 2.1.334 texts, behind the glyphs its TUI draws.
+        let now = at(2026, 6, 30, 9, 0);
+        for (line, expected) in [
+            (
+                "  ⎿  API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited",
+                LimitSignal::RateLimited,
+            ),
+            (
+                "  ⎿  API Error: Request rejected (429) · this may be a temporary capacity issue.",
+                LimitSignal::RateLimited,
+            ),
+            (
+                "⏺ API Error: Repeated 529 Overloaded errors. The API is at capacity",
+                LimitSignal::Overloaded,
+            ),
+        ] {
+            assert_eq!(detect(line, now), Some(expected), "{line}");
+        }
+        assert!(matches!(
+            detect("  ⎿  You've hit your weekly limit · resets 3pm", now),
+            Some(LimitSignal::UsageLimited { .. })
+        ));
+    }
+
+    #[test]
+    fn limit_words_in_ordinary_output_are_not_a_limit() {
+        let now = at(2026, 6, 30, 9, 0);
+        for pane in [
+            "· Rate limited, retrying",
+            "the API rate limited us twice",
+            "$ grep 'API Error: Server is temporarily limiting requests' log.txt",
+            "> You've hit your session limit · resets 3pm",
+            "We should raise the usage limit in config.",
+            "Weekly limit reached for the build cache.",
+            "note: API Error: 529 Overloaded happened yesterday",
+        ] {
+            assert_eq!(detect(pane, now), None, "{pane}");
+        }
     }
 
     #[test]
@@ -923,7 +1298,7 @@ mod tests {
     #[test]
     fn usage_limit_without_a_time_has_no_reset() {
         let now = at(2026, 6, 30, 9, 0);
-        match detect("You are out of usage for now.", now) {
+        match detect("You've hit your weekly limit", now) {
             Some(LimitSignal::UsageLimited { reset_at }) => assert!(reset_at.is_none()),
             other => panic!("expected usage limit, got {other:?}"),
         }

@@ -168,3 +168,129 @@ pub fn router() -> Router<DeploymentImpl> {
             delete(delete_wakeup),
         )
 }
+
+#[cfg(test)]
+mod tests {
+    use db::models::workspace::{CreateWorkspace, Workspace};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    async fn workspace() -> (SqlitePool, Uuid) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::run_migrations_for_tests(&pool).await.unwrap();
+        let workspace = Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "keep-going".into(),
+                name: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        (pool, workspace.id)
+    }
+
+    /// Save `body` as the PUT route does and return the effective policy.
+    async fn save(pool: &SqlitePool, id: Uuid, body: Value) -> LoopAutomation {
+        let payload: UpsertLoopAutomationRequest = serde_json::from_value(body).unwrap();
+        apply_upsert(pool, id, payload).await.unwrap();
+        LoopAutomation::get(pool, id).await.unwrap().unwrap()
+    }
+
+    fn toggle(on: bool) -> Value {
+        json!({ "enabled": on, "toggled": true })
+    }
+
+    #[tokio::test]
+    async fn toggle_sets_the_switch() {
+        let (pool, id) = workspace().await;
+        assert!(!save(&pool, id, toggle(false)).await.enabled);
+        assert!(save(&pool, id, toggle(true)).await.enabled);
+    }
+
+    #[tokio::test]
+    async fn settings_save_keeps_an_explicit_off() {
+        let (pool, id) = workspace().await;
+        save(&pool, id, toggle(false)).await;
+
+        // The client opened its form while the switch showed ON.
+        let body = json!({ "enabled": true, "toggled": false, "retry_interval_secs": 900 });
+        let policy = save(&pool, id, body).await;
+
+        assert!(!policy.enabled);
+        assert_eq!(policy.retry_interval_secs, 900);
+    }
+
+    #[tokio::test]
+    async fn legacy_settings_save_keeps_an_explicit_off() {
+        let (pool, id) = workspace().await;
+        save(&pool, id, toggle(false)).await;
+
+        // A client older than `toggled` sends `enabled: true` with every save.
+        let body = json!({
+            "enabled": true,
+            "retry_interval_secs": 900,
+            "continuation_prompt": "Go on.",
+            "max_attempts": 5,
+        });
+
+        assert!(!save(&pool, id, body).await.enabled);
+    }
+
+    #[tokio::test]
+    async fn legacy_off_turns_the_loop_off() {
+        let (pool, id) = workspace().await;
+        assert!(!save(&pool, id, json!({ "enabled": false })).await.enabled);
+    }
+
+    #[tokio::test]
+    async fn explicit_null_keeps_the_switch() {
+        let (pool, id) = workspace().await;
+        save(&pool, id, toggle(false)).await;
+
+        let nulls = json!({ "enabled": null, "toggled": null, "retry_interval_secs": null });
+        assert!(!save(&pool, id, nulls).await.enabled);
+        let null_toggle = json!({ "enabled": null, "toggled": true });
+        assert!(!save(&pool, id, null_toggle).await.enabled);
+    }
+
+    #[tokio::test]
+    async fn first_settings_save_stores_an_on_policy() {
+        let (pool, id) = workspace().await;
+
+        let body = json!({ "enabled": true, "toggled": false, "retry_interval_secs": 900 });
+        let policy = save(&pool, id, body).await;
+
+        assert!(policy.enabled);
+        let stored: Option<bool> =
+            sqlx::query_scalar("SELECT enabled FROM loop_automations WHERE workspace_id = ?")
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, Some(true));
+    }
+
+    #[tokio::test]
+    async fn turning_off_deletes_pending_wakeups() {
+        let (pool, id) = workspace().await;
+        for kind in [WakeupKind::RateLimitRetry, WakeupKind::Manual] {
+            ScheduledWakeup::create(&pool, id, Utc::now(), kind, None, 1)
+                .await
+                .unwrap();
+        }
+
+        save(&pool, id, toggle(false)).await;
+
+        let pending = ScheduledWakeup::list_for_workspace(&pool, id, false)
+            .await
+            .unwrap();
+        assert!(pending.is_empty());
+    }
+}

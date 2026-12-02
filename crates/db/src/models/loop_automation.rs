@@ -388,9 +388,12 @@ mod tests {
     use super::*;
     use crate::models::workspace::{CreateWorkspace, Workspace};
 
-    #[tokio::test]
-    async fn unset_loop_policy_is_enabled_until_explicitly_disabled() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    async fn workspace() -> (SqlitePool, Uuid) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
         crate::run_migrations_for_tests(&pool).await.unwrap();
         let id = Uuid::new_v4();
         Workspace::create(
@@ -403,6 +406,61 @@ mod tests {
         )
         .await
         .unwrap();
+        (pool, id)
+    }
+
+    #[tokio::test]
+    async fn create_returns_a_wakeup_deleted_right_after_insert() {
+        let (pool, id) = workspace().await;
+        // OFF can delete a new retry before its creator reads it back.
+        sqlx::query(
+            "CREATE TRIGGER drop_new_wakeup AFTER INSERT ON scheduled_wakeups
+             BEGIN DELETE FROM scheduled_wakeups WHERE id = NEW.id; END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let wakeup =
+            ScheduledWakeup::create(&pool, id, Utc::now(), WakeupKind::RateLimitRetry, None, 1)
+                .await
+                .unwrap();
+
+        assert_eq!(wakeup.workspace_id, id);
+        assert_eq!(wakeup.kind, WakeupKind::RateLimitRetry);
+        assert!(wakeup.fired_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn attach_holds_the_retry_text_only_while_off_or_archived() {
+        let (pool, id) = workspace().await;
+        let holds = |text: &'static str| {
+            let pool = pool.clone();
+            async move {
+                LoopAutomation::holds_parked_prompt(&pool, id, text)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(!holds("Continue.").await, "ON sends it");
+
+        LoopAutomation::upsert(&pool, id, Some(false), 600, "Go on.", 50)
+            .await
+            .unwrap();
+        assert!(holds("Continue.").await, "default retry text");
+        assert!(holds(" Go on. ").await, "the policy's retry text");
+        assert!(!holds("Fix the login test.").await, "other text");
+
+        LoopAutomation::upsert(&pool, id, Some(true), 600, "Go on.", 50)
+            .await
+            .unwrap();
+        Workspace::set_archived(&pool, id, true).await.unwrap();
+        assert!(holds("Go on.").await, "archived");
+    }
+
+    #[tokio::test]
+    async fn unset_loop_policy_is_enabled_until_explicitly_disabled() {
+        let (pool, id) = workspace().await;
 
         let policy = LoopAutomation::get(&pool, id)
             .await

@@ -58,11 +58,14 @@ async fn settings_save_keeps_an_explicit_off() {
     .unwrap();
 
     // Client B turns Keep going OFF.
-    let policy = put_policy(&app, workspace.id, json!({ "enabled": false })).await;
+    let off = json!({ "enabled": false, "toggled": true });
+    let policy = put_policy(&app, workspace.id, off).await;
     assert_eq!(policy["enabled"], false);
 
-    // Client A then saves the settings form it opened while the policy was unset.
+    // Client A then saves the settings form it opened while the switch showed ON.
     let settings = json!({
+        "enabled": true,
+        "toggled": false,
         "retry_interval_secs": 900,
         "continuation_prompt": "Go on.",
         "max_attempts": 5,
@@ -71,8 +74,14 @@ async fn settings_save_keeps_an_explicit_off() {
     assert_eq!(policy["enabled"], false);
     assert_eq!(policy["retry_interval_secs"], 900);
 
+    // A client older than `toggled` sends `enabled: true` with every settings save.
+    let legacy = json!({ "enabled": true, "retry_interval_secs": 600 });
+    let policy = put_policy(&app, workspace.id, legacy).await;
+    assert_eq!(policy["enabled"], false);
+
     // Only the toggle changes the switch.
-    let policy = put_policy(&app, workspace.id, json!({ "enabled": true })).await;
+    let on = json!({ "enabled": true, "toggled": true });
+    let policy = put_policy(&app, workspace.id, on).await;
     assert_eq!(policy["enabled"], true);
 
     shutdown.cancel();
