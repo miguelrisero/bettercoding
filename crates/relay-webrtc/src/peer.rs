@@ -444,6 +444,7 @@ async fn handle_ws_open(
 
 /// The handshake for a WebSocket the peer opens on the local backend. It
 /// carries the same marker as proxied HTTP requests.
+#[allow(clippy::result_large_err)]
 fn upstream_ws_request(
     local_backend_addr: SocketAddr,
     path: &str,
