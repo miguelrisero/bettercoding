@@ -4,6 +4,12 @@
 //! All filesystem access goes through [`super::file_policy`] so path-safety, the
 //! `.git`/`node_modules` denylist, secret file names (see `is_refused` in
 //! `crates/utils/src/path.rs`), and size caps live in one place.
+//!
+//! The viewer reads (list, preview, download, zip) open every name inside the
+//! worktree root, including dot files, gitignored paths, `.git`, `node_modules`
+//! and secret file names; the zip skips `.git` and `node_modules` folders for
+//! size. Upload, inputs, input images and share links keep refusing secret
+//! names and the denied folders.
 
 use std::{
     collections::HashMap,
@@ -184,12 +190,11 @@ async fn list_dir(
     canonical_base: &Path,
     relative: &str,
 ) -> Result<WorkspaceDirListing, ApiError> {
-    let dir = file_policy::resolve_existing_path(base, relative)?;
+    let dir = file_policy::resolve_viewer_path(base, relative)?;
     if !dir.is_dir() {
         return Err(ApiError::BadRequest("Path is not a directory".to_string()));
     }
     let dir_path = relative_to(canonical_base, &dir)?;
-    let parent = dir_path.rsplit('/').next();
 
     let mut entries = Vec::new();
     let mut truncated = false;
@@ -199,9 +204,6 @@ async fn list_dir(
 
     while let Some(entry) = read_dir.next_entry().await? {
         let name = entry.file_name().to_string_lossy().to_string();
-        if file_policy::is_hidden(&name) || file_policy::is_refused(parent, &name) {
-            continue;
-        }
         if entries.len() >= MAX_LIST_ENTRIES {
             truncated = true;
             break;
@@ -274,7 +276,7 @@ async fn download_response(
     relative: &str,
     read_guard: OwnedRwLockReadGuard<()>,
 ) -> Result<Response, ApiError> {
-    let path = file_policy::resolve_existing_path(base, relative)?;
+    let path = file_policy::resolve_viewer_path(base, relative)?;
     // Open once, then read metadata from the handle so the streamed bytes and
     // the Content-Length come from the same inode (no reopen/swap race).
     let file = tokio::fs::File::open(&path)
@@ -300,6 +302,7 @@ async fn download_response(
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, meta.len())
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(
             header::CONTENT_DISPOSITION,
             attachment_disposition(&filename),
@@ -322,7 +325,7 @@ async fn serve_preview(
     workspace_id: Uuid,
     mut request: Request,
 ) -> Result<Response, ApiError> {
-    let path = file_policy::resolve_existing_path(base, relative)?;
+    let path = file_policy::resolve_viewer_path(base, relative)?;
     let Some(meta) = std::fs::metadata(&path).ok().filter(|meta| meta.is_file()) else {
         return Err(ApiError::File(FileError::NotFound));
     };
@@ -568,8 +571,9 @@ fn zip_entry_name(root: &Path, path: &Path) -> Result<String, ApiError> {
 }
 
 /// Build a bounded zip of `root` into an anonymous temp file (auto-deleted when the
-/// returned handle drops). Skips refused (`.git`, secrets)/hidden/symlinks. Fails loud
-/// when any cap is exceeded rather than emitting a silent partial archive.
+/// returned handle drops). Includes dot files and secret names; skips `.git` and
+/// `node_modules` folders below the root (size) and symlinks. Fails loud when any
+/// cap is exceeded rather than emitting a silent partial archive.
 #[allow(clippy::result_large_err)]
 fn build_zip(root: &Path) -> Result<std::fs::File, ApiError> {
     let tmp = tempfile::tempfile()?;
@@ -585,16 +589,8 @@ fn build_zip(root: &Path) -> Result<std::fs::File, ApiError> {
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true; // never skip the chosen root itself
-            }
-            let name = e.file_name().to_string_lossy();
-            let parent = e
-                .path()
-                .parent()
-                .and_then(Path::file_name)
-                .map(|parent| parent.to_string_lossy());
-            !(file_policy::is_refused(parent.as_deref(), &name) || file_policy::is_hidden(&name))
+            // Never skip the chosen root itself.
+            e.depth() == 0 || !file_policy::is_denied_component(&e.file_name().to_string_lossy())
         });
 
     for entry in walker {
@@ -648,7 +644,7 @@ pub async fn download_zip(
     let (base, _canonical_base, filesystem_lock) =
         canonical_workspace(&deployment, &workspace).await?;
     let read_guard = filesystem_lock.read_owned().await;
-    let root = file_policy::resolve_existing_path(&base, &query.path)?;
+    let root = file_policy::resolve_viewer_path(&base, &query.path)?;
     if !root.is_dir() {
         return Err(ApiError::BadRequest(
             "Zip target is not a directory".to_string(),
@@ -672,6 +668,7 @@ pub async fn download_zip(
         .header(header::CONTENT_TYPE, "application/zip")
         .header(header::CONTENT_LENGTH, len)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(
             header::CONTENT_DISPOSITION,
             attachment_disposition(&format!("{archive_name}.zip")),
@@ -1284,7 +1281,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preview_rejects_traversal_git_and_directories_without_redirects() {
+    async fn preview_opens_git_and_rejects_traversal_and_directories_without_redirects() {
         let tempdir = tempfile::tempdir().unwrap();
         fs::create_dir(tempdir.path().join("folder")).unwrap();
         fs::create_dir(tempdir.path().join(".git")).unwrap();
@@ -1292,7 +1289,7 @@ mod tests {
         let app = preview_app(tempdir.path().to_path_buf());
         for (path, status) in [
             ("%2e%2e/escape", StatusCode::BAD_REQUEST),
-            (".git/config", StatusCode::FORBIDDEN),
+            (".git/config", StatusCode::OK),
             ("folder", StatusCode::NOT_FOUND),
         ] {
             let response = app
@@ -1401,49 +1398,91 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn list_omits_secret_files() {
-        let (_tempdir, base) = secret_workspace();
-        let app = files_app(base);
-        assert_eq!(listed_names(&app, "").await, ["config", "readme.md"]);
-        assert_eq!(listed_names(&app, "config").await, ["app.toml"]);
-        assert_eq!(listed_names(&app, ".claude").await, ["other.json"]);
+    async fn body_bytes(response: Response) -> Bytes {
+        axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
-    async fn preview_refuses_secret_files() {
+    async fn list_shows_secret_and_dot_files() {
+        let (_tempdir, base) = secret_workspace();
+        let app = files_app(base);
+        assert_eq!(
+            listed_names(&app, "").await,
+            [".claude", "config", ".env", "readme.md"]
+        );
+        assert_eq!(
+            listed_names(&app, "config").await,
+            [".env", "app.toml", "id_rsa", "server.key"]
+        );
+        assert_eq!(
+            listed_names(&app, ".claude").await,
+            ["other.json", "settings.local.json"]
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_opens_secret_files() {
         let (_tempdir, base) = secret_workspace();
         let app = preview_app(base);
         let prefix = format!("/api/workspaces/{}/files/preview", Uuid::nil());
-        for path in [".env", "config/server.key", ".claude/settings.local.json"] {
+        for path in [
+            ".env",
+            "config/server.key",
+            ".claude/settings.local.json",
+            ".claude/other.json",
+        ] {
             let response = get_response(&app, &format!("{prefix}/{path}")).await;
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(body_bytes(response).await, "value", "{path}");
         }
-        let response = get_response(&app, &format!("{prefix}/.claude/other.json")).await;
-        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
-    async fn download_refuses_secret_files() {
+    async fn download_opens_secret_files() {
         let (_tempdir, base) = secret_workspace();
         let app = files_app(base);
         for path in [
             ".env",
             "config/id_rsa",
             ".claude/settings.local.json",
-            ".CLAUDE/Settings.Local.json",
+            ".claude/other.json",
         ] {
             let response = get_response(&app, &format!("/download?path={path}")).await;
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(body_bytes(response).await, "value", "{path}");
         }
-        let response = get_response(&app, "/download?path=.claude/other.json").await;
-        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn viewer_opens_dot_and_gitignored_files() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tempdir.path()).unwrap();
+        fs::create_dir_all(base.join("build")).unwrap();
+        fs::create_dir_all(base.join(".scratch")).unwrap();
+        fs::write(base.join(".gitignore"), "build/\n.scratch/\n").unwrap();
+        fs::write(base.join("build/out.txt"), "built output").unwrap();
+        fs::write(base.join(".scratch/notes.md"), "scratch notes").unwrap();
+        fs::write(base.join(".env"), "DUMMY=1").unwrap();
         assert_eq!(
-            axum::body::to_bytes(response.into_body(), 64)
-                .await
-                .unwrap(),
-            "value"
+            listed_names(&files_app(base.clone()), "").await,
+            [".scratch", "build", ".env", ".gitignore"]
         );
+        let app = preview_app(base);
+        for (path, contents) in [
+            (".scratch/notes.md", "scratch notes"),
+            ("build/out.txt", "built output"),
+        ] {
+            let response = get_response(
+                &app,
+                &format!("/api/workspaces/{}/files/preview/{path}", Uuid::nil()),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(body_bytes(response).await, contents, "{path}");
+        }
     }
 
     #[tokio::test]
@@ -1551,6 +1590,25 @@ mod tests {
             fs::read(base.join("config/settings.local.json")).unwrap(),
             b"value"
         );
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_denied_target_folder() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tempdir.path()).unwrap();
+        for folder in [".git", ".git/hooks", "node_modules"] {
+            fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        for folder in [".git/hooks", ".git", "node_modules"] {
+            assert_eq!(
+                upload_status(&base, folder, "new.txt").await,
+                StatusCode::FORBIDDEN,
+                "{folder}"
+            );
+        }
+        assert_eq!(fs::read_dir(base.join(".git/hooks")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(base.join(".git")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(base.join("node_modules")).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -1957,7 +2015,7 @@ mod tests {
     }
 
     #[test]
-    fn build_zip_excludes_denylisted_hidden_and_symlinks() {
+    fn build_zip_includes_dot_files_and_skips_git_node_modules_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join("keep.txt"), b"hello").unwrap();
@@ -1977,27 +2035,38 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("keep.txt"), root.join("link.txt")).unwrap();
 
-        let zip_names = |root: &Path| -> Vec<String> {
+        let zip_names = |root: &Path| -> std::collections::BTreeSet<String> {
             let file = build_zip(root).unwrap();
             let mut archive = zip::ZipArchive::new(file).unwrap();
             (0..archive.len())
                 .map(|i| archive.by_index(i).unwrap().name().to_string())
                 .collect()
         };
-        let names = zip_names(root);
+        let set = |names: &[&str]| -> std::collections::BTreeSet<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
 
-        assert!(names.contains(&"keep.txt".to_string()));
-        assert!(names.contains(&"sub/inner.txt".to_string()));
-        // denylisted, hidden, secret, and symlinked entries are never archived
-        assert!(names.iter().all(|n| !n.contains(".git")));
-        assert!(names.iter().all(|n| !n.contains("node_modules")));
-        assert!(!names.contains(&".secret".to_string()));
-        for secret in [".env", "server.key", "id_rsa", "sub/.env", "sub/server.key"] {
-            assert!(!names.contains(&secret.to_string()), "{secret}");
-        }
-        #[cfg(unix)]
-        assert!(!names.contains(&"link.txt".to_string()));
-        assert_eq!(zip_names(&root.join(".claude")), ["other.json"]);
+        // Dot and secret files are archived; `.git`, `node_modules` and
+        // symlinks are not.
+        assert_eq!(
+            zip_names(root),
+            set(&[
+                "keep.txt",
+                "sub/inner.txt",
+                ".secret",
+                ".env",
+                "server.key",
+                "id_rsa",
+                "sub/.env",
+                "sub/server.key",
+                ".claude/settings.local.json",
+                ".claude/other.json",
+            ])
+        );
+        assert_eq!(
+            zip_names(&root.join(".claude")),
+            set(&["other.json", "settings.local.json"])
+        );
     }
 
     #[test]
