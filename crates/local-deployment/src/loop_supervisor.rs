@@ -653,11 +653,96 @@ async fn detect_and_schedule(db: &DBService, now: DateTime<Utc>) -> Result<(), s
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
+    use db::models::{
+        session::CreateSession,
+        workspace::{CreateWorkspace, Workspace},
+    };
 
     use super::*;
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+
+    /// A workspace with one session row and a due automatic retry, but no
+    /// live tmux pane.
+    async fn due_retry_without_pane() -> (DBService, Uuid, Uuid) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::run_migrations_for_tests(&pool).await.unwrap();
+        let workspace = Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "loop".into(),
+                name: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        Session::create(
+            &pool,
+            &CreateSession {
+                executor: None,
+                name: None,
+            },
+            Uuid::new_v4(),
+            workspace.id,
+        )
+        .await
+        .unwrap();
+        let retry = ScheduledWakeup::create(
+            &pool,
+            workspace.id,
+            Utc::now() - chrono::Duration::minutes(1),
+            WakeupKind::RateLimitRetry,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        (DBService { pool }, workspace.id, retry.id)
+    }
+
+    async fn retry_pending(db: &DBService, id: Uuid) -> bool {
+        let retry = ScheduledWakeup::find_by_id(&db.pool, id).await.unwrap();
+        retry.unwrap().fired_at.is_none()
+    }
+
+    async fn parked_prompt(db: &DBService, wid: Uuid) -> Option<(Uuid, String)> {
+        Session::peek_pending_cli_prompt_for_workspace(&db.pool, wid)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn archived_workspace_gets_no_automatic_retry() {
+        let (db, wid, retry) = due_retry_without_pane().await;
+        Workspace::set_archived(&db.pool, wid, true).await.unwrap();
+
+        deliver_due_wakeups(&db, Utc::now()).await.unwrap();
+
+        assert!(!retry_pending(&db, retry).await);
+        assert_eq!(parked_prompt(&db, wid).await, None);
+    }
+
+    #[tokio::test]
+    async fn turning_off_cancels_a_retry_whose_pane_exited() {
+        let (db, wid, retry) = due_retry_without_pane().await;
+
+        deliver_due_wakeups(&db, Utc::now()).await.unwrap();
+        assert!(retry_pending(&db, retry).await);
+        assert_eq!(parked_prompt(&db, wid).await, None);
+
+        // The OFF route deletes the pending wake-ups; no automatic prompt may remain.
+        ScheduledWakeup::delete_pending_for_workspace(&db.pool, wid)
+            .await
+            .unwrap();
+        deliver_due_wakeups(&db, Utc::now()).await.unwrap();
+        assert_eq!(parked_prompt(&db, wid).await, None);
     }
 
     /// A fixed UTC offset for the `default_tz` slot — keeps banner-parsing tests
