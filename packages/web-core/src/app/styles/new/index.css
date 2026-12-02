@@ -493,6 +493,29 @@ html {
   }
 }
 
+/* Touch: iOS zooms into a focused field under 16px. This selector outranks a
+   single text-size utility; fields with a larger size class keep it. */
+@media (pointer: coarse) {
+  :is(
+    input:not(
+      [type='checkbox'],
+      [type='radio'],
+      [type='range'],
+      [type='color'],
+      [type='file'],
+      [type='button'],
+      [type='submit'],
+      [type='reset'],
+      [type='image'],
+      [type='hidden']
+    ),
+    textarea,
+    select
+  ):not(.text-lg, .text-xl) {
+    font-size: 16px;
+  }
+}
+
 /* Inputs: celebration when the last open Input is answered */
 @keyframes input-done-pop {
   0% {
