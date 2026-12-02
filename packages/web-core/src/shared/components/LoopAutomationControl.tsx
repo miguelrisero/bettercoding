@@ -52,7 +52,7 @@ function formatUtcTime(iso: string): string {
 /**
  * Compact "Keep going" loop-automation control for the CLI pane header.
  *
- * Surfaces a toggle (default OFF), a settings popover (retry interval,
+ * Surfaces a toggle (default ON), a settings popover (retry interval,
  * continuation prompt, max attempts) and a status line for the next scheduled
  * wakeup. All persistence flows through the workspace's loop-automation policy.
  */
@@ -63,7 +63,7 @@ export function LoopAutomationControl({
   const { status, updatePolicy, deleteWakeup } = useLoopAutomation(workspaceId);
 
   const policy = status?.policy ?? null;
-  const enabled = policy?.enabled ?? false;
+  const enabled = !!status && (policy?.enabled ?? true);
 
   const [open, setOpen] = useState(false);
   const [intervalMinutes, setIntervalMinutes] = useState(
@@ -202,7 +202,7 @@ export function LoopAutomationControl({
           <Switch
             checked={enabled}
             onCheckedChange={handleToggle}
-            disabled={updatePolicy.isPending}
+            disabled={!status || updatePolicy.isPending}
             aria-label={t('loopAutomation.label')}
           />
         </span>

@@ -22,7 +22,7 @@ use crate::{DeploymentImpl, error::ApiError};
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct LoopAutomationStatus {
-    /// `None` when the workspace has never been configured (treated as disabled).
+    /// The effective policy, or `None` if the workspace does not exist.
     pub policy: Option<LoopAutomation>,
     pub pending_wakeups: Vec<ScheduledWakeup>,
 }
@@ -52,9 +52,6 @@ pub struct CreateWakeupRequest {
 
 /// Lower bound on the retry interval so a misconfiguration can't hammer the pane.
 const MIN_RETRY_INTERVAL_SECS: i64 = 60;
-const DEFAULT_RETRY_INTERVAL_SECS: i64 = 600;
-const DEFAULT_MAX_ATTEMPTS: i64 = 50;
-const DEFAULT_CONTINUATION: &str = "Continue.";
 
 async fn status_for(
     deployment: &DeploymentImpl,
@@ -87,13 +84,16 @@ pub async fn upsert_policy(
 
     let retry_interval_secs = payload
         .retry_interval_secs
-        .unwrap_or(DEFAULT_RETRY_INTERVAL_SECS)
+        .unwrap_or(LoopAutomation::DEFAULT_RETRY_INTERVAL_SECS)
         .max(MIN_RETRY_INTERVAL_SECS);
     let continuation_prompt = payload
         .continuation_prompt
         .filter(|p| !p.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_CONTINUATION.to_string());
-    let max_attempts = payload.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS).max(0);
+        .unwrap_or_else(|| LoopAutomation::DEFAULT_CONTINUATION.to_string());
+    let max_attempts = payload
+        .max_attempts
+        .unwrap_or(LoopAutomation::DEFAULT_MAX_ATTEMPTS)
+        .max(0);
 
     LoopAutomation::upsert(
         pool,

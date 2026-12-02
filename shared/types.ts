@@ -462,7 +462,7 @@ export type ScheduledWakeup = { id: string, workspace_id: string, fire_at: strin
 
 export type LoopAutomationStatus = { 
 /**
- * `None` when the workspace has never been configured (treated as disabled).
+ * The effective policy, or `None` if the workspace does not exist.
  */
 policy: LoopAutomation | null, pending_wakeups: Array<ScheduledWakeup>, };
 
