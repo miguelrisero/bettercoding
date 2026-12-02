@@ -40,7 +40,7 @@ import {
   type CommentAnnotation,
 } from '@/shared/lib/diffDataAdapter';
 import { DiffSide } from '@/shared/types/diff';
-import { isRealMobileDevice } from '@/shared/hooks/useIsMobile';
+import { isRealMobileDevice, useIsMobile } from '@/shared/hooks/useIsMobile';
 import { useOpenInEditor } from '@/shared/hooks/useOpenInEditor';
 import { OpenInIdeButton } from '@/shared/components/OpenInIdeButton';
 import { CopyButton } from '@/shared/components/CopyButton';
@@ -598,6 +598,8 @@ export const ChangesPanelContainer = memo(function ChangesPanelContainer({
   className,
   workspaceId,
 }: ChangesPanelContainerProps) {
+  const { t } = useTranslation('common');
+  const isMobile = useIsMobile();
   const diffs = useDiffs();
   const { registerScrollToFile } = useChangesView();
   const [processedPaths] = useState(() => new Set<string>());
@@ -851,6 +853,16 @@ export const ChangesPanelContainer = memo(function ChangesPanelContainer({
       registerScrollToFile(null);
     };
   }, [registerScrollToFile, handleScrollToFile]);
+
+  // Desktop shows "No changed files" in the sidebar; the phone tab has only
+  // this panel.
+  if (isMobile && diffItems.length === 0) {
+    return (
+      <div className="w-full h-full bg-secondary flex items-center justify-center px-base text-low">
+        <p className="text-sm">{t('empty.noChanges')}</p>
+      </div>
+    );
+  }
 
   return (
     <WorkerPoolContextProvider
