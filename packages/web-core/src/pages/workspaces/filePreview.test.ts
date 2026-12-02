@@ -26,7 +26,10 @@ describe('readPreview', () => {
   });
 
   it('shows an empty file without reading a body that never ends', async () => {
-    const response = new Response(new ReadableStream(), {
+    const body = new ReadableStream({
+      cancel: () => Promise.reject(new TypeError('network error')),
+    });
+    const response = new Response(body, {
       status: 206,
       headers: { 'Content-Range': 'bytes 0-0/0' },
     });

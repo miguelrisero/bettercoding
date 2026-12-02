@@ -65,8 +65,8 @@ export async function readPreview(
   const total = Number(
     /\/(\d+)\s*$/.exec(response.headers.get('content-range') ?? '')?.[1]
   );
-  // The server answers a range request for an empty file with 416, or with
-  // 206 and `bytes 0-0/0` plus a body that never arrives, so skip the body.
+  // A file that becomes empty during the request gives 416, or 206 with
+  // `bytes 0-0/0` and a body that never arrives, so skip the body.
   if (response.status === 416 || total === 0) {
     // Chromium can reject this cancel with a network error; never wait on it.
     void response.body?.cancel().catch(() => {});
