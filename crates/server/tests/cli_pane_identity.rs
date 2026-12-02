@@ -2524,7 +2524,10 @@ async fn queued_resume_preserves_control(
         let before = fs::read(&starts_path).unwrap();
         let pty = PtyService::new();
         let helper = if missing_helper {
-            root.join("missing-helper")
+            // The server opens its helper; the pane check `[ -x ]` refuses this one.
+            let helper = root.join("missing-helper");
+            fs::write(&helper, b"").unwrap();
+            helper
         } else {
             PathBuf::from(env!("CARGO_BIN_EXE_server"))
         };
