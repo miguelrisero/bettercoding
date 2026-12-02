@@ -224,7 +224,10 @@ async fn list_dir(
         .map_err(|_| ApiError::File(FileError::NotFound))?;
 
     while let Some(entry) = read_dir.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().to_string();
+        // A lossy name could collide with a real U+FFFD name, so skip it.
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
         if relayed && (file_policy::is_hidden(&name) || file_policy::is_refused(parent, &name)) {
             continue;
         }
@@ -630,16 +633,19 @@ fn build_zip(root: &Path, relayed: bool) -> Result<std::fs::File, ApiError> {
             if e.depth() == 0 {
                 return true; // never skip the chosen root itself
             }
-            let name = e.file_name().to_string_lossy();
+            // A lossy name could collide with a real U+FFFD name, so skip it.
+            let Some(name) = e.file_name().to_str() else {
+                return false;
+            };
             if !relayed {
-                return !file_policy::is_denied_component(&name);
+                return !file_policy::is_denied_component(name);
             }
             let parent = e
                 .path()
                 .parent()
                 .and_then(Path::file_name)
                 .map(|parent| parent.to_string_lossy());
-            !(file_policy::is_refused(parent.as_deref(), &name) || file_policy::is_hidden(&name))
+            !(file_policy::is_refused(parent.as_deref(), name) || file_policy::is_hidden(name))
         });
 
     for entry in walker {
@@ -1645,6 +1651,27 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK, "{path}");
             assert_eq!(body_bytes(response).await, contents, "{path}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn list_and_zip_skip_non_utf8_names() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tempdir.path()).unwrap();
+        fs::write(base.join(OsStr::from_bytes(b"name\xff.txt")), "invalid").unwrap();
+        fs::write(base.join("name\u{FFFD}.txt"), "valid").unwrap();
+        let listing = list_dir(&base, &base, "", false).await.unwrap();
+        let listed: Vec<_> = listing.entries.iter().map(|entry| &entry.name).collect();
+        assert_eq!(listed, ["name\u{FFFD}.txt"]);
+        let mut archive = zip::ZipArchive::new(build_zip(&base, false).unwrap()).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut entry = archive.by_index(0).unwrap();
+        assert_eq!(entry.name(), "name\u{FFFD}.txt");
+        let mut contents = String::new();
+        entry.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "valid");
     }
 
     #[tokio::test]
