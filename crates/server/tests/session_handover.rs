@@ -438,10 +438,14 @@ exec /usr/bin/tmux "$@"
             .unwrap();
         }
         let cwd = root.join("worktrees").join(scenario);
-        fs::create_dir(&cwd).unwrap();
-        Workspace::update_container_ref(pool, workspace.id, cwd.to_str().unwrap())
-            .await
-            .unwrap();
+        {
+            // Keep the startup orphan sweep out until the path is published.
+            let _guard = workspace_manager::WorkspaceManager::materialization_guard().await;
+            fs::create_dir(&cwd).unwrap();
+            Workspace::update_container_ref(pool, workspace.id, cwd.to_str().unwrap())
+                .await
+                .unwrap();
+        }
         if matches!(scenario, "success" | "crash") {
             let repo_path = root.join(format!("fixture-repo-{scenario}"));
             fs::create_dir(&repo_path).unwrap();
