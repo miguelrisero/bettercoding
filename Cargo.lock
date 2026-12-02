@@ -4973,6 +4973,7 @@ dependencies = [
  "trusted-key-auth",
  "utils",
  "uuid",
+ "which",
  "workspace-manager",
  "worktree-manager",
 ]

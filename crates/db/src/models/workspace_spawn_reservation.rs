@@ -98,6 +98,52 @@ impl WorkspaceSpawnReservation {
         .await
     }
 
+    pub async fn renew_cli<'e>(
+        db: impl sqlx::SqliteExecutor<'e>,
+        workspace_id: Uuid,
+        fence: &str,
+    ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+        sqlx::query_scalar(
+            "UPDATE workspace_spawn_reservations SET expires_at = datetime('now', 'subsec', ?) \
+             WHERE workspace_id = ? AND holder = 'cli' AND fence = ? \
+               AND julianday(expires_at) > julianday('now') RETURNING expires_at",
+        )
+        .bind(format!("+{} seconds", Self::DEFAULT_TTL.num_seconds()))
+        .bind(workspace_id)
+        .bind(fence)
+        .fetch_optional(db)
+        .await
+    }
+
+    pub async fn valid_cli_expiry<'e>(
+        db: impl sqlx::SqliteExecutor<'e>,
+        workspace_id: Uuid,
+        fence: &str,
+    ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT expires_at FROM workspace_spawn_reservations \
+             WHERE workspace_id = ? AND holder = 'cli' AND fence = ? \
+               AND julianday(expires_at) > julianday('now')",
+        )
+        .bind(workspace_id)
+        .bind(fence)
+        .fetch_optional(db)
+        .await
+    }
+
+    pub async fn release_cli(
+        pool: &SqlitePool,
+        workspace_id: Uuid,
+        fence: &str,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(sqlx::query("DELETE FROM workspace_spawn_reservations WHERE workspace_id = ? AND holder = 'cli' AND fence = ?")
+            .bind(workspace_id)
+            .bind(fence)
+            .execute(pool)
+            .await?
+            .rows_affected() == 1)
+    }
+
     pub async fn release(
         pool: &SqlitePool,
         workspace_id: Uuid,
@@ -226,6 +272,82 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn cli_renew_keeps_subseconds_and_refuses_expired_fence() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::run_migrations_for_tests(&pool).await.unwrap();
+        let workspace = Uuid::new_v4();
+        Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "main".into(),
+                name: None,
+            },
+            workspace,
+        )
+        .await
+        .unwrap();
+        let reservation =
+            WorkspaceSpawnReservation::acquire(&pool, workspace, SpawnReservationHolder::Cli)
+                .await
+                .unwrap()
+                .unwrap();
+        let fence = &reservation.fence;
+        let expires_at = WorkspaceSpawnReservation::renew_cli(&pool, workspace, fence)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored: String = sqlx::query_scalar(
+            "SELECT expires_at FROM workspace_spawn_reservations WHERE workspace_id = ?",
+        )
+        .bind(workspace)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored,
+            expires_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+        );
+        assert_eq!(
+            WorkspaceSpawnReservation::valid_cli_expiry(&pool, workspace, fence)
+                .await
+                .unwrap(),
+            Some(expires_at)
+        );
+
+        let expired = Utc::now() - Duration::seconds(1);
+        sqlx::query(
+            "UPDATE workspace_spawn_reservations SET expires_at = ? WHERE workspace_id = ?",
+        )
+        .bind(expired)
+        .bind(workspace)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            WorkspaceSpawnReservation::renew_cli(&pool, workspace, fence)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            WorkspaceSpawnReservation::valid_cli_expiry(&pool, workspace, fence)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let stored = WorkspaceSpawnReservation::find(&pool, workspace)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.expires_at, expired);
+        assert_eq!(&stored.fence, fence);
     }
 
     #[tokio::test]
