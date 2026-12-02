@@ -292,6 +292,11 @@ const CLAUDE_RESUME_BLOCKED: i32 = 125;
 #[cfg(target_os = "linux")]
 const CLAUDE_CONFIRMATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Error)]
+#[error("Claude identity lost after confirmation")]
+struct ClaudeIdentityLost;
+
 /// The server's absolute `zstd` for the resume helper, or an empty path that refuses a restore.
 /// The lookup reads the server `PATH` only; a found path is cached for the process.
 pub async fn claude_resume_decoder() -> PathBuf {
@@ -965,6 +970,11 @@ fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
         match run_claude_resume(&args) {
             Ok(status) => std::process::exit(status),
             Err(error) => {
+                if error.is::<ClaudeIdentityLost>() {
+                    // The confirmed attempt may already be cleaned up. Do not write another receipt.
+                    eprintln!("{error}. Use Restart to retry.");
+                    std::process::exit(CLAUDE_RESUME_BLOCKED);
+                }
                 let message = format!("Claude resume blocked: {error}. Use Restart to retry.");
                 eprintln!("{message}");
                 if let Some(result) =
@@ -1418,13 +1428,20 @@ fn run_claude_resume(args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
     if !confirmed && let Err(error) = release() {
         tracing::warn!(%error, "could not release the Claude helper reservation");
     }
-    let status = run?;
-    if confirmed && permit.is_some() {
+    // Handover writes `finished` at exit, including when a confirmed Claude loses its identity.
+    if confirmed
+        && permit.is_some()
+        && (run.is_ok()
+            || run
+                .as_ref()
+                .is_err_and(|error| error.is::<ClaudeIdentityLost>()))
+    {
         let attempt_dir = Path::new(result)
             .parent()
             .expect("validated attempt directory");
         finish_resume_receipts(attempt_dir);
     }
+    let status = run?;
     anyhow::ensure!(
         confirmed || diagnostic,
         "the helper exited before confirming Claude in the pane"
@@ -1657,7 +1674,7 @@ fn supervise_claude_child(
         let mut wait_error = None;
         native.retain(|pid, fd| {
             if !pidfd_exited(fd) {
-                live_native = true;
+                live_native |= is_native_claude(*pid, native_id);
                 return true;
             }
             if *pid == launcher_pid {
@@ -1715,6 +1732,13 @@ fn supervise_claude_child(
             && native.is_empty()
         {
             return Ok(native_status.unwrap_or(status));
+        }
+        if confirmed
+            && launcher_status.is_none()
+            && !live_native
+            && Instant::now() >= confirmation_deadline
+        {
+            return Err(ClaudeIdentityLost.into());
         }
         // A signal during ppoll interrupts it. A signal just before ppoll waits at most one tick.
         // A launcher or native exit wakes it at once, so the lock follows Claude's exit.
