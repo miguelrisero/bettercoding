@@ -802,9 +802,11 @@ async fn schedule_retry<P: Panes>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use chrono::TimeZone;
     use db::models::{
-        session::CreateSession,
+        session::{CreateSession, ParkedCliPrompt},
         workspace::{CreateWorkspace, Workspace},
         workspace_cli_activity::{CliHookState, CliPhase, WorkspaceCliActivity},
     };
@@ -825,47 +827,72 @@ mod tests {
         at(2026, 1, 1, 0, 10)
     }
 
-    /// Claude Code's rate-limit message as the pane shows it.
-    const RATE_LIMIT_PANE: &str = "⏺ Running the suite.\n  ⎿  API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited\n";
+    /// Claude Code 2.1.334's input box with no draft.
+    const EMPTY_BOX: &str = "────────────────────\n❯ \n────────────────────\n  ? for shortcuts";
 
-    /// A write the double makes while the supervisor reads the pane, which is
-    /// after the supervisor's first policy read and before its send.
+    /// Claude Code's rate-limit stop message.
+    const RATE_LIMIT_STOP: &str = "  ⎿  API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited";
+
+    /// A pane whose newest message is `stop`, above an empty input box.
+    fn pane(stop: &str) -> String {
+        format!("⏺ Running the suite.\n{stop}\n\n{EMPTY_BOX}\n")
+    }
+
+    /// A write that lands while the supervisor works on a pane.
     enum Probe {
         TurnOff(sqlx::SqlitePool, Uuid),
         Archive(sqlx::SqlitePool, Uuid),
+        DeleteWakeup(sqlx::SqlitePool, Uuid),
     }
 
-    /// A pane double: `live` workspaces show `pane`; sends are recorded.
+    impl Probe {
+        async fn run(self, events: Arc<Mutex<Vec<&'static str>>>) {
+            let event = match self {
+                Probe::TurnOff(pool, wid) => {
+                    LoopAutomation::upsert(&pool, wid, Some(false), 600, "Continue.", 50)
+                        .await
+                        .unwrap();
+                    "off"
+                }
+                Probe::Archive(pool, wid) => {
+                    Workspace::set_archived(&pool, wid, true).await.unwrap();
+                    "archive"
+                }
+                Probe::DeleteWakeup(pool, id) => {
+                    ScheduledWakeup::delete(&pool, id).await.unwrap();
+                    "delete"
+                }
+            };
+            events.lock().unwrap().push(event);
+        }
+    }
+
+    /// A pane double: `live` workspaces show `pane`. A probe runs inline in
+    /// `capture`, and in its own task in `pin`, so it can wait on the gate.
     #[derive(Default)]
     struct FakePanes {
         live: Vec<Uuid>,
         pane: String,
         last_input: Option<i64>,
-        send_fails: bool,
-        during_probe: Option<Probe>,
-        sent: std::sync::Mutex<Vec<String>>,
+        /// The send result; `None` delivers.
+        send_outcome: Option<Sent>,
+        probe: Mutex<Option<Probe>>,
+        writes: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        sent: Mutex<Vec<String>>,
     }
 
     impl Panes for FakePanes {
+        type Pinned = Uuid;
+
         async fn sessions(&self) -> Result<Vec<Uuid>, String> {
             Ok(self.live.clone())
         }
 
-        async fn exists(&self, workspace_id: Uuid) -> bool {
-            self.live.contains(&workspace_id)
-        }
-
         async fn capture(&self, workspace_id: Uuid) -> Option<String> {
-            match &self.during_probe {
-                Some(Probe::TurnOff(pool, wid)) => {
-                    LoopAutomation::upsert(pool, *wid, Some(false), 600, "Continue.", 50)
-                        .await
-                        .unwrap();
-                }
-                Some(Probe::Archive(pool, wid)) => {
-                    Workspace::set_archived(pool, *wid, true).await.unwrap();
-                }
-                None => {}
+            let probe = self.probe.lock().unwrap().take();
+            if let Some(probe) = probe {
+                probe.run(self.events.clone()).await;
             }
             self.live.contains(&workspace_id).then(|| self.pane.clone())
         }
@@ -874,15 +901,44 @@ mod tests {
             self.last_input
         }
 
-        async fn send(&self, _workspace_id: Uuid, text: &str) -> bool {
+        async fn pin(&self, workspace_id: Uuid) -> Option<Uuid> {
+            let probe = self.probe.lock().unwrap().take();
+            if let Some(probe) = probe {
+                let write = tokio::spawn(probe.run(self.events.clone()));
+                self.writes.lock().unwrap().push(write);
+                // Time for the write to land unless it waits on the gate.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            self.live.contains(&workspace_id).then_some(workspace_id)
+        }
+
+        async fn capture_pinned(&self, _pane: &Uuid) -> Option<String> {
+            Some(self.pane.clone())
+        }
+
+        async fn send_pinned(&self, _pane: &Uuid, text: &str) -> Sent {
             self.sent.lock().unwrap().push(text.to_string());
-            !self.send_fails
+            self.events.lock().unwrap().push("send");
+            self.send_outcome.unwrap_or(Sent::Delivered)
         }
     }
 
     impl FakePanes {
         fn sent(&self) -> Vec<String> {
             self.sent.lock().unwrap().clone()
+        }
+
+        fn probe(&self, probe: Probe) {
+            *self.probe.lock().unwrap() = Some(probe);
+        }
+
+        /// Wait for the probe writes, then return the event order.
+        async fn events(&self) -> Vec<&'static str> {
+            let writes: Vec<_> = self.writes.lock().unwrap().drain(..).collect();
+            for write in writes {
+                write.await.unwrap();
+            }
+            self.events.lock().unwrap().clone()
         }
     }
 
@@ -906,7 +962,7 @@ mod tests {
         let (wid, session_id) = add_stopped_workspace(&pool).await;
         let panes = FakePanes {
             live: vec![wid],
-            pane: RATE_LIMIT_PANE.into(),
+            pane: pane(RATE_LIMIT_STOP),
             last_input: Some(stopped().timestamp() - 60),
             ..Default::default()
         };
@@ -980,6 +1036,20 @@ mod tests {
         .id
     }
 
+    /// A due manual wake-up for the fixture's workspace.
+    async fn due_manual(f: &Fixture) -> ScheduledWakeup {
+        ScheduledWakeup::create(
+            &f.db.pool,
+            f.wid,
+            at(2026, 1, 1, 0, 5),
+            WakeupKind::Manual,
+            Some("Check the build."),
+            1,
+        )
+        .await
+        .unwrap()
+    }
+
     async fn turn_off(db: &DBService, wid: Uuid) {
         LoopAutomation::upsert(&db.pool, wid, Some(false), 600, "Continue.", 50)
             .await
@@ -1002,10 +1072,20 @@ mod tests {
         policy.attempts_used
     }
 
-    async fn parked_prompt(db: &DBService, wid: Uuid) -> Option<(Uuid, String)> {
+    async fn parked_prompt(db: &DBService, wid: Uuid) -> Option<ParkedCliPrompt> {
         Session::peek_pending_cli_prompt_for_workspace(&db.pool, wid)
             .await
             .unwrap()
+    }
+
+    /// Park `prompt` the way builds without prompt sources did.
+    async fn park_without_source(db: &DBService, session_id: Uuid, prompt: &str) {
+        sqlx::query("UPDATE sessions SET pending_cli_prompt = ? WHERE id = ?")
+            .bind(prompt)
+            .bind(session_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1066,31 +1146,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turning_off_while_the_pane_is_read_sends_no_retry() {
-        let mut f = fixture().await;
+    async fn turning_off_during_a_retry_lands_after_its_send() {
+        let f = fixture().await;
         due_retry(&f).await;
-        f.panes.during_probe = Some(Probe::TurnOff(f.db.pool.clone(), f.wid));
+        f.panes.probe(Probe::TurnOff(f.db.pool.clone(), f.wid));
 
         deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
 
-        assert!(f.panes.sent().is_empty());
+        assert_eq!(f.panes.events().await, ["send", "off"]);
     }
 
     #[tokio::test]
-    async fn archiving_while_the_pane_is_read_sends_no_retry() {
-        let mut f = fixture().await;
+    async fn archiving_during_a_retry_lands_after_its_send() {
+        let f = fixture().await;
         due_retry(&f).await;
-        f.panes.during_probe = Some(Probe::Archive(f.db.pool.clone(), f.wid));
+        f.panes.probe(Probe::Archive(f.db.pool.clone(), f.wid));
 
         deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
 
-        assert!(f.panes.sent().is_empty());
+        assert_eq!(f.panes.events().await, ["send", "archive"]);
     }
 
     #[tokio::test]
     async fn archiving_during_detection_queues_no_retry() {
-        let mut f = fixture().await;
-        f.panes.during_probe = Some(Probe::Archive(f.db.pool.clone(), f.wid));
+        let f = fixture().await;
+        f.panes.probe(Probe::Archive(f.db.pool.clone(), f.wid));
 
         detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
 
@@ -1099,8 +1179,8 @@ mod tests {
 
     #[tokio::test]
     async fn turning_off_during_detection_queues_no_retry() {
-        let mut f = fixture().await;
-        f.panes.during_probe = Some(Probe::TurnOff(f.db.pool.clone(), f.wid));
+        let f = fixture().await;
+        f.panes.probe(Probe::TurnOff(f.db.pool.clone(), f.wid));
 
         detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
 
@@ -1163,29 +1243,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_wakeup_is_not_blocked_by_a_held_retry_text() {
+    async fn manual_wakeup_is_not_blocked_by_a_held_prompt() {
         let f = fixture().await;
-        // An earlier build parked the automatic retry text, and Keep going is OFF.
-        Session::set_pending_cli_prompt(&f.db.pool, f.session_id, "Continue.")
-            .await
-            .unwrap();
-        turn_off(&f.db, f.wid).await;
-        ScheduledWakeup::create(
-            &f.db.pool,
-            f.wid,
-            at(2026, 1, 1, 0, 5),
-            WakeupKind::Manual,
-            Some("Check the build."),
-            1,
-        )
-        .await
-        .unwrap();
+        park_without_source(&f.db, f.session_id, "Continue.").await;
+        due_manual(&f).await;
 
         deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
 
         assert_eq!(f.panes.sent(), ["Check the build."]);
-        let held = parked_prompt(&f.db, f.wid).await.map(|(_, text)| text);
-        assert_eq!(held.as_deref(), Some("Continue."));
+        let held = parked_prompt(&f.db, f.wid).await.unwrap();
+        assert_eq!((held.prompt.as_str(), held.held), ("Continue.", true));
+    }
+
+    #[tokio::test]
+    async fn a_manual_wakeup_that_cannot_park_stays_pending() {
+        let mut f = fixture().await;
+        f.panes.live.clear();
+        park_without_source(&f.db, f.session_id, "Continue.").await;
+        let manual = due_manual(&f).await;
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(retry_pending(&f.db, manual.id).await);
+        assert_eq!(
+            parked_prompt(&f.db, f.wid).await.unwrap().prompt,
+            "Continue."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deleted_manual_wakeup_is_neither_sent_nor_parked() {
+        let mut f = fixture().await;
+        let cached = due_manual(&f).await;
+        ScheduledWakeup::delete(&f.db.pool, cached.id)
+            .await
+            .unwrap();
+
+        deliver_wakeup(&f.db.pool, &f.panes, &cached, now())
+            .await
+            .unwrap();
+        f.panes.live.clear();
+        deliver_wakeup(&f.db.pool, &f.panes, &cached, now())
+            .await
+            .unwrap();
+
+        assert!(f.panes.sent().is_empty());
+        assert_eq!(parked_prompt(&f.db, f.wid).await, None);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_manual_wakeup_waits_for_its_delivery() {
+        let f = fixture().await;
+        let manual = due_manual(&f).await;
+        f.panes
+            .probe(Probe::DeleteWakeup(f.db.pool.clone(), manual.id));
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert_eq!(f.panes.events().await, ["send", "delete"]);
     }
 
     #[tokio::test]
@@ -1228,8 +1343,28 @@ mod tests {
     #[tokio::test]
     async fn a_limit_quoted_in_ordinary_output_queues_no_retry() {
         let mut f = fixture().await;
+        for stop in [
+            // Tool output that starts like a usage banner.
+            "  ⎿  You've hit your coverage target for this module",
+            // A banner quoted inside a message.
+            "⏺ The log says: API Error: Server is temporarily limiting requests (not your usage limit)",
+        ] {
+            f.panes.pane = pane(stop);
+            detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+        }
+        // An older limit above a newer message.
+        f.panes.pane = pane(&format!("{RATE_LIMIT_STOP}\n⏺ All 12 tests pass."));
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(pending(&f.db, f.wid).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_banner_without_its_stop_reason_queues_no_retry() {
+        let mut f = fixture().await;
+        // A 529 overload stops with a server error, never with a rate limit.
         f.panes.pane =
-            "$ grep -n 'Rate limited' notes.txt\n12: the API rate limited us twice\n".into();
+            pane("  ⎿  API Error: Repeated 529 Overloaded errors. The API is at capacity");
 
         detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
 
@@ -1249,9 +1384,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_draft_in_the_prompt_box_cancels_a_due_retry() {
+        let mut f = fixture().await;
+        let retry = due_retry(&f).await;
+        f.panes.pane = pane(RATE_LIMIT_STOP).replace("❯ \n", "❯ fix the login\n");
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(f.panes.sent().is_empty());
+        assert!(!retry_pending(&f.db, retry).await);
+    }
+
+    #[tokio::test]
+    async fn a_later_stop_cancels_a_retry_from_an_earlier_stop() {
+        let f = fixture().await;
+        let retry = due_retry(&f).await;
+        // The agent resumed and stopped on a new limit after the retry was queued.
+        let later = Utc::now() + chrono::Duration::minutes(1);
+        report_phase(&f.db.pool, f.wid, CliPhase::RateLimit, 2, later).await;
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(f.panes.sent().is_empty());
+        assert!(!retry_pending(&f.db, retry).await);
+    }
+
+    #[tokio::test]
     async fn a_failed_retry_send_counts_an_attempt_and_is_not_repeated() {
         let mut f = fixture().await;
-        f.panes.send_fails = true;
+        f.panes.send_outcome = Some(Sent::Failed);
         let retry = due_retry(&f).await;
 
         deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
@@ -1263,19 +1424,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retry_whose_send_never_started_stays_pending() {
+        let mut f = fixture().await;
+        f.panes.send_outcome = Some(Sent::NotStarted);
+        let retry = due_retry(&f).await;
+
+        deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(retry_pending(&f.db, retry).await);
+        assert_eq!(attempts_used(&f.db, f.wid).await, 0);
+    }
+
+    #[tokio::test]
     async fn failed_retry_sends_stop_at_the_attempt_cap() {
         let mut f = fixture().await;
-        f.panes.send_fails = true;
+        f.panes.send_outcome = Some(Sent::Failed);
         LoopAutomation::upsert(&f.db.pool, f.wid, None, 600, "Continue.", 2)
             .await
             .unwrap();
 
+        let mut clock = now();
         for _ in 0..3 {
-            detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
-            deliver_due_wakeups(&f.db, &f.panes, now()).await.unwrap();
+            detect_and_schedule(&f.db, &f.panes, clock).await.unwrap();
+            clock += chrono::Duration::seconds(601);
+            deliver_due_wakeups(&f.db, &f.panes, clock).await.unwrap();
         }
 
         assert_eq!(f.panes.sent().len(), 2);
+        assert_eq!(attempts_used(&f.db, f.wid).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_out_of_range_interval_queues_nothing() {
+        let f = fixture().await;
+        LoopAutomation::upsert(&f.db.pool, f.wid, None, i64::MAX, "Continue.", 50)
+            .await
+            .unwrap();
+
+        detect_and_schedule(&f.db, &f.panes, now()).await.unwrap();
+
+        assert!(pending(&f.db, f.wid).await.is_empty());
     }
 
     /// A fixed UTC offset for the `default_tz` slot — keeps banner-parsing tests
@@ -1284,9 +1472,10 @@ mod tests {
         FixedOffset::east_opt(0).unwrap()
     }
 
-    /// `detect_limit_at` with a deterministic (UTC) default zone.
-    fn detect(pane: &str, now: DateTime<Utc>) -> Option<LimitSignal> {
-        detect_limit_at(pane, now, utc())
+    /// The limit a pane whose newest message is `stop` waits on, read in a
+    /// deterministic (UTC) default zone.
+    fn detect(stop: &str, now: DateTime<Utc>) -> Option<LimitSignal> {
+        waiting_limit(&pane(stop), now, utc())
     }
 
     /// `parse_reset_at` with a deterministic (UTC) default zone.
@@ -1305,13 +1494,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_banner_is_classified_first() {
-        let pane = "API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited";
-        assert_eq!(detect_limit(pane), Some(LimitSignal::RateLimited));
-    }
-
-    #[test]
-    fn claude_code_limit_messages_are_matched_at_the_line_start() {
+    fn claude_code_limit_stops_are_classified() {
         // Claude Code 2.1.334 texts, behind the glyphs its TUI draws.
         let now = at(2026, 6, 30, 9, 0);
         for (line, expected) in [
@@ -1324,7 +1507,7 @@ mod tests {
                 LimitSignal::RateLimited,
             ),
             (
-                "⏺ API Error: Repeated 529 Overloaded errors. The API is at capacity",
+                "⏺ API Error: Repeated 529 Overloaded errors. The API is at capacity — this is usually temporary. Try again in a moment.",
                 LimitSignal::Overloaded,
             ),
         ] {
@@ -1339,30 +1522,61 @@ mod tests {
     #[test]
     fn limit_words_in_ordinary_output_are_not_a_limit() {
         let now = at(2026, 6, 30, 9, 0);
-        for pane in [
-            "· Rate limited, retrying",
-            "the API rate limited us twice",
-            "$ grep 'API Error: Server is temporarily limiting requests' log.txt",
+        for stop in [
+            "  ⎿  · Rate limited, retrying",
+            "⏺ the API rate limited us twice",
+            "  ⎿  $ grep 'API Error: Server is temporarily limiting requests' log.txt",
             "> You've hit your session limit · resets 3pm",
-            "We should raise the usage limit in config.",
-            "Weekly limit reached for the build cache.",
-            "note: API Error: 529 Overloaded happened yesterday",
+            "You've hit your session limit · resets 3pm",
+            "⏺ We should raise the usage limit in config.",
+            "  ⎿  You've hit your session limits test",
+            "  ⎿  API Error: Request rejected (429x)",
+            "  ⎿  API Error: 529 Overloaded",
         ] {
-            assert_eq!(detect(pane, now), None, "{pane}");
+            assert_eq!(detect(stop, now), None, "{stop}");
         }
     }
 
     #[test]
-    fn usage_limit_banner_is_classified() {
+    fn billing_and_mode_limits_are_not_usage_windows() {
         let now = at(2026, 6, 30, 9, 0);
-        let got = detect("You've reached your usage limit.", now);
-        assert!(matches!(got, Some(LimitSignal::UsageLimited { .. })));
+        for stop in [
+            "  ⎿  You've hit your monthly spend limit",
+            "  ⎿  You've hit your fast limit · resets in 5m",
+            "  ⎿  You've reached your usage limit.",
+        ] {
+            assert_eq!(detect(stop, now), None, "{stop}");
+        }
     }
 
     #[test]
-    fn normal_output_is_not_a_limit() {
-        assert_eq!(detect_limit("Running tests... 12 passed"), None);
-        assert_eq!(detect_limit(""), None);
+    fn only_an_empty_prompt_box_waits() {
+        let now = at(2026, 6, 30, 9, 0);
+        let stop = pane(RATE_LIMIT_STOP);
+        let ascii = stop.replace("❯ ", "> ");
+        assert_eq!(
+            waiting_limit(&ascii, now, utc()),
+            Some(LimitSignal::RateLimited)
+        );
+
+        let draft = stop.replace("❯ \n", "❯ fix the login\n");
+        let second_line = stop.replace("❯ \n", "❯ \n  and the tests\n");
+        let no_box = format!("⏺ Running the suite.\n{RATE_LIMIT_STOP}\n");
+        for text in [draft, second_line, no_box, String::new()] {
+            assert_eq!(waiting_limit(&text, now, utc()), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_usage_banner_keeps_its_reset_time() {
+        let now = at(2026, 6, 30, 9, 0);
+        let stop = "  ⎿  You've hit your session limit · resets\n     3:10pm (UTC)";
+        assert_eq!(
+            detect(stop, now),
+            Some(LimitSignal::UsageLimited {
+                reset_at: Some(at(2026, 6, 30, 15, 10))
+            })
+        );
     }
 
     #[test]
@@ -1393,7 +1607,7 @@ mod tests {
     #[test]
     fn usage_limit_without_a_time_has_no_reset() {
         let now = at(2026, 6, 30, 9, 0);
-        match detect("You've hit your weekly limit", now) {
+        match detect("  ⎿  You've hit your weekly limit", now) {
             Some(LimitSignal::UsageLimited { reset_at }) => assert!(reset_at.is_none()),
             other => panic!("expected usage limit, got {other:?}"),
         }
@@ -1411,7 +1625,7 @@ mod tests {
     fn session_limit_banner_is_classified_as_usage_with_reset() {
         // The exact Claude Code banner, reset time stated in UTC.
         let now = at(2026, 6, 30, 9, 0);
-        let banner = "You've hit your session limit · resets 3:10pm (UTC)";
+        let banner = "  ⎿  You've hit your session limit · resets 3:10pm (UTC)";
         match detect(banner, now) {
             Some(LimitSignal::UsageLimited { reset_at }) => {
                 assert_eq!(reset_at, Some(at(2026, 6, 30, 15, 10)));
@@ -1421,20 +1635,13 @@ mod tests {
     }
 
     #[test]
-    fn overloaded_529_is_transient() {
-        let now = at(2026, 6, 30, 9, 0);
-        let banner = "API Error: 529 Overloaded. This is a server-side issue, usually temporary - try again in a moment.";
-        assert_eq!(detect(banner, now), Some(LimitSignal::Overloaded));
-    }
-
-    #[test]
     fn usage_limit_wins_over_a_stale_overloaded_line() {
         // A pane showing a lingering 529 line ABOVE a current session-limit banner
         // must classify as the usage window (wake once at reset), not as a
         // transient overload (which would hammer the capped agent every 4 min).
         let now = at(2026, 6, 30, 9, 0);
-        let pane = "API Error: 529 Overloaded\n<retried>\nYou've hit your session limit · resets 3:10pm (UTC)";
-        match detect(pane, now) {
+        let stop = "  ⎿  API Error: Repeated 529 Overloaded errors.\n⏺ Retrying.\n  ⎿  You've hit your session limit · resets 3:10pm (UTC)";
+        match detect(stop, now) {
             Some(LimitSignal::UsageLimited { reset_at }) => {
                 assert_eq!(reset_at, Some(at(2026, 6, 30, 15, 10)));
             }
@@ -1446,15 +1653,18 @@ mod tests {
     fn tightened_matchers_reject_casual_mentions() {
         let now = at(2026, 6, 30, 9, 0);
         // "overloaded" without the 529 code is ordinary output, not a provider error.
-        assert_eq!(detect("the worker pool looks overloaded", now), None);
+        assert_eq!(detect("⏺ the worker pool looks overloaded", now), None);
         // A bare "session limit" mention (e.g. discussing the feature) is not a cap.
         assert_eq!(
-            detect("TODO: document the session limit behavior", now),
+            detect("⏺ TODO: document the session limit behavior", now),
             None
         );
         // 529 and overloaded on DIFFERENT lines is not the provider banner.
         assert_eq!(
-            detect("saw error 529 earlier\nthe queue looked overloaded", now),
+            detect(
+                "⏺ saw error 529 earlier\n  the queue looked overloaded",
+                now
+            ),
             None
         );
     }

@@ -2702,6 +2702,7 @@ mod tests {
                  id BLOB PRIMARY KEY,
                  workspace_id BLOB NOT NULL,
                  pending_cli_prompt TEXT,
+                 pending_cli_prompt_source TEXT,
                  created_at TEXT NOT NULL DEFAULT (datetime('now', 'subsec'))
              )",
         )
@@ -2808,13 +2809,20 @@ mod tests {
 
         // Prompt parked on the OLDER (e.g. CLI-first) session is still found
         // when the attach resolved the newer session.
+        let peek = |workspace_id| {
+            let pool = pool.clone();
+            async move {
+                Session::peek_pending_cli_prompt_for_workspace(&pool, workspace_id)
+                    .await
+                    .unwrap()
+                    .map(|parked| (parked.session_id, parked.prompt))
+            }
+        };
         Session::set_pending_cli_prompt(&pool, older, "parked on older")
             .await
             .unwrap();
         assert_eq!(
-            Session::peek_pending_cli_prompt_for_workspace(&pool, workspace_id)
-                .await
-                .unwrap(),
+            peek(workspace_id).await,
             Some((older, "parked on older".to_string()))
         );
 
@@ -2824,19 +2832,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            Session::peek_pending_cli_prompt_for_workspace(&pool, workspace_id)
-                .await
-                .unwrap(),
+            peek(workspace_id).await,
             Some((newer, "parked on newer".to_string()))
         );
 
         // Foreign workspaces see nothing.
-        assert_eq!(
-            Session::peek_pending_cli_prompt_for_workspace(&pool, Uuid::new_v4())
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(peek(Uuid::new_v4()).await, None);
     }
 }
 

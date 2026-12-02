@@ -432,6 +432,8 @@ impl ScheduledWakeup {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
+
     use super::*;
     use crate::models::workspace::{CreateWorkspace, Workspace};
 
@@ -478,31 +480,108 @@ mod tests {
         assert!(wakeup.fired_at.is_none());
     }
 
+    async fn attempts_used(pool: &SqlitePool, id: Uuid) -> i64 {
+        LoopAutomation::get(pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .attempts_used
+    }
+
     #[tokio::test]
-    async fn attach_holds_the_retry_text_only_while_off_or_archived() {
+    async fn a_retry_claim_counts_its_attempt_once() {
         let (pool, id) = workspace().await;
-        let holds = |text: &'static str| {
-            let pool = pool.clone();
-            async move {
-                LoopAutomation::holds_parked_prompt(&pool, id, text)
-                    .await
-                    .unwrap()
-            }
-        };
-        assert!(!holds("Continue.").await, "ON sends it");
+        let retry =
+            ScheduledWakeup::create(&pool, id, Utc::now(), WakeupKind::RateLimitRetry, None, 1)
+                .await
+                .unwrap();
 
-        LoopAutomation::upsert(&pool, id, Some(false), 600, "Go on.", 50)
+        assert!(
+            ScheduledWakeup::claim_retry(&pool, retry.id, id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !ScheduledWakeup::claim_retry(&pool, retry.id, id)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(attempts_used(&pool, id).await, 1);
+        let claimed = ScheduledWakeup::find_by_id(&pool, retry.id).await.unwrap();
+        assert!(claimed.unwrap().fired_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_cannot_count_its_attempt_stays_pending() {
+        let (pool, id) = workspace().await;
+        let retry =
+            ScheduledWakeup::create(&pool, id, Utc::now(), WakeupKind::RateLimitRetry, None, 1)
+                .await
+                .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER broken_count BEFORE INSERT ON loop_automations
+             BEGIN SELECT RAISE(ABORT, 'broken count'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            ScheduledWakeup::claim_retry(&pool, retry.id, id)
+                .await
+                .is_err()
+        );
+
+        let retry = ScheduledWakeup::find_by_id(&pool, retry.id).await.unwrap();
+        assert!(retry.unwrap().fired_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_released_retry_is_pending_and_uncounted() {
+        let (pool, id) = workspace().await;
+        let retry =
+            ScheduledWakeup::create(&pool, id, Utc::now(), WakeupKind::RateLimitRetry, None, 1)
+                .await
+                .unwrap();
+        ScheduledWakeup::claim_retry(&pool, retry.id, id)
             .await
             .unwrap();
-        assert!(holds("Continue.").await, "default retry text");
-        assert!(holds(" Go on. ").await, "the policy's retry text");
-        assert!(!holds("Fix the login test.").await, "other text");
 
-        LoopAutomation::upsert(&pool, id, Some(true), 600, "Go on.", 50)
+        ScheduledWakeup::release_retry(&pool, retry.id, id)
             .await
             .unwrap();
-        Workspace::set_archived(&pool, id, true).await.unwrap();
-        assert!(holds("Go on.").await, "archived");
+        ScheduledWakeup::release_retry(&pool, retry.id, id)
+            .await
+            .unwrap();
+
+        assert_eq!(attempts_used(&pool, id).await, 0);
+        let retry = ScheduledWakeup::find_by_id(&pool, retry.id).await.unwrap();
+        assert!(retry.unwrap().fired_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn due_wakeups_follow_the_given_clock() {
+        let (pool, id) = workspace().await;
+        let fire_at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 5, 0).unwrap();
+        ScheduledWakeup::create(&pool, id, fire_at, WakeupKind::Manual, None, 1)
+            .await
+            .unwrap();
+
+        let before = fire_at - chrono::Duration::seconds(1);
+        assert!(
+            ScheduledWakeup::list_due(&pool, before)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            ScheduledWakeup::list_due(&pool, fire_at)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

@@ -639,4 +639,118 @@ mod tests {
     fn effective_working_dir_rejects_empty_container_path() {
         assert_eq!(session(None).effective_working_dir(Path::new("")), None);
     }
+
+    async fn parked_workspace() -> (SqlitePool, Uuid, Uuid) {
+        use super::super::workspace::{CreateWorkspace, Workspace};
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::run_migrations_for_tests(&pool).await.unwrap();
+        let workspace_id = Uuid::new_v4();
+        Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "main".into(),
+                name: None,
+            },
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        let session = Session::create(
+            &pool,
+            &CreateSession {
+                executor: None,
+                name: None,
+            },
+            Uuid::new_v4(),
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        (pool, workspace_id, session.id)
+    }
+
+    /// Park `prompt` the way builds without prompt sources did.
+    async fn park_without_source(pool: &SqlitePool, session_id: Uuid, prompt: &str) {
+        sqlx::query("UPDATE sessions SET pending_cli_prompt = ? WHERE id = ?")
+            .bind(prompt)
+            .bind(session_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn parked(pool: &SqlitePool, workspace_id: Uuid) -> Option<ParkedCliPrompt> {
+        Session::peek_pending_cli_prompt_for_workspace(pool, workspace_id)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_prompt_without_a_source_is_held() {
+        let (pool, workspace_id, session_id) = parked_workspace().await;
+
+        park_without_source(&pool, session_id, "Continue.").await;
+        assert!(parked(&pool, workspace_id).await.unwrap().held);
+
+        Session::clear_pending_cli_prompt(&pool, session_id, "Continue.")
+            .await
+            .unwrap();
+        Session::set_pending_cli_prompt_if_empty(&pool, session_id, "Check the build.")
+            .await
+            .unwrap();
+        assert!(!parked(&pool, workspace_id).await.unwrap().held);
+
+        Session::clear_pending_cli_prompt(&pool, session_id, "Check the build.")
+            .await
+            .unwrap();
+        Session::set_pending_cli_prompt(&pool, session_id, "Fix the login test.")
+            .await
+            .unwrap();
+        assert!(!parked(&pool, workspace_id).await.unwrap().held);
+    }
+
+    #[tokio::test]
+    async fn release_and_discard_touch_only_the_shown_held_prompt() {
+        let (pool, workspace_id, session_id) = parked_workspace().await;
+        park_without_source(&pool, session_id, "Continue.").await;
+
+        assert!(
+            !Session::release_held_cli_prompt(&pool, workspace_id, "Go on.")
+                .await
+                .unwrap()
+        );
+        assert!(
+            Session::release_held_cli_prompt(&pool, workspace_id, "Continue.")
+                .await
+                .unwrap()
+        );
+        let released = parked(&pool, workspace_id).await.unwrap();
+        assert_eq!(
+            (released.prompt.as_str(), released.held),
+            ("Continue.", false)
+        );
+
+        // A released prompt is no longer held, so discard leaves it for delivery.
+        assert!(
+            !Session::discard_held_cli_prompt(&pool, workspace_id, "Continue.")
+                .await
+                .unwrap()
+        );
+        Session::clear_pending_cli_prompt(&pool, session_id, "Continue.")
+            .await
+            .unwrap();
+
+        park_without_source(&pool, session_id, "Go on.").await;
+        assert!(
+            Session::discard_held_cli_prompt(&pool, workspace_id, "Go on.")
+                .await
+                .unwrap()
+        );
+        assert_eq!(parked(&pool, workspace_id).await, None);
+    }
 }

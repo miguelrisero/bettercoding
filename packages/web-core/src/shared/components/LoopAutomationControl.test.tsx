@@ -4,18 +4,24 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LoopAutomationStatus } from 'shared/types';
 import { LoopAutomationControl } from './LoopAutomationControl';
 
-const { mutate, handlers, passThrough } = vi.hoisted(() => ({
+const { mutate, held, handlers, passThrough } = vi.hoisted(() => ({
   mutate: vi.fn(),
+  held: { send: vi.fn(), discard: vi.fn() },
   handlers: {} as {
     checked?: boolean;
     save?: () => void;
     toggle?: (next: boolean) => void;
+    icons: Record<string, (() => void) | undefined>;
   },
   passThrough: ({ children }: { children?: ReactNode }) => children,
 }));
 
 // An older host returns no policy for a workspace it has never stored.
-const unsetStatus: LoopAutomationStatus = { policy: null, pending_wakeups: [] };
+const unsetStatus: LoopAutomationStatus = {
+  policy: null,
+  pending_wakeups: [],
+  held_prompt: null,
+};
 const storedOnStatus: LoopAutomationStatus = {
   policy: {
     workspace_id: 'workspace',
@@ -27,6 +33,7 @@ const storedOnStatus: LoopAutomationStatus = {
     updated_at: '2026-01-01T00:00:00Z',
   },
   pending_wakeups: [],
+  held_prompt: null,
 };
 let status = unsetStatus;
 
@@ -38,6 +45,8 @@ vi.mock('@/shared/hooks/useLoopAutomation', () => ({
     status,
     updatePolicy: { mutate, isPending: false },
     deleteWakeup: { mutate: vi.fn(), isPending: false },
+    sendHeldPrompt: { mutate: held.send, isPending: false },
+    discardHeldPrompt: { mutate: held.discard, isPending: false },
   }),
 }));
 vi.mock('@bettercoding/ui/components/Switch', () => ({
@@ -59,6 +68,18 @@ vi.mock('@bettercoding/ui/components/Button', () => ({
     return null;
   },
 }));
+vi.mock('@bettercoding/ui/components/IconButton', () => ({
+  IconButton: ({
+    onClick,
+    'aria-label': label,
+  }: {
+    onClick?: () => void;
+    'aria-label': string;
+  }) => {
+    handlers.icons[label] = onClick;
+    return null;
+  },
+}));
 vi.mock('@bettercoding/ui/components/Tooltip', () => ({
   Tooltip: passThrough,
 }));
@@ -70,7 +91,8 @@ vi.mock('@bettercoding/ui/components/Popover', () => ({
 
 const render = (next: LoopAutomationStatus) => {
   status = next;
-  renderToStaticMarkup(
+  handlers.icons = {};
+  return renderToStaticMarkup(
     createElement(LoopAutomationControl, { workspaceId: 'workspace' })
   );
 };
@@ -78,6 +100,8 @@ const render = (next: LoopAutomationStatus) => {
 describe('LoopAutomationControl', () => {
   beforeEach(() => {
     mutate.mockClear();
+    held.send.mockClear();
+    held.discard.mockClear();
   });
 
   it('shows OFF when the host returns no policy', () => {
@@ -101,5 +125,20 @@ describe('LoopAutomationControl', () => {
     expect(mutate).toHaveBeenCalledWith(
       expect.objectContaining({ enabled: false, toggled: true })
     );
+  });
+
+  it('shows a held prompt with send and discard, even when OFF', () => {
+    const html = render({ ...unsetStatus, held_prompt: 'Continue.' });
+    expect(html).toContain('Continue.');
+
+    handlers.icons['loopAutomation.sendHeldPrompt']?.();
+    expect(held.send).toHaveBeenCalledWith('Continue.');
+    handlers.icons['loopAutomation.discardHeldPrompt']?.();
+    expect(held.discard).toHaveBeenCalledWith('Continue.');
+  });
+
+  it('shows no held prompt when the host reports none', () => {
+    render(storedOnStatus);
+    expect(handlers.icons['loopAutomation.sendHeldPrompt']).toBeUndefined();
   });
 });

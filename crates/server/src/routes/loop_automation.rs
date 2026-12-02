@@ -288,6 +288,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_interval_is_kept_in_bounds() {
+        let (pool, id) = workspace().await;
+
+        let huge = json!({ "toggled": false, "retry_interval_secs": i64::MAX });
+        assert_eq!(
+            save(&pool, id, huge).await.retry_interval_secs,
+            MAX_RETRY_INTERVAL_SECS
+        );
+        let tiny = json!({ "toggled": false, "retry_interval_secs": 1 });
+        assert_eq!(
+            save(&pool, id, tiny).await.retry_interval_secs,
+            MIN_RETRY_INTERVAL_SECS
+        );
+    }
+
+    #[tokio::test]
+    async fn status_shows_only_a_held_prompt() {
+        let (pool, id) = workspace().await;
+        let session = Session::create(
+            &pool,
+            &db::models::session::CreateSession {
+                executor: None,
+                name: None,
+            },
+            Uuid::new_v4(),
+            id,
+        )
+        .await
+        .unwrap();
+        // A prompt parked by a build without prompt sources.
+        sqlx::query("UPDATE sessions SET pending_cli_prompt = 'Continue.' WHERE id = ?")
+            .bind(session.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let held = status_for(&pool, id).await.unwrap().held_prompt;
+        assert_eq!(held.as_deref(), Some("Continue."));
+
+        Session::release_held_cli_prompt(&pool, id, "Continue.")
+            .await
+            .unwrap();
+        assert_eq!(status_for(&pool, id).await.unwrap().held_prompt, None);
+    }
+
+    #[tokio::test]
     async fn turning_off_deletes_pending_wakeups() {
         let (pool, id) = workspace().await;
         for kind in [WakeupKind::RateLimitRetry, WakeupKind::Manual] {
