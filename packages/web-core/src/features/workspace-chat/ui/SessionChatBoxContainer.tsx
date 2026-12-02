@@ -16,6 +16,7 @@ import { workspaceSessionKeys } from '@/shared/hooks/workspaceSessionKeys';
 import { useWorkspaceExecution } from '@/shared/hooks/useWorkspaceExecution';
 import { useWorkspaceRepo } from '@/shared/hooks/useWorkspaceRepo';
 import { useUserSystem } from '@/shared/hooks/useUserSystem';
+import { useIsMobile } from '@/shared/hooks/useIsMobile';
 import WYSIWYGEditor from '@/shared/components/WYSIWYGEditor';
 import { useApprovalFeedbackOptional } from '../model/contexts/ApprovalFeedbackContext';
 import { useMessageEditContext } from '../model/contexts/MessageEditContext';
@@ -159,6 +160,8 @@ type SessionChatBoxContainerProps =
 
 export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
   const { t } = useTranslation('tasks');
+  // Phones: a self-focused composer hides the tab bar with no keyboard open.
+  const isMobile = useIsMobile();
   const { toast, showToast, dismissToast } = useTransientToast();
   const {
     mode,
@@ -1156,13 +1159,13 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
         repoIds={repoIds}
         executor={executor}
         sessionId={sessionId}
-        autoFocus
+        autoFocus={!isMobile}
         onPasteFiles={onPasteFiles}
         localAttachments={localAttachments}
         sendShortcut={config?.send_message_shortcut}
       />
     ),
-    [config?.send_message_shortcut, sessionId]
+    [config?.send_message_shortcut, sessionId, isMobile]
   );
 
   const modelSelectorNode = effectiveExecutor ? (
