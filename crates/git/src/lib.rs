@@ -356,7 +356,6 @@ impl GitService {
         let git = GitCli::new();
         let cli_opts = StatusDiffOptions {
             path_filter: path_filter.map(|fs| fs.iter().map(|s| s.to_string()).collect()),
-            literal_paths: extra_refusal.is_some(),
         };
         let entries = git
             .diff_status(worktree_path, base_commit, cli_opts)
@@ -374,17 +373,13 @@ impl GitService {
         &self,
         worktree_path: &Path,
         base_commit: &Commit,
-        literal_paths: bool,
     ) -> Result<HashSet<String>, GitServiceError> {
         let git = GitCli::new();
         let entries = git
             .diff_status(
                 worktree_path,
                 base_commit,
-                StatusDiffOptions {
-                    path_filter: None,
-                    literal_paths,
-                },
+                StatusDiffOptions { path_filter: None },
             )
             .map_err(|e| GitServiceError::InvalidRepository(format!("git diff failed: {e}")))?;
         Ok(entries.into_iter().map(|e| e.path).collect())

@@ -75,7 +75,6 @@ pub struct WorktreeEntry {
 #[derive(Debug, Clone, Default)]
 pub struct StatusDiffOptions {
     pub path_filter: Option<Vec<String>>, // literal paths or folders; either side of a rename matches
-    pub literal_paths: bool,
 }
 
 impl GitCli {
@@ -216,25 +215,17 @@ impl GitCli {
         // git diff --cached over the whole tree, then filter the entries. A
         // pathspec would hide the other side of a rename from `-M`, so a rename
         // from `.pgpass` to `pgpass.txt` would come back as an added file.
-        let mut args: Vec<OsString> = vec![
-            "-c".into(),
-            "core.quotepath=false".into(),
+        // Use -z so every refusal check sees literal path components on both sides of a rename.
+        let args: Vec<OsString> = vec![
             "diff".into(),
             "--cached".into(),
             "-M".into(),
             "--name-status".into(),
+            "-z".into(),
+            base_commit.to_string().into(),
         ];
-        // Relay refusals need literal path components, including both sides of renames.
-        if opts.literal_paths {
-            args.push("-z".into());
-        }
-        args.push(base_commit.to_string().into());
         let out = self.git_with_env(worktree_path, Self::apply_default_excludes(args), &envs)?;
-        let mut entries = if opts.literal_paths {
-            Self::parse_nul_name_status(&out)
-        } else {
-            Self::parse_name_status(&out)
-        };
+        let mut entries = Self::parse_nul_name_status(&out);
         let filters: Vec<&str> = opts
             .path_filter
             .iter()
@@ -498,15 +489,7 @@ impl GitCli {
         Ok(remotes)
     }
 
-    // Parse `git diff --name-status` output into structured entries.
-    // Handles rename/copy scores like `R100` by matching the first letter.
-    fn parse_name_status(output: &str) -> Vec<StatusDiffEntry> {
-        output
-            .lines()
-            .filter_map(|line| Self::parse_name_status_entry(&mut line.trim_end().split('\t')))
-            .collect()
-    }
-
+    // Parse `git diff --name-status -z` output into structured entries.
     fn parse_nul_name_status(output: &str) -> Vec<StatusDiffEntry> {
         let mut fields = output.split_terminator('\0');
         std::iter::from_fn(|| Self::parse_name_status_entry(&mut fields)).collect()

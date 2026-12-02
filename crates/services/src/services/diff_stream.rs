@@ -530,10 +530,8 @@ impl DiffStreamManager {
         let git = self.args.git_service.clone();
         let wt = self.args.worktree_path.clone();
         let base = self.current_base_commit.clone();
-        let literal_paths = self.args.extra_refusal.is_some();
         let fresh_paths =
-            tokio::task::spawn_blocking(move || git.get_diff_file_paths(&wt, &base, literal_paths))
-                .await??;
+            tokio::task::spawn_blocking(move || git.get_diff_file_paths(&wt, &base)).await??;
         self.needs_post_reset_discovery = false;
 
         // Batch remove ops
