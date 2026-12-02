@@ -373,6 +373,86 @@ fn worktree_diff_permission_only_change() {
 }
 
 #[test]
+fn worktree_diff_hides_secret_file_contents() {
+    let td = TempDir::new().unwrap();
+    let repo_path = init_repo_main(&td);
+    let s = GitService::new();
+    write_file(&repo_path, "config/secrets.yaml", "token: hunter2-base\n");
+    write_file(&repo_path, "certs/old.txt", "hunter2-cert\n");
+    write_file(&repo_path, ".pgpass", "hunter2-pg\n");
+    write_file(&repo_path, "keys/id_rsa.bak", "hunter2-key\n");
+    write_file(&repo_path, "src/app.rs", "fn main() {}\n");
+    let _ = s.commit(&repo_path, "baseline").unwrap();
+    create_branch(&repo_path, "feature");
+
+    write_file(&repo_path, ".env", "TOKEN=hunter2-env\n");
+    write_file(&repo_path, "config/secrets.yaml", "token: hunter2-new\n");
+    fs::rename(
+        repo_path.join("certs/old.txt"),
+        repo_path.join("certs/server.p12"),
+    )
+    .unwrap();
+    fs::rename(repo_path.join(".pgpass"), repo_path.join("pgpass.txt")).unwrap();
+    fs::remove_file(repo_path.join("keys/id_rsa.bak")).unwrap();
+    write_file(&repo_path, "src/app.rs", "fn main() { run(); }\n");
+
+    let base_commit = s.get_base_commit(&repo_path, "feature", "main").unwrap();
+    let diffs = s
+        .get_diffs(Path::new(&repo_path), &base_commit, None)
+        .unwrap();
+    let find = |path: &str| {
+        diffs
+            .iter()
+            .find(|d| GitService::diff_path(d) == path)
+            .unwrap_or_else(|| panic!("{path} diff present"))
+    };
+
+    for (path, change) in [
+        (".env", "Added"),
+        ("config/secrets.yaml", "Modified"),
+        ("certs/server.p12", "Renamed"),
+        ("pgpass.txt", "Renamed"),
+        ("keys/id_rsa.bak", "Deleted"),
+    ] {
+        let d = find(path);
+        assert_eq!(format!("{:?}", d.change), change, "{path}");
+        assert!(d.hidden && d.content_omitted, "{path}");
+        assert!(d.old_content.is_none() && d.new_content.is_none(), "{path}");
+    }
+    let app = find("src/app.rs");
+    assert!(!app.hidden && !app.content_omitted);
+    assert_eq!(app.old_content.as_deref(), Some("fn main() {}\n"));
+    assert_eq!(app.new_content.as_deref(), Some("fn main() { run(); }\n"));
+    assert!(!format!("{diffs:?}").contains("hunter2"));
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_diff_shows_symlink_target_not_target_contents() {
+    let td = TempDir::new().unwrap();
+    let repo_path = init_repo_main(&td);
+    let s = GitService::new();
+    write_file(&repo_path, "README.md", "base\n");
+    let _ = s.commit(&repo_path, "baseline").unwrap();
+    create_branch(&repo_path, "feature");
+
+    write_file(&repo_path, ".env", "TOKEN=hunter2\n");
+    std::os::unix::fs::symlink(".env", repo_path.join("notes.txt")).unwrap();
+
+    let base_commit = s.get_base_commit(&repo_path, "feature", "main").unwrap();
+    let diffs = s
+        .get_diffs(Path::new(&repo_path), &base_commit, None)
+        .unwrap();
+    let link = diffs
+        .iter()
+        .find(|d| d.new_path.as_deref() == Some("notes.txt"))
+        .expect("notes.txt diff present");
+    assert!(!link.hidden);
+    assert_eq!(link.new_content.as_deref(), Some(".env"));
+    assert!(!format!("{diffs:?}").contains("hunter2"));
+}
+
+#[test]
 fn squash_merge_libgit2_sets_author_without_user() {
     // Verify merge_changes (libgit2 path) uses fallback author when no config exists
     use git2::Repository;

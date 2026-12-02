@@ -18,6 +18,8 @@ pub struct Diff {
     pub new_content: Option<String>,
     /// True when file contents are intentionally omitted (e.g., too large)
     pub content_omitted: bool,
+    /// True when either path names a secret file: contents are never sent
+    pub hidden: bool,
     /// Optional precomputed stats for omitted content
     pub additions: Option<usize>,
     pub deletions: Option<usize>,
