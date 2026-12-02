@@ -62,6 +62,18 @@ pub(crate) const SKIP_REQUEST_HEADERS: &[&str] = &[
     "x-vk-sig-signature",
 ];
 
+/// True when `path` has a backslash or a `.` or `..` segment, raw or
+/// percent-encoded. The upstream HTTP client resolves such segments, so they
+/// could leave the preview prefix of a relay-host target.
+pub(crate) fn has_dot_segment(path: &str) -> bool {
+    path.contains('\\')
+        || path.split('/').any(|segment| {
+            [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
+                .iter()
+                .any(|dot| segment.eq_ignore_ascii_case(dot))
+        })
+}
+
 pub(crate) fn normalized_proxy_path(path: &str) -> &str {
     path.trim_start_matches('/')
 }
