@@ -190,8 +190,8 @@ impl LoopAutomation {
     }
 
     /// Record one automatic re-prompt send, delivered or not; returns the new count.
-    pub async fn increment_attempts(
-        pool: &SqlitePool,
+    pub async fn increment_attempts<'e>(
+        db: impl sqlx::SqliteExecutor<'e>,
         workspace_id: Uuid,
     ) -> Result<i64, sqlx::Error> {
         sqlx::query_scalar(
@@ -208,7 +208,7 @@ impl LoopAutomation {
         .bind(Self::DEFAULT_RETRY_INTERVAL_SECS)
         .bind(Self::DEFAULT_CONTINUATION)
         .bind(Self::DEFAULT_MAX_ATTEMPTS)
-        .fetch_one(pool)
+        .fetch_one(db)
         .await
     }
 }
@@ -406,6 +406,60 @@ impl ScheduledWakeup {
         .execute(pool)
         .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    /// Claim a pending automatic retry and count its attempt in one
+    /// transaction. `false` when the retry was already fired or deleted.
+    pub async fn claim_retry(
+        pool: &SqlitePool,
+        id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        let claimed = sqlx::query!(
+            r#"UPDATE scheduled_wakeups SET fired_at = datetime('now', 'subsec')
+               WHERE id = $1 AND fired_at IS NULL"#,
+            id
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if claimed {
+            LoopAutomation::increment_attempts(&mut *tx, workspace_id).await?;
+        }
+        tx.commit().await?;
+        Ok(claimed)
+    }
+
+    /// Undo [`Self::claim_retry`] for a send that never started: the retry is
+    /// pending again and its attempt is not counted.
+    pub async fn release_retry(
+        pool: &SqlitePool,
+        id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        let released = sqlx::query!(
+            r#"UPDATE scheduled_wakeups SET fired_at = NULL
+               WHERE id = $1 AND fired_at IS NOT NULL"#,
+            id
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if released {
+            sqlx::query!(
+                r#"UPDATE loop_automations SET attempts_used = MAX(attempts_used - 1, 0)
+                   WHERE workspace_id = $1"#,
+                workspace_id
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn delete(pool: &SqlitePool, id: Uuid) -> Result<(), sqlx::Error> {

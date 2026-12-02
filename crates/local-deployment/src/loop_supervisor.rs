@@ -63,6 +63,8 @@ enum Sent {
     Delivered,
     /// The send ran, and the text may not have reached the pane.
     Failed,
+    /// Nothing reached the pane.
+    NotStarted,
 }
 
 struct Tmux;
@@ -98,10 +100,10 @@ impl Panes for Tmux {
     }
 
     async fn send_pinned(&self, pane: &LockedCliPane, text: &str) -> Sent {
-        if pane.send(text).await.delivered() {
-            Sent::Delivered
-        } else {
-            Sent::Failed
+        match pane.send(text).await {
+            Some(result) if result.delivered() => Sent::Delivered,
+            Some(_) => Sent::Failed,
+            None => Sent::NotStarted,
         }
     }
 }
@@ -586,22 +588,26 @@ async fn deliver_retry<P: Panes>(
         return Ok(());
     }
 
-    // Claiming fails when OFF deleted the row, and a claimed row is never sent twice.
-    if !ScheduledWakeup::mark_fired(pool, wakeup.id).await? {
+    // The claim and its attempt commit together, so the attempt cap bounds
+    // every send. Claiming fails when OFF deleted the row, and a claimed row
+    // is never sent twice.
+    if !ScheduledWakeup::claim_retry(pool, wakeup.id, wid).await? {
         return Ok(());
     }
     let prompt = wakeup.prompt.clone().unwrap_or(policy.continuation_prompt);
-    // Every send counts one attempt, so the attempt cap also bounds failed
-    // sends. A failed retry is dropped, never resent.
-    LoopAutomation::increment_attempts(pool, wid).await?;
     match panes.send_pinned(&pane, &prompt).await {
         Sent::Delivered => tracing::info!(
             "loop: delivered {} wake-up to workspace {wid}",
             wakeup.kind.as_str()
         ),
+        // The text may be in the pane, so a resend could submit it twice.
         Sent::Failed => tracing::warn!(
             "loop: automatic retry to workspace {wid} not delivered; attempt counted"
         ),
+        Sent::NotStarted => {
+            ScheduledWakeup::release_retry(pool, wakeup.id, wid).await?;
+            tracing::warn!("loop: automatic retry to workspace {wid} did not start; still pending");
+        }
     }
     Ok(())
 }

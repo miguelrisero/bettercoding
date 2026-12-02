@@ -4302,9 +4302,10 @@ impl LockedCliPane {
         Some(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// Paste `text` into the pinned pane and submit it.
-    pub async fn send(&self, text: &str) -> CliSendResult {
-        send_cli_keys_locked(&self.target, &self.pane, self.program, text).await
+    /// Paste `text` into the pinned pane and submit it. `None` when the send
+    /// never started: tmux could not stage the text, so nothing reached the pane.
+    pub async fn send(&self, text: &str) -> Option<CliSendResult> {
+        send_cli_keys_started(&self.target, &self.pane, self.program, text).await
     }
 }
 
@@ -4476,12 +4477,26 @@ async fn send_cli_keys_locked(
     program: &str,
     text: &str,
 ) -> CliSendResult {
+    send_cli_keys_started(target, pane, program, text)
+        .await
+        .unwrap_or(CliSendResult::NotDelivered)
+}
+
+/// Like [`send_cli_keys_locked`], but `None` when the send never started:
+/// tmux could not stage the text, so nothing reached the pane. A refused text
+/// is a final failure, not a send that never started.
+async fn send_cli_keys_started(
+    target: &CliTmuxTarget,
+    pane: &str,
+    program: &str,
+    text: &str,
+) -> Option<CliSendResult> {
     if text.contains(BRACKETED_PASTE_END) {
         tracing::warn!(
             "CLI send to workspace {} refused: text holds the bracketed-paste end marker",
             target.workspace_id
         );
-        return CliSendResult::NotDelivered;
+        return Some(CliSendResult::NotDelivered);
     }
     // Bare name (not `=exact`): send-keys/paste-buffer take a pane target, for
     // which the `=` session-target syntax is rejected. Unambiguous given
@@ -4490,12 +4505,12 @@ async fn send_cli_keys_locked(
         // Claude always enables bracketed paste at its prompt, so the stream
         // carries its own markers and goes out verbatim (`-r` keeps each LF a
         // Ctrl+J instead of tmux's default CR, which would submit the line).
-        paste_via_tmux_buffer(target, pane, &claude_paste_stream(text), "-r").await
+        paste_via_tmux_buffer(target, pane, &claude_paste_stream(text), "-r").await?
     } else {
-        paste_via_tmux_buffer(target, pane, text, "-p").await
+        paste_via_tmux_buffer(target, pane, text, "-p").await?
     };
     if !delivered {
-        return CliSendResult::NotDelivered;
+        return Some(CliSendResult::NotDelivered);
     }
 
     // The text is already IN the pane; failing the whole send over a flaky
@@ -4507,7 +4522,7 @@ async fn send_cli_keys_locked(
             .await
             .is_ok()
         {
-            return CliSendResult::Submitted;
+            return Some(CliSendResult::Submitted);
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
@@ -4516,7 +4531,7 @@ async fn send_cli_keys_locked(
          left unsubmitted in the pane",
         target.workspace_id
     );
-    CliSendResult::DeliveredUnsubmitted
+    Some(CliSendResult::DeliveredUnsubmitted)
 }
 
 /// Stage `text` into a per-workspace tmux buffer via `load-buffer -` (text on
@@ -4560,8 +4575,14 @@ async fn load_cli_tmux_buffer(target: &CliTmuxTarget, buffer: &str, text: &str) 
 }
 
 /// `mode` is `-p` (tmux adds the bracketed-paste markers) or `-r` (payload
-/// sent verbatim, LF kept as LF).
-async fn paste_via_tmux_buffer(target: &CliTmuxTarget, pane: &str, text: &str, mode: &str) -> bool {
+/// sent verbatim, LF kept as LF). `None` when the text could not be staged,
+/// so nothing reached the pane; otherwise whether the paste succeeded.
+async fn paste_via_tmux_buffer(
+    target: &CliTmuxTarget,
+    pane: &str,
+    text: &str,
+    mode: &str,
+) -> Option<bool> {
     // Per-send sequence number on top of the workspace namespace: two
     // concurrent sends to the SAME workspace (e.g. a loop wake-up racing a
     // deferred initial-prompt delivery) must not overwrite each other's buffer
@@ -4572,7 +4593,7 @@ async fn paste_via_tmux_buffer(target: &CliTmuxTarget, pane: &str, text: &str, m
 
     if !load_cli_tmux_buffer(target, &buffer, text).await {
         let _ = run_cli_tmux(&["-L", &target.socket, "delete-buffer", "-b", &buffer]).await;
-        return false;
+        return None;
     }
 
     let pasted = run_cli_tmux(&[
@@ -4593,7 +4614,7 @@ async fn paste_via_tmux_buffer(target: &CliTmuxTarget, pane: &str, text: &str, m
         // readable in the server-global buffer list after a failed one.
         let _ = run_cli_tmux(&["-L", &target.socket, "delete-buffer", "-b", &buffer]).await;
     }
-    pasted
+    Some(pasted)
 }
 
 fn cli_tmux_prompt_buffer_name(workspace_id: Uuid, sequence: u64) -> String {

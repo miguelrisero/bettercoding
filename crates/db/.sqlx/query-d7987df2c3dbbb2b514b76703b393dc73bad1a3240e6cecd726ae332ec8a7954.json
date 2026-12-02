@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE scheduled_wakeups SET fired_at = NULL\n               WHERE id = $1 AND fired_at IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "d7987df2c3dbbb2b514b76703b393dc73bad1a3240e6cecd726ae332ec8a7954"
+}
