@@ -1440,6 +1440,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dot_file_preview_is_inline_text() {
+        let (_tempdir, base) = secret_workspace();
+        let response = get_response(
+            &preview_app(base),
+            &format!("/api/workspaces/{}/files/preview/.env", Uuid::nil()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "inline; filename*=UTF-8''.env"
+        );
+    }
+
+    #[tokio::test]
     async fn download_opens_secret_files() {
         let (_tempdir, base) = secret_workspace();
         let app = files_app(base);

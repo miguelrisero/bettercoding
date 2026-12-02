@@ -214,7 +214,8 @@ pub enum PreviewClass {
     Attachment,
 }
 
-/// Extension-only policy: unrecognized formats always download.
+/// A known extension picks the format. A dot file with no known extension, such
+/// as `.env` or `.gitignore`, previews as text. Every other name downloads.
 pub fn preview_type(path: &Path) -> (&'static str, PreviewClass) {
     use PreviewClass::*;
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
@@ -249,6 +250,13 @@ pub fn preview_type(path: &Path) -> (&'static str, PreviewClass) {
         "txt" | "md" | "markdown" | "csv" | "tsv" | "log" | "yaml" | "yml" | "toml" | "xml"
         | "xhtml" | "ini" | "conf" | "rs" | "ts" | "tsx" | "jsx" | "py" | "sh" | "go" | "java"
         | "rb" | "c" | "h" | "cpp" | "sql" => "text/plain; charset=utf-8",
+        _ if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.')) =>
+        {
+            "text/plain; charset=utf-8"
+        }
         _ => return ("application/octet-stream", Attachment),
     };
     (mime, Inline)
@@ -365,9 +373,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_formats_are_extension_only() {
+    fn preview_formats_follow_extension_and_dot_names() {
         for (name, expected, class) in [
             ("page.HTML", "text/html; charset=utf-8", PreviewClass::Html),
+            (".page.html", "text/html; charset=utf-8", PreviewClass::Html),
+            (".env", "text/plain; charset=utf-8", PreviewClass::Inline),
+            (
+                ".env.local",
+                "text/plain; charset=utf-8",
+                PreviewClass::Inline,
+            ),
+            (
+                ".gitignore",
+                "text/plain; charset=utf-8",
+                PreviewClass::Inline,
+            ),
+            (
+                "config/.npmrc",
+                "text/plain; charset=utf-8",
+                PreviewClass::Inline,
+            ),
+            (
+                "id_rsa",
+                "application/octet-stream",
+                PreviewClass::Attachment,
+            ),
             ("image.svg", "image/svg+xml", PreviewClass::Svg),
             ("file.pdf", "application/pdf", PreviewClass::Inline),
             ("video.mp4", "video/mp4", PreviewClass::Inline),
