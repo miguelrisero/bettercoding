@@ -72,6 +72,10 @@ pub struct LoopAutomation {
     pub attempts_used: i64,
     #[ts(type = "string")]
     pub updated_at: DateTime<Utc>,
+    /// Archived workspaces get no automatic retries.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub workspace_archived: bool,
 }
 
 impl LoopAutomation {
@@ -88,7 +92,8 @@ impl LoopAutomation {
                     COALESCE(p.continuation_prompt, ?3) AS continuation_prompt,
                     COALESCE(p.max_attempts, ?4) AS max_attempts,
                     COALESCE(p.attempts_used, 0) AS attempts_used,
-                    COALESCE(p.updated_at, w.created_at) AS updated_at
+                    COALESCE(p.updated_at, w.created_at) AS updated_at,
+                    w.archived AS workspace_archived
              FROM workspaces w
              LEFT JOIN loop_automations p ON p.workspace_id = w.id
              WHERE w.id = ?1",
@@ -139,6 +144,12 @@ impl LoopAutomation {
     /// Whether the attempt cap has been reached (0 = uncapped).
     pub fn cap_reached(&self) -> bool {
         self.max_attempts > 0 && self.attempts_used >= self.max_attempts
+    }
+
+    /// Whether the loop may send an automatic retry: the policy is ON, under
+    /// its attempt cap, and the workspace is not archived.
+    pub fn retries_allowed(&self) -> bool {
+        self.enabled && !self.cap_reached() && !self.workspace_archived
     }
 
     /// Record one delivered automatic re-prompt; returns the new count.

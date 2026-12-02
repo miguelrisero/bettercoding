@@ -393,14 +393,9 @@ async fn deliver_due_wakeups(db: &DBService, _now: DateTime<Utc>) -> Result<(), 
         let policy = LoopAutomation::get(pool, wid).await.unwrap_or(None);
         let is_limit = !matches!(wakeup.kind, WakeupKind::Manual);
 
-        // A limit-kind wake-up only fires while the loop is still enabled and
-        // under its attempt cap (the user may have disabled it since).
-        if is_limit
-            && !policy
-                .as_ref()
-                .map(|p| p.enabled && !p.cap_reached())
-                .unwrap_or(false)
-        {
+        // A limit-kind wake-up only fires while automatic retries are allowed
+        // (the user may have disabled the loop or archived the workspace since).
+        if is_limit && !policy.as_ref().is_some_and(LoopAutomation::retries_allowed) {
             ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
             continue;
         }
@@ -617,7 +612,7 @@ async fn detect_and_schedule(db: &DBService, now: DateTime<Utc>) -> Result<(), s
         let Some(policy) = LoopAutomation::get(pool, wid).await? else {
             continue;
         };
-        if !policy.enabled || policy.cap_reached() {
+        if !policy.retries_allowed() {
             continue;
         }
         let Some(pane) = capture_cli_pane(wid).await else {
