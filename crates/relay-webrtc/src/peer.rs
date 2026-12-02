@@ -650,7 +650,7 @@ mod tests {
                 _ = destination.accept() => panic!("the peer followed the redirect"),
                 ((), response) = async { tokio::join!(serve, request) } => {
                     assert_eq!(response.status, 302);
-                    assert_eq!(response.headers["location"], [location]);
+                    assert_eq!(response.headers["location"], [location.as_str()]);
                 }
             }
         })

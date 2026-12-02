@@ -921,7 +921,7 @@ mod tests {
                 };
                 match ws {
                     Ok(ws) => ws
-                        .on_upgrade(|mut socket| async move {
+                        .on_upgrade(move |mut socket| async move {
                             let _ = network_deadline(socket.send(Message::Text(marker.into()))).await;
                         })
                         .into_response(),
@@ -957,7 +957,9 @@ mod tests {
         if let Some((name, value)) = marker {
             request.headers_mut().insert(name, value.parse().unwrap());
             for name in TUNNEL_SIGNING_HEADERS {
-                request.headers_mut().insert(name, HeaderValue::from_static("fixture"));
+                request
+                    .headers_mut()
+                    .insert(name, HeaderValue::from_static("fixture"));
             }
         }
         let (mut socket, _) = network_deadline(tokio_tungstenite::connect_async(request))
@@ -1024,7 +1026,10 @@ mod tests {
             .await;
             assert_eq!(body_text(response).await, expected, "api {marker:?}");
             let response = network_deadline(proxy_subdomain_request(
-                &service, backend_addr, 2, request(&dev_host),
+                &service,
+                backend_addr,
+                2,
+                request(&dev_host),
             ))
             .await;
             assert_eq!(body_text(response).await, expected, "subdomain {marker:?}");
@@ -1129,7 +1134,10 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
             let response = network_deadline(proxy_subdomain_request(
-                &service, backend_addr, proxy, request,
+                &service,
+                backend_addr,
+                proxy,
+                request,
             ))
             .await;
             assert_eq!(response.status(), status, "{port}");
@@ -1174,10 +1182,8 @@ mod tests {
                 .header(header::HOST, &host)
                 .body(Body::empty())
                 .unwrap();
-            let response = network_deadline(proxy_subdomain_request(
-                &service, backend_addr, 2, request,
-            ))
-            .await;
+            let response =
+                network_deadline(proxy_subdomain_request(&service, backend_addr, 2, request)).await;
             assert_eq!(response.status(), status, "{host}{path}");
         }
     }

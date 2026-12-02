@@ -225,7 +225,10 @@ async fn workspace_files_routes_preserve_paths_conditionals_and_input_limits() {
         .clone()
         .oneshot(
             Request::post(format!("{prefix}/upload?path=a%FFdir"))
-                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=fixture")
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=fixture",
+                )
                 .body(Body::from(concat!(
                     "--fixture\r\n",
                     "Content-Disposition: form-data; name=\"files\"; filename=\"sample.txt\"\r\n",

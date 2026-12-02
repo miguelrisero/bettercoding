@@ -82,9 +82,15 @@ async fn tunnel_ws_first_message(
     let headers = request.headers_mut();
     headers.insert(relay_client::RELAY_HEADER, HeaderValue::from_static("1"));
     headers.insert(SIGNING_SESSION_HEADER, session.to_string().parse().unwrap());
-    headers.insert(TIMESTAMP_HEADER, signature.timestamp.to_string().parse().unwrap());
+    headers.insert(
+        TIMESTAMP_HEADER,
+        signature.timestamp.to_string().parse().unwrap(),
+    );
     headers.insert(NONCE_HEADER, signature.nonce.to_string().parse().unwrap());
-    headers.insert(REQUEST_SIGNATURE_HEADER, signature.signature_b64.parse().unwrap());
+    headers.insert(
+        REQUEST_SIGNATURE_HEADER,
+        signature.signature_b64.parse().unwrap(),
+    );
     let (socket, _) = network_deadline(tokio_tungstenite::connect_async(request))
         .await
         .unwrap();
@@ -117,10 +123,12 @@ async fn preview_routes_refuse_own_listeners_at_runtime_ports() {
     }
     let shutdown = CancellationToken::new();
     let deployment = LocalDeployment::new(shutdown.child_token()).await.unwrap();
-    let peer = RelaySigningService::new(ed25519_dalek::SigningKey::generate(&mut rand::thread_rng()));
+    let peer =
+        RelaySigningService::new(ed25519_dalek::SigningKey::generate(&mut rand::thread_rng()));
     let relay = deployment.relay_signing();
     let session = relay.create_session(peer.server_public_key()).await;
-    peer.register_session(session, relay.server_public_key()).await;
+    peer.register_session(session, relay.server_public_key())
+        .await;
 
     // Serve the app as startup does, on runtime ports.
     let backend_listener = network_deadline(TcpListener::bind("127.0.0.1:0"))
@@ -178,7 +186,11 @@ async fn preview_routes_refuse_own_listeners_at_runtime_ports() {
             }
             let response = network_deadline(request.send()).await.unwrap();
             assert_eq!(response.status().as_u16(), 200, "{path} relayed={relayed}");
-            assert_eq!(network_deadline(response.text()).await.unwrap(), marker, "{path}");
+            assert_eq!(
+                network_deadline(response.text()).await.unwrap(),
+                marker,
+                "{path}"
+            );
             assert_eq!(
                 ws_first_message(&format!("ws://{path}"), relayed).await,
                 Ok(marker.to_owned()),
@@ -188,7 +200,11 @@ async fn preview_routes_refuse_own_listeners_at_runtime_ports() {
     }
     for tail in ["", "/api/health"] {
         let url = format!("ws://127.0.0.1:{backend}/api/preview/{dev}{tail}");
-        assert_eq!(tunnel_ws_first_message(&url, &peer, session).await, "1", "{url}");
+        assert_eq!(
+            tunnel_ws_first_message(&url, &peer, session).await,
+            "1",
+            "{url}"
+        );
     }
     shutdown.cancel();
 }
