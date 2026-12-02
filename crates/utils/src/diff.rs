@@ -37,6 +37,14 @@ pub enum DiffChangeKind {
     PermissionChange,
 }
 
+/// Formats a client-visible diff path with an optional repository prefix.
+pub fn format_diff_path<'a>(path: Cow<'a, str>, prefix: Option<&str>) -> Cow<'a, str> {
+    match prefix {
+        Some(prefix) => Cow::Owned(format!("{prefix}/{path}")),
+        None => path,
+    }
+}
+
 // ==============================
 // Unified diff utility functions
 // ==============================

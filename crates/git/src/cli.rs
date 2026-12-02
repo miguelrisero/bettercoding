@@ -215,17 +215,17 @@ impl GitCli {
         // git diff --cached over the whole tree, then filter the entries. A
         // pathspec would hide the other side of a rename from `-M`, so a rename
         // from `.pgpass` to `pgpass.txt` would come back as an added file.
+        // Use -z so every refusal check sees literal path components on both sides of a rename.
         let args: Vec<OsString> = vec![
-            "-c".into(),
-            "core.quotepath=false".into(),
             "diff".into(),
             "--cached".into(),
             "-M".into(),
             "--name-status".into(),
-            OsString::from(base_commit.to_string()),
+            "-z".into(),
+            base_commit.to_string().into(),
         ];
         let out = self.git_with_env(worktree_path, Self::apply_default_excludes(args), &envs)?;
-        let mut entries = Self::parse_name_status(&out);
+        let mut entries = Self::parse_nul_name_status(&out);
         let filters: Vec<&str> = opts
             .path_filter
             .iter()
@@ -489,50 +489,35 @@ impl GitCli {
         Ok(remotes)
     }
 
-    // Parse `git diff --name-status` output into structured entries.
-    // Handles rename/copy scores like `R100` by matching the first letter.
-    fn parse_name_status(output: &str) -> Vec<StatusDiffEntry> {
-        let mut out = Vec::new();
-        for line in output.lines() {
-            let line = line.trim_end();
-            if line.is_empty() {
-                continue;
-            }
-            let mut parts = line.split('\t');
-            let code = parts.next().unwrap_or("");
-            let change = match code.chars().next().unwrap_or('?') {
-                'A' => ChangeType::Added,
-                'M' => ChangeType::Modified,
-                'D' => ChangeType::Deleted,
-                'R' => ChangeType::Renamed,
-                'C' => ChangeType::Copied,
-                'T' => ChangeType::TypeChanged,
-                'U' => ChangeType::Unmerged,
-                other => ChangeType::Unknown(other.to_string()),
-            };
+    // Parse `git diff --name-status -z` output into structured entries.
+    fn parse_nul_name_status(output: &str) -> Vec<StatusDiffEntry> {
+        let mut fields = output.split_terminator('\0');
+        std::iter::from_fn(|| Self::parse_name_status_entry(&mut fields)).collect()
+    }
 
-            match change {
-                ChangeType::Renamed | ChangeType::Copied => {
-                    if let (Some(old), Some(newp)) = (parts.next(), parts.next()) {
-                        out.push(StatusDiffEntry {
-                            change,
-                            path: newp.to_string(),
-                            old_path: Some(old.to_string()),
-                        });
-                    }
-                }
-                _ => {
-                    if let Some(p) = parts.next() {
-                        out.push(StatusDiffEntry {
-                            change,
-                            path: p.to_string(),
-                            old_path: None,
-                        });
-                    }
-                }
-            }
-        }
-        out
+    fn parse_name_status_entry<'a>(
+        fields: &mut impl Iterator<Item = &'a str>,
+    ) -> Option<StatusDiffEntry> {
+        let change = match fields.next()?.chars().next().unwrap_or('?') {
+            'A' => ChangeType::Added,
+            'M' => ChangeType::Modified,
+            'D' => ChangeType::Deleted,
+            'R' => ChangeType::Renamed,
+            'C' => ChangeType::Copied,
+            'T' => ChangeType::TypeChanged,
+            'U' => ChangeType::Unmerged,
+            other => ChangeType::Unknown(other.to_string()),
+        };
+        let first = fields.next()?.to_owned();
+        let (old_path, path) = match change {
+            ChangeType::Renamed | ChangeType::Copied => (Some(first), fields.next()?.to_owned()),
+            _ => (None, first),
+        };
+        Some(StatusDiffEntry {
+            change,
+            path,
+            old_path,
+        })
     }
 
     /// Return the merge base commit sha of two refs in the given worktree.

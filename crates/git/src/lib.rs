@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
 use utils::{
-    diff::{Diff, DiffChangeKind},
+    diff::{Diff, DiffChangeKind, format_diff_path},
     path::is_refused_path,
 };
 
@@ -333,6 +334,18 @@ impl GitService {
         base_commit: &Commit,
         path_filter: Option<&[&str]>,
     ) -> Result<Vec<Diff>, GitServiceError> {
+        self.get_diffs_with_refusals(worktree_path, base_commit, path_filter, None, None)
+    }
+
+    /// Apply refusals to client-visible paths before loading either side of a diff.
+    pub fn get_diffs_with_refusals(
+        &self,
+        worktree_path: &Path,
+        base_commit: &Commit,
+        path_filter: Option<&[&str]>,
+        extra_refusal: Option<fn(&str) -> bool>,
+        path_prefix: Option<&str>,
+    ) -> Result<Vec<Diff>, GitServiceError> {
         // Use Git CLI to compute diff vs base to avoid sparse false deletions
         let repo = Repository::open(worktree_path)?;
         let base_tree = repo
@@ -351,7 +364,7 @@ impl GitService {
             .map_err(|e| GitServiceError::InvalidRepository(format!("git diff failed: {e}")))?;
         Ok(entries
             .into_iter()
-            .map(|e| Self::status_entry_to_diff(&repo, &base_tree, e))
+            .map(|e| Self::status_entry_to_diff(&repo, &base_tree, e, extra_refusal, path_prefix))
             .collect())
     }
 
@@ -368,7 +381,7 @@ impl GitService {
             .diff_status(
                 worktree_path,
                 base_commit,
-                cli::StatusDiffOptions { path_filter: None },
+                StatusDiffOptions { path_filter: None },
             )
             .map_err(|e| GitServiceError::InvalidRepository(format!("git diff failed: {e}")))?;
         Ok(entries.into_iter().map(|e| e.path).collect())
@@ -443,7 +456,13 @@ impl GitService {
 
     /// Create Diff entries from git_cli::StatusDiffEntry
     /// New Diff format is flattened with change kind, paths, and optional contents.
-    fn status_entry_to_diff(repo: &Repository, base_tree: &git2::Tree, e: StatusDiffEntry) -> Diff {
+    fn status_entry_to_diff(
+        repo: &Repository,
+        base_tree: &git2::Tree,
+        e: StatusDiffEntry,
+        extra_refusal: Option<fn(&str) -> bool>,
+        path_prefix: Option<&str>,
+    ) -> Diff {
         // Map ChangeType to DiffChangeKind
         let mut change = match e.change {
             ChangeType::Added => DiffChangeKind::Added,
@@ -472,12 +491,19 @@ impl GitService {
         let hidden = [&old_path_opt, &new_path_opt]
             .into_iter()
             .flatten()
-            .any(|path| is_refused_path(path));
+            .any(|path| {
+                // A replacement character from lossy decoding can point to a different file.
+                if path.contains('\u{FFFD}') {
+                    return true;
+                }
+                let path = format_diff_path(Cow::Borrowed(path.as_str()), path_prefix);
+                is_refused_path(&path) || extra_refusal.is_some_and(|refused| refused(&path))
+            });
 
         // Decide if we should omit content by size (either side)
         let mut content_omitted = hidden;
         // Old side (from base tree)
-        if let Some(ref oldp) = old_path_opt {
+        if !hidden && let Some(ref oldp) = old_path_opt {
             let rel = std::path::Path::new(oldp);
             if let Ok(entry) = base_tree.get_path(rel)
                 && entry.kind() == Some(git2::ObjectType::Blob)
@@ -489,7 +515,8 @@ impl GitService {
             }
         }
         // New side (from filesystem)
-        if let Some(ref newp) = new_path_opt
+        if !hidden
+            && let Some(ref newp) = new_path_opt
             && let Some(workdir) = repo.workdir()
         {
             let abs = workdir.join(newp);

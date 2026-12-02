@@ -2554,6 +2554,7 @@ impl ContainerService for LocalContainerService {
         &self,
         workspace: &Workspace,
         stats_only: bool,
+        extra_refusal: Option<for<'a> fn(&'a str) -> bool>,
     ) -> Result<futures::stream::BoxStream<'static, Result<LogMsg, std::io::Error>>, ContainerError>
     {
         let workspace_repos =
@@ -2610,6 +2611,7 @@ impl ContainerService for LocalContainerService {
                     target_branch: target_branch.clone(),
                     base_commit: base_commit.clone(),
                     stats_only,
+                    extra_refusal,
                     path_prefix: Some(repo.name.clone()),
                 })
                 .await?;

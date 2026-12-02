@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
@@ -25,7 +26,10 @@ use sqlx::SqlitePool;
 use thiserror::Error;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_stream::wrappers::{IntervalStream, ReceiverStream};
-use utils::{diff::Diff, log_msg::LogMsg};
+use utils::{
+    diff::{Diff, format_diff_path},
+    log_msg::LogMsg,
+};
 use uuid::Uuid;
 
 use crate::services::filesystem_watcher::{self, FilesystemWatcherError};
@@ -163,6 +167,7 @@ pub struct DiffStreamArgs {
     pub target_branch: String,
     pub base_commit: Commit,
     pub stats_only: bool,
+    pub extra_refusal: Option<fn(&str) -> bool>,
     pub path_prefix: Option<String>,
 }
 
@@ -339,12 +344,13 @@ impl DiffStreamManager {
                     .insert(raw_path.clone(), (mtime, meta.len()));
             }
 
-            if let Some(old) = diff.old_path {
-                diff.old_path = Some(prefix_path(old, self.args.path_prefix.as_deref()));
-            }
-            if let Some(new) = diff.new_path {
-                diff.new_path = Some(prefix_path(new, self.args.path_prefix.as_deref()));
-            }
+            let prefix = self.args.path_prefix.as_deref();
+            diff.old_path = diff
+                .old_path
+                .map(|path| format_diff_path(Cow::Owned(path), prefix).into_owned());
+            diff.new_path = diff
+                .new_path
+                .map(|path| format_diff_path(Cow::Owned(path), prefix).into_owned());
             diff.repo_id = Some(self.args.repo_id);
 
             entries.insert(raw_path, diff);
@@ -362,16 +368,22 @@ impl DiffStreamManager {
         let worktree = self.args.worktree_path.clone();
         let base = self.current_base_commit.clone();
         let stats_only = self.args.stats_only;
+        let extra_refusal = self.args.extra_refusal;
+        let path_prefix = self.args.path_prefix.clone();
         let cumulative = self.cumulative.clone();
 
         tokio::task::spawn_blocking(move || {
-            let diffs = git.get_diffs(&worktree, &base, None)?;
-            let mut processed_diffs = Vec::with_capacity(diffs.len());
-            for mut diff in diffs {
-                apply_stream_omit_policy(&mut diff, &cumulative, stats_only);
-                processed_diffs.push(diff);
+            let mut diffs = git.get_diffs_with_refusals(
+                &worktree,
+                &base,
+                None,
+                extra_refusal,
+                path_prefix.as_deref(),
+            )?;
+            for diff in &mut diffs {
+                apply_stream_omit_policy(diff, &cumulative, stats_only);
             }
-            Ok(processed_diffs)
+            Ok(diffs)
         })
         .await?
     }
@@ -388,34 +400,7 @@ impl DiffStreamManager {
             return Ok(());
         }
 
-        let git = self.args.git_service.clone();
-        let worktree = self.args.worktree_path.clone();
-        let base = self.current_base_commit.clone();
-        let cumulative = self.cumulative.clone();
-        let known_paths = self.known_paths.clone();
-        let sent_file_stats = self.sent_file_stats.clone();
-        let stats_only = self.args.stats_only;
-        let prefix = self.args.path_prefix.clone();
-        let repo_id = self.args.repo_id;
-
-        let patch = tokio::task::spawn_blocking(move || {
-            process_file_changes(
-                &git,
-                &worktree,
-                &base,
-                &changed_paths,
-                &cumulative,
-                &known_paths,
-                &sent_file_stats,
-                stats_only,
-                prefix.as_deref(),
-                repo_id,
-            )
-        })
-        .await??;
-
-        self.send_patch(patch).await?;
-        Ok(())
+        self.rediff_paths(changed_paths).await
     }
 
     async fn handle_git_state_change(&mut self) -> Result<(), DiffStreamError> {
@@ -590,13 +575,13 @@ impl DiffStreamManager {
         paths_to_diff.extend(new_files);
 
         if !paths_to_diff.is_empty() {
-            self.rediff_paths(&paths_to_diff).await?;
+            self.rediff_paths(paths_to_diff).await?;
         }
 
         Ok(())
     }
 
-    async fn rediff_paths(&self, paths: &[String]) -> Result<(), DiffStreamError> {
+    async fn rediff_paths(&self, paths: Vec<String>) -> Result<(), DiffStreamError> {
         let git = self.args.git_service.clone();
         let worktree = self.args.worktree_path.clone();
         let base = self.current_base_commit.clone();
@@ -604,9 +589,9 @@ impl DiffStreamManager {
         let known_paths = self.known_paths.clone();
         let sent_file_stats = self.sent_file_stats.clone();
         let stats_only = self.args.stats_only;
+        let extra_refusal = self.args.extra_refusal;
         let prefix = self.args.path_prefix.clone();
         let repo_id = self.args.repo_id;
-        let paths = paths.to_vec();
 
         let patch = tokio::task::spawn_blocking(move || {
             process_file_changes(
@@ -618,6 +603,7 @@ impl DiffStreamManager {
                 &known_paths,
                 &sent_file_stats,
                 stats_only,
+                extra_refusal,
                 prefix.as_deref(),
                 repo_id,
             )
@@ -654,13 +640,6 @@ impl DiffStreamManager {
             .path_prefix
             .clone()
             .unwrap_or_else(|| "_".to_string())
-    }
-}
-
-fn prefix_path(path: String, prefix: Option<&str>) -> String {
-    match prefix {
-        Some(p) => format!("{p}/{path}"),
-        None => path,
     }
 }
 
@@ -735,11 +714,18 @@ fn process_file_changes(
     known_paths: &Arc<std::sync::RwLock<HashSet<String>>>,
     sent_file_stats: &SentFileStats,
     stats_only: bool,
+    extra_refusal: Option<fn(&str) -> bool>,
     path_prefix: Option<&str>,
     repo_id: Uuid,
 ) -> Result<Patch, DiffStreamError> {
     let path_filter: Vec<&str> = changed_paths.iter().map(|s| s.as_str()).collect();
-    let current_diffs = git_service.get_diffs(worktree_path, base_commit, Some(&path_filter))?;
+    let current_diffs = git_service.get_diffs_with_refusals(
+        worktree_path,
+        base_commit,
+        Some(&path_filter),
+        extra_refusal,
+        path_prefix,
+    )?;
 
     let mut ops = Vec::new();
     let mut files_with_diffs = HashSet::new();
@@ -761,12 +747,12 @@ fn process_file_changes(
 
         apply_stream_omit_policy(&mut diff, cumulative_bytes, stats_only);
 
-        if let Some(old) = diff.old_path {
-            diff.old_path = Some(prefix_path(old, path_prefix));
-        }
-        if let Some(new) = diff.new_path {
-            diff.new_path = Some(prefix_path(new, path_prefix));
-        }
+        diff.old_path = diff
+            .old_path
+            .map(|path| format_diff_path(Cow::Owned(path), path_prefix).into_owned());
+        diff.new_path = diff
+            .new_path
+            .map(|path| format_diff_path(Cow::Owned(path), path_prefix).into_owned());
         diff.repo_id = Some(repo_id);
 
         let repo_key = path_prefix.unwrap_or("_");

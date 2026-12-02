@@ -143,6 +143,10 @@ fn refuse_segments(refused: Refusal, path: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
+pub(super) fn is_refused_remote_path(path: &str) -> bool {
+    refuse_segments(is_refused_remote, Path::new(path)).is_err()
+}
+
 /// Validate a caller-supplied relative path string. Rejects absolute paths,
 /// `..`/root/prefix components, non-UTF-8 segments, and components that
 /// `refused` matches. `.`/empty segments are ignored. Returns the cleaned

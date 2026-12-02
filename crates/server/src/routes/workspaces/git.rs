@@ -6,6 +6,7 @@ use std::{
 use axum::{
     Extension, Json, Router,
     extract::State,
+    http::HeaderMap,
     response::{IntoResponse, Json as ResponseJson},
     routing::{get, post},
 };
@@ -23,7 +24,10 @@ use ts_rs::TS;
 use utils::response::ApiResponse;
 use uuid::Uuid;
 
-use super::streams::{DiffStreamQuery, stream_workspace_diff_ws};
+use super::{
+    files::relay_markers,
+    streams::{DiffStreamQuery, stream_workspace_diff_ws},
+};
 use crate::{DeploymentImpl, error::ApiError, middleware::signed_ws::SignedWsUpgrade};
 
 #[derive(Debug, Deserialize, Serialize, TS)]
@@ -171,8 +175,10 @@ pub async fn stream_diff_ws(
     query: axum::extract::Query<DiffStreamQuery>,
     workspace: Extension<Workspace>,
     deployment: State<DeploymentImpl>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    stream_workspace_diff_ws(ws, query, workspace, deployment).await
+    let (tunnel, webrtc) = relay_markers(&headers);
+    stream_workspace_diff_ws(ws, query, workspace, deployment, tunnel || webrtc).await
 }
 
 #[axum::debug_handler]
