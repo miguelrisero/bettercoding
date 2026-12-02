@@ -493,14 +493,14 @@ impl GitService {
         let hidden = [&old_path_opt, &new_path_opt]
             .into_iter()
             .flatten()
-            .any(|path| is_refused_path(path) || extra_refusal.is_some_and(|refused| refused(path)));
+            .any(|path| {
+                is_refused_path(path) || extra_refusal.is_some_and(|refused| refused(path))
+            });
 
         // Decide if we should omit content by size (either side)
         let mut content_omitted = hidden;
         // Old side (from base tree)
-        if !hidden
-            && let Some(ref oldp) = old_path_opt
-        {
+        if !hidden && let Some(ref oldp) = old_path_opt {
             let rel = std::path::Path::new(oldp);
             if let Ok(entry) = base_tree.get_path(rel)
                 && entry.kind() == Some(git2::ObjectType::Blob)

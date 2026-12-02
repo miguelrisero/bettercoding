@@ -172,7 +172,9 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
     )
     .await
     .unwrap();
-    let repo = Repo::find_or_create(pool, &repo_path, "repo").await.unwrap();
+    let repo = Repo::find_or_create(pool, &repo_path, "repo")
+        .await
+        .unwrap();
     WorkspaceRepo::create_many(
         pool,
         workspace.id,
@@ -223,7 +225,9 @@ async fn relayed_workspace_diff_omits_remote_only_credential_contents() {
             .as_object()
             .expect("expected a repo snapshot");
         for (path, remote_only) in paths {
-            let diff = &snapshot.get(path).unwrap_or_else(|| panic!("missing {path}"))["content"];
+            let diff = &snapshot
+                .get(path)
+                .unwrap_or_else(|| panic!("missing {path}"))["content"];
             let full_path = format!("{}/{path}", repo.name);
             let omitted = marker.is_some() && remote_only;
             assert_eq!(diff["change"].as_str(), Some("modified"), "{path}");
