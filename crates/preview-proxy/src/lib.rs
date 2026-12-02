@@ -52,6 +52,14 @@ impl PreviewProxyService {
     }
 }
 
+/// Refuse a preview of one of this app's own listeners (`own_ports`). The
+/// proxy drops the relay markers, so the app would serve the request as local.
+pub fn refuse_own_listener(target_port: u16, own_ports: [Option<u16>; 2]) -> Option<Response> {
+    own_ports
+        .contains(&Some(target_port))
+        .then(|| (StatusCode::FORBIDDEN, "Preview cannot target this app").into_response())
+}
+
 fn env_flag_enabled(value: &str) -> bool {
     value == "1"
         || value.eq_ignore_ascii_case("true")
@@ -391,6 +399,13 @@ pub async fn proxy_subdomain_request(
             return (StatusCode::BAD_REQUEST, "No valid port in Host subdomain").into_response();
         }
     };
+    // A relay-host target is a port on that host, which applies its own check.
+    if target.relay_host_id.is_none()
+        && let Some(refused) =
+            refuse_own_listener(target.port, [Some(backend_addr.port()), Some(proxy_port)])
+    {
+        return refused;
+    }
 
     let path = normalized_proxy_path(request.uri().path()).to_string();
 
@@ -836,6 +851,52 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    /// Serve `text` on a new loopback port.
+    async fn text_server(text: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(move || async move { text });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    #[tokio::test]
+    async fn subdomain_proxy_refuses_own_listeners_and_forwards_dev_servers() {
+        let backend = text_server("backend").await;
+        let proxy = text_server("proxy").await;
+        let dev = text_server("dev").await;
+        let service = PreviewProxyService::new();
+        let backend_addr = SocketAddr::from(([127, 0, 0, 1], backend));
+        for (port, status, text) in [
+            (
+                backend,
+                StatusCode::FORBIDDEN,
+                "Preview cannot target this app",
+            ),
+            (
+                proxy,
+                StatusCode::FORBIDDEN,
+                "Preview cannot target this app",
+            ),
+            (dev, StatusCode::OK, "dev"),
+        ] {
+            let request = Request::builder()
+                .uri("/api/workspaces/files/download?path=.env")
+                .header(header::HOST, format!("{port}.localhost:{proxy}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = proxy_subdomain_request(&service, backend_addr, proxy, request).await;
+            assert_eq!(response.status(), status, "{port}");
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap(),
+                text,
+                "{port}"
+            );
+        }
+    }
 
     #[test]
     fn collect_response_headers_preserves_multiple_set_cookie_values() {
