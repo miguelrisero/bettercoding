@@ -599,7 +599,10 @@ async fn repark_prompt(pool: &sqlx::SqlitePool, wid: Uuid, prompt: &str) -> Repa
 /// also waits: the wake-up is the user's explicit prompt and there is no
 /// second parking slot to hold it while the existing prompt delivers.
 fn wakeup_stays_pending(outcome: &ReparkOutcome) -> bool {
-    matches!(outcome, ReparkOutcome::Failed | ReparkOutcome::AlreadyParked)
+    matches!(
+        outcome,
+        ReparkOutcome::Failed | ReparkOutcome::AlreadyParked
+    )
 }
 
 /// Scan each enabled workspace's pane and schedule a wake-up on a fresh limit.
