@@ -6071,7 +6071,7 @@ mod tests {
                 let mut child = Command::new("/bin/sh")
                     .args([
                         "-ec",
-                        "printf 'claude\\n' > /proc/self/comm; read -r gate; exec /bin/sleep 60",
+                        "printf claude > /proc/self/comm; read -r gate; exec /bin/sleep 60",
                         "fixture-launcher",
                         "--resume",
                         NATIVE_ID,
