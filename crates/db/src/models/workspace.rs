@@ -11,6 +11,7 @@ const WORKSPACE_NAME_MAX_LEN: usize = 60;
 
 use super::{
     execution_process::ExecutorActionField,
+    loop_automation::retry_gate,
     session::Session,
     workspace_repo::{RepoWithTargetBranch, WorkspaceRepo},
 };
@@ -469,6 +470,8 @@ impl Workspace {
         workspace_id: Uuid,
         archived: bool,
     ) -> Result<(), sqlx::Error> {
+        // Archiving stops automatic retries, so it waits for an in-flight send.
+        let _gate = retry_gate().await;
         sqlx::query!(
             r#"UPDATE workspaces SET
                 archived = $1,
@@ -496,6 +499,11 @@ impl Workspace {
         pinned: Option<bool>,
         name: Option<&str>,
     ) -> Result<(), sqlx::Error> {
+        // Archiving stops automatic retries, so it waits for an in-flight send.
+        let _gate = match archived {
+            Some(_) => Some(retry_gate().await),
+            None => None,
+        };
         // Convert empty string to None for name field (to store as NULL)
         let name_value = name.filter(|s| !s.is_empty());
         let name_provided = name.is_some();

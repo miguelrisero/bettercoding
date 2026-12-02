@@ -7,11 +7,21 @@
 //!   created by the supervisor on detecting a limit banner, or by the user
 //!   ("ping at 05:00 UTC").
 
+use std::sync::LazyLock;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 use ts_rs::TS;
 use uuid::Uuid;
+
+/// Serializes the writes that stop automatic retries (OFF, archive) with the
+/// supervisor's last eligibility check and the send or insert after it, so
+/// neither write can land between that check and its action.
+pub async fn retry_gate() -> futures::lock::MutexGuard<'static, ()> {
+    static GATE: LazyLock<futures::lock::Mutex<()>> = LazyLock::new(Default::default);
+    GATE.lock().await
+}
 
 /// Why a wake-up was scheduled. Stored as a snake_case string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -109,6 +119,7 @@ impl LoopAutomation {
     /// Create or replace a workspace's policy. Editing the settings re-arms the
     /// loop (attempts_used reset to 0). `enabled: None` keeps the stored switch
     /// (ON for a new row), so a settings save never overwrites the toggle.
+    /// `Some(false)` also drops every pending wake-up.
     pub async fn upsert(
         pool: &SqlitePool,
         workspace_id: Uuid,
@@ -117,6 +128,7 @@ impl LoopAutomation {
         continuation_prompt: &str,
         max_attempts: i64,
     ) -> Result<Self, sqlx::Error> {
+        let _gate = retry_gate().await;
         let enabled_i = enabled.map(i64::from);
         sqlx::query!(
             r#"INSERT INTO loop_automations
@@ -138,6 +150,9 @@ impl LoopAutomation {
         )
         .execute(pool)
         .await?;
+        if enabled == Some(false) {
+            ScheduledWakeup::delete_pending_for_workspace(pool, workspace_id).await?;
+        }
 
         // A workspace deleted since the write has no policy to return.
         Self::get(pool, workspace_id)
@@ -372,14 +387,17 @@ impl ScheduledWakeup {
             .collect())
     }
 
-    pub async fn mark_fired(pool: &SqlitePool, id: Uuid) -> Result<(), sqlx::Error> {
-        sqlx::query!(
-            r#"UPDATE scheduled_wakeups SET fired_at = datetime('now', 'subsec') WHERE id = $1"#,
+    /// Mark a pending wake-up fired. `false` when it was already fired or
+    /// deleted, so a caller that sends only after `true` sends at most once.
+    pub async fn mark_fired(pool: &SqlitePool, id: Uuid) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query!(
+            r#"UPDATE scheduled_wakeups SET fired_at = datetime('now', 'subsec')
+               WHERE id = $1 AND fired_at IS NULL"#,
             id
         )
         .execute(pool)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn delete(pool: &SqlitePool, id: Uuid) -> Result<(), sqlx::Error> {

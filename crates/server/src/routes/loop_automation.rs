@@ -118,11 +118,6 @@ async fn apply_upsert(
     )
     .await?;
 
-    // Disabling the loop clears any pending auto-retries so a stale wake-up
-    // doesn't poke the agent after the user turned it off.
-    if payload.enabled == Some(false) {
-        ScheduledWakeup::delete_pending_for_workspace(pool, workspace_id).await?;
-    }
     Ok(())
 }
 
