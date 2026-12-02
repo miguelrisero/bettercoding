@@ -1,4 +1,39 @@
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
+use tokio_tungstenite::tungstenite::{
+    self, client::IntoClientRequest, handshake::client::Request as ClientRequest,
+};
+
+/// Relay tunnel marker (`relay_client::RELAY_HEADER`).
+const RELAY_TUNNEL_HEADER: &str = "x-vk-relayed";
+/// WebRTC host relay marker (`relay_webrtc::WEBRTC_RELAY_HEADER`).
+pub const WEBRTC_RELAY_HEADER: &str = "x-vk-webrtc-relayed";
+
+/// True when the inbound request carries either relay marker. Every upstream
+/// request the proxy makes for it then carries `x-vk-webrtc-relayed: 1`, so a
+/// hop into a BetterCoding backend keeps the relay refusals. A local caller's
+/// own marker counts too; a marker only adds refusals.
+pub fn is_relayed(headers: &HeaderMap) -> bool {
+    headers.contains_key(RELAY_TUNNEL_HEADER) || headers.contains_key(WEBRTC_RELAY_HEADER)
+}
+
+/// An upstream WebSocket URL whose handshake carries the WebRTC relay marker
+/// when the inbound request was relayed (see [`is_relayed`]).
+pub struct UpstreamWsUrl {
+    pub url: String,
+    pub relayed: bool,
+}
+
+impl IntoClientRequest for UpstreamWsUrl {
+    fn into_client_request(self) -> tungstenite::Result<ClientRequest> {
+        let mut request = self.url.into_client_request()?;
+        if self.relayed {
+            request
+                .headers_mut()
+                .insert(WEBRTC_RELAY_HEADER, HeaderValue::from_static("1"));
+        }
+        Ok(request)
+    }
+}
 
 pub(crate) const SKIP_REQUEST_HEADERS: &[&str] = &[
     "host",
@@ -17,8 +52,10 @@ pub(crate) const SKIP_REQUEST_HEADERS: &[&str] = &[
     // Relay signing headers must not leak into preview dev servers. When a VK
     // instance is the preview target, forwarding these causes it to treat the
     // request as a relay request and reject it (the preview's signing service
-    // has no knowledge of the session).
-    "x-vk-relayed",
+    // has no knowledge of the session). A relayed request carries the proxy's
+    // own `x-vk-webrtc-relayed: 1` (see `is_relayed`).
+    RELAY_TUNNEL_HEADER,
+    WEBRTC_RELAY_HEADER,
     "x-vk-sig-session",
     "x-vk-sig-ts",
     "x-vk-sig-nonce",

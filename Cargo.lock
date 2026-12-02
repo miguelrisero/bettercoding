@@ -6684,10 +6684,12 @@ name = "preview-proxy"
 version = "0.1.44"
 dependencies = [
  "axum",
+ "futures-util",
  "http",
  "reqwest 0.13.2",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tracing",
  "utils",
  "uuid",
