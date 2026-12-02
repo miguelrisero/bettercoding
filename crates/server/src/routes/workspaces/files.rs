@@ -348,6 +348,7 @@ fn request_host(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
+/// Serve `relative` under the canonical worktree root `base`.
 async fn serve_preview(
     base: &Path,
     relative: &str,
@@ -363,9 +364,9 @@ async fn serve_preview(
     if meta.len() == 0 {
         request.headers_mut().remove(header::RANGE);
     }
-    // A refused name in the requested path or its target never runs as script
-    // or markup; any refusing-resolver error previews as text.
-    let (content_type, class) = if file_policy::resolve_existing_path(base, relative).is_err() {
+    // A refused name in the requested path or the served path never runs as
+    // script or markup: it previews as text.
+    let (content_type, class) = if file_policy::is_refused_target(base, relative, &path) {
         (
             "text/plain; charset=utf-8",
             file_policy::PreviewClass::Inline,
@@ -421,9 +422,9 @@ pub async fn preview_file(
     RoutePath((_id, path)): RoutePath<(Uuid, String)>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let (base, _, filesystem_lock) = canonical_workspace(&deployment, &workspace).await?;
+    let (_, canonical_base, filesystem_lock) = canonical_workspace(&deployment, &workspace).await?;
     let _read_guard = filesystem_lock.read_owned().await;
-    serve_preview(&base, &path, workspace.id, request, relayed).await
+    serve_preview(&canonical_base, &path, workspace.id, request, relayed).await
 }
 
 // --- GET /input-image/{*path} ---
@@ -1111,6 +1112,7 @@ mod tests {
     const GITIGNORE_CONTENTS: &str = "*\n";
 
     fn preview_app(base: PathBuf) -> Router {
+        let base = fs::canonicalize(base).unwrap();
         let files = Router::new().route(
             "/preview/{*path}",
             get(

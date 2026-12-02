@@ -167,6 +167,17 @@ fn resolve_contained(base: &Path, rel: &str, refused: Refusal) -> Result<PathBuf
     Ok(canonical)
 }
 
+/// True when the requested `rel` or the `served` path a resolver returned has
+/// a refused component (see [`is_refused`]). `served` counts from
+/// `canonical_base`; a path outside it counts as refused. This classifies one
+/// resolution and does no filesystem lookup.
+pub fn is_refused_target(canonical_base: &Path, rel: &str, served: &Path) -> bool {
+    refuse_segments(is_refused, Path::new(rel)).is_err()
+        || served
+            .strip_prefix(canonical_base)
+            .map_or(true, |inside| refuse_segments(is_refused, inside).is_err())
+}
+
 /// Resolve `rel` under `base` and require it to be an existing directory.
 /// Used to validate an upload target directory.
 pub fn resolve_existing_dir(base: &Path, rel: &str) -> Result<PathBuf, ApiError> {
@@ -371,6 +382,25 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn refused_target_classifies_the_served_path() {
+        let base = Path::new("/w");
+        for (rel, served, refused) in [
+            ("docs/x.js", "/w/.env", true),
+            ("docs/x.js", "/w/node_modules/x.js", true),
+            ("secrets.js", "/w/secrets.js", true),
+            ("docs/x.js", "/elsewhere/x.js", true),
+            ("readme.js", "/w/readme.js", false),
+            ("docs/x.js", "/w/docs/readme.js", false),
+        ] {
+            assert_eq!(
+                is_refused_target(base, rel, Path::new(served)),
+                refused,
+                "{rel} -> {served}"
+            );
+        }
+    }
 
     #[test]
     fn preview_formats_follow_extension_and_dot_names() {
