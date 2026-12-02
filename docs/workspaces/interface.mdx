@@ -188,6 +188,7 @@ Built-in browser for testing your application:
 - **Dev server tabs**: Multiple dev servers supported
 - **Device modes**: Desktop, mobile, custom viewport
 - **Process logs**: View dev server output
+- **App ports refused**: The preview refuses the ports of the BetterCoding server and its preview proxy with HTTP 403 (Forbidden)
 
 Toggle between views using the navbar buttons or the [command bar](/workspaces/command-bar).
 
@@ -252,7 +253,16 @@ The Files section is available only in a local deployment. It is hidden when you
 
 The expandable Files section lists every file and folder in the workspace. This includes dot files such as `.env` and `.gitignore`, gitignored files, and the `.git` and `node_modules` folders. Select a folder to open it, and use the breadcrumbs to return to a parent folder.
 
-Requests through a paired host keep the refusals: they do not list dot files, and they get HTTP 403 (Forbidden) for secret-named files and the `.git` and `node_modules` folders. Uploads refuse secret file names, and they refuse the `.git` and `node_modules` folders as targets.
+Each folder list shows at most 2,000 entries. A larger folder shows "Showing first 2000 (truncated)". The list skips names that are not valid UTF-8.
+
+**Download folder as .zip** saves the open folder and every folder below it. The zip skips each folder named `.git` or `node_modules` at every depth below the selected folder, names that are not valid UTF-8, and symbolic links. The download fails when the folder has more than 10,000 files, more than 2 GiB of uncompressed data, or takes more than 120 seconds to pack.
+
+Requests through a paired host keep the refusals:
+
+- Folder lists and zips skip dot files and dot folders, except the `.bettercoding-uploads` folder. They also skip secret-named files and the `.git` and `node_modules` folders.
+- Requests for secret-named files and paths in the `.git` and `node_modules` folders get HTTP 403 (Forbidden).
+
+Uploads refuse secret file names, and they refuse the `.git` and `node_modules` folders as targets.
 
 On a phone, open the **Files** tab to see the same list. File rows are at least 44 pixels tall on touch screens, so they are easy to tap.
 
@@ -266,6 +276,8 @@ Select a file to open it in a full-screen viewer. The viewer shows each type of 
 | Images | The image, scaled down to fit the width of the viewer |
 | PDF, video and audio | The browser's built-in viewer or player |
 | Fonts and all other types | "No preview for this file type." and a **Download** button |
+
+The viewer shows a secret-named file, a file in the `.git` or `node_modules` folders, or a link to one of these files as plain text, whatever its extension. Its scripts never run. Markdown files keep their formatting.
 
 For text and Markdown files, the viewer shows the first 1 MB. A larger file shows "Showing the first 1 MB." and a **Download** button for the full file. If the file cannot be read, the viewer shows the error message from the server.
 
