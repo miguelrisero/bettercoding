@@ -19,6 +19,7 @@ use reqwest::Client;
 use uuid::Uuid;
 use ws_bridge::{UpstreamWsConnectError, WsBridgeError, bridge_axum_ws, connect_upstream_ws};
 
+pub use crate::proxy_common::{UpstreamWsUrl, WEBRTC_RELAY_HEADER, is_relayed};
 use crate::proxy_common::{
     build_local_upstream_url, extract_ws_protocols, normalized_proxy_path,
     should_forward_request_header,
@@ -427,6 +428,7 @@ async fn proxy_impl(
     // Sec-WebSocket-Protocol: vite-hmr before accepting the upgrade.
     let query_string = parts.uri.query().map(|q| q.to_string());
     let ws_protocols: Option<String> = extract_ws_protocols(&parts.headers);
+    let relayed = is_relayed(&parts.headers);
 
     if let Ok(ws) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         tracing::debug!(
@@ -452,6 +454,7 @@ async fn proxy_impl(
                     path_str,
                     query_string,
                     ws_protocols,
+                    relayed,
                 )
                 .await
                 {
@@ -517,6 +520,9 @@ async fn http_proxy_handler(
         {
             req_builder = req_builder.header(name.as_str(), v);
         }
+    }
+    if is_relayed(&headers) {
+        req_builder = req_builder.header(WEBRTC_RELAY_HEADER, "1");
     }
 
     if let Some(host) = headers.get(header::HOST)
@@ -741,6 +747,7 @@ async fn handle_ws_proxy(
     path: String,
     query_string: Option<String>,
     ws_protocols: Option<String>,
+    relayed: bool,
 ) -> Result<(), PreviewWsBridgeError> {
     let normalized_path = normalized_proxy_path(&path);
     let query = query_string.as_deref().unwrap_or_default();
@@ -758,6 +765,10 @@ async fn handle_ws_proxy(
     };
     tracing::debug!("Connecting to dev server WebSocket: {}", ws_url);
 
+    let ws_url = UpstreamWsUrl {
+        url: ws_url,
+        relayed,
+    };
     let (dev_server_ws, _selected_protocol) =
         connect_upstream_ws(ws_url, ws_protocols.as_deref()).await?;
     tracing::debug!("Connected to dev server WebSocket");
@@ -845,20 +856,150 @@ fn detect_rsc_redirect_in_body(body: &[u8]) -> Option<RscRedirectInfo> {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::header::{
-        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, LOCATION, SET_COOKIE,
+    use axum::{
+        extract::ws::{Message, rejection::WebSocketUpgradeRejection},
+        http::header::{
+            CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, LOCATION, SET_COOKIE,
+        },
     };
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use uuid::Uuid;
 
     use super::*;
 
-    /// Serve `text` on a new loopback port.
-    async fn text_server(text: &'static str) -> u16 {
+    /// Serve `app` on a new loopback port.
+    async fn serve(app: axum::Router) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let app = axum::Router::new().fallback(move || async move { text });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         port
+    }
+
+    /// Serve `text` on a new loopback port.
+    async fn text_server(text: &'static str) -> u16 {
+        serve(axum::Router::new().fallback(move || async move { text })).await
+    }
+
+    /// Answer every HTTP request and WebSocket with the WebRTC relay marker
+    /// value it arrived with, or `none`.
+    async fn marker_server() -> u16 {
+        serve(axum::Router::new().fallback(
+            |headers: HeaderMap, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
+                let marker = headers
+                    .get(WEBRTC_RELAY_HEADER)
+                    .map_or("none", |value| value.to_str().unwrap())
+                    .to_string();
+                match ws {
+                    Ok(ws) => ws
+                        .on_upgrade(|mut socket| async move {
+                            let _ = socket.send(Message::Text(marker.into())).await;
+                        })
+                        .into_response(),
+                    Err(_) => marker.into_response(),
+                }
+            },
+        ))
+        .await
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// Open a WebSocket through the proxy on `port` and return its first text
+    /// message.
+    async fn first_ws_message(
+        port: u16,
+        host: Option<String>,
+        marker: Option<(&'static str, &'static str)>,
+    ) -> String {
+        let mut request = format!("ws://127.0.0.1:{port}/hmr")
+            .into_client_request()
+            .unwrap();
+        if let Some(host) = host {
+            request
+                .headers_mut()
+                .insert(header::HOST, host.parse().unwrap());
+        }
+        if let Some((name, value)) = marker {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let message = socket.next().await.unwrap().unwrap();
+        message.into_text().unwrap().as_str().to_owned()
+    }
+
+    #[tokio::test]
+    async fn relayed_requests_carry_the_marker_upstream() {
+        let dev = marker_server().await;
+        let service = PreviewProxyService::new();
+        let api_service = service.clone();
+        let api_proxy =
+            serve(
+                axum::Router::new().fallback(
+                    move |ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+                          request: Request| {
+                        let service = api_service.clone();
+                        async move {
+                            api::proxy_api_request(&service, dev, "hmr".into(), ws, request).await
+                        }
+                    },
+                ),
+            )
+            .await;
+        // Neither port is `dev`, so the own-listener check passes.
+        let backend_addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let subdomain_service = service.clone();
+        let subdomain_proxy = serve(axum::Router::new().fallback(move |request: Request| {
+            let service = subdomain_service.clone();
+            async move { proxy_subdomain_request(&service, backend_addr, 2, request).await }
+        }))
+        .await;
+        let dev_host = format!("{dev}.localhost");
+
+        for (marker, expected) in [
+            (Some(("x-vk-relayed", "1")), "1"),
+            (Some((WEBRTC_RELAY_HEADER, "spoofed")), "1"),
+            (None, "none"),
+        ] {
+            let request = |host: &str| {
+                let mut request = Request::builder().uri("/hmr").header(header::HOST, host);
+                if let Some((name, value)) = marker {
+                    request = request.header(name, value);
+                }
+                request.body(Body::empty()).unwrap()
+            };
+            let (mut parts, body) = request("localhost").into_parts();
+            let not_ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
+                .await
+                .unwrap_err();
+            let response = api::proxy_api_request(
+                &service,
+                dev,
+                "hmr".into(),
+                Err(not_ws),
+                Request::from_parts(parts, body),
+            )
+            .await;
+            assert_eq!(body_text(response).await, expected, "api {marker:?}");
+            let response =
+                proxy_subdomain_request(&service, backend_addr, 2, request(&dev_host)).await;
+            assert_eq!(body_text(response).await, expected, "subdomain {marker:?}");
+            assert_eq!(
+                first_ws_message(api_proxy, None, marker).await,
+                expected,
+                "api ws {marker:?}"
+            );
+            assert_eq!(
+                first_ws_message(subdomain_proxy, Some(dev_host.clone()), marker).await,
+                expected,
+                "subdomain ws {marker:?}"
+            );
+        }
     }
 
     #[tokio::test]

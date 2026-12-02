@@ -6,7 +6,7 @@ use axum::{
     routing::any,
 };
 use deployment::Deployment;
-use preview_proxy::PreviewProxyService;
+use preview_proxy::{PreviewProxyService, UpstreamWsUrl};
 use ws_bridge::{bridge_axum_ws, connect_upstream_ws};
 
 use crate::{DeploymentImpl, middleware::signed_ws::SignedWsUpgrade};
@@ -100,12 +100,15 @@ async fn forward_preview_ws(
 ) -> Response {
     let query = request.uri().query().unwrap_or_default();
     let normalized = tail.trim_start_matches('/');
-    let ws_url = if normalized.is_empty() {
-        format!("ws://localhost:{target_port}/?{query}")
-    } else if query.is_empty() {
-        format!("ws://localhost:{target_port}/{normalized}")
-    } else {
-        format!("ws://localhost:{target_port}/{normalized}?{query}")
+    let ws_url = UpstreamWsUrl {
+        url: if normalized.is_empty() {
+            format!("ws://localhost:{target_port}/?{query}")
+        } else if query.is_empty() {
+            format!("ws://localhost:{target_port}/{normalized}")
+        } else {
+            format!("ws://localhost:{target_port}/{normalized}?{query}")
+        },
+        relayed: preview_proxy::is_relayed(request.headers()),
     };
 
     let protocols = request
