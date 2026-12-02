@@ -3,7 +3,6 @@ import { useTranslation } from 'react-i18next';
 import { PrimaryButton } from '@bettercoding/ui/components/PrimaryButton';
 import { CommentCard } from '@bettercoding/ui/components/CommentCard';
 import WYSIWYGEditor from '@/shared/components/WYSIWYGEditor';
-import { useIsMobile } from '@/shared/hooks/useIsMobile';
 import { useReview, type ReviewDraft } from '@/shared/hooks/useReview';
 
 interface CommentWidgetLineProps {
@@ -20,8 +19,6 @@ export const CommentWidgetLine = memo(function CommentWidgetLine({
   onCancel,
 }: CommentWidgetLineProps) {
   const { t } = useTranslation('common');
-  // Phones: a self-focused editor hides the tab bar with no keyboard open.
-  const isMobile = useIsMobile();
   const { setDraft, addComment } = useReview();
   const [value, setValue] = useState(draft.text);
 
@@ -68,7 +65,7 @@ export const CommentWidgetLine = memo(function CommentWidgetLine({
         placeholder={t('comments.addPlaceholder')}
         className="w-full text-normal min-h-[60px]"
         onCmdEnter={handleSave}
-        autoFocus={!isMobile}
+        autoFocus
       />
     </CommentCard>
   );
