@@ -6061,7 +6061,10 @@ mod tests {
                     // The unreaped direct child reserves the group ID during cleanup.
                     let result = unsafe { libc::kill(-(pid as i32), signal) };
                     if result != 0 {
-                        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                        assert_eq!(
+                            std::io::Error::last_os_error().raw_os_error(),
+                            Some(libc::ESRCH)
+                        );
                     }
                 };
                 signal_group(libc::SIGTERM);
@@ -6289,7 +6292,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_preserves_normal_exit_after_confirmation_deadline() {
-        use std::{cell::RefCell, io::Write, process::{Command, Stdio}};
+        use std::{
+            cell::RefCell,
+            io::Write,
+            process::{Command, Stdio},
+        };
 
         if run_supervisor_fixture(
             "pty::tests::supervisor_preserves_normal_exit_after_confirmation_deadline",
