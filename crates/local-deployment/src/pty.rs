@@ -1674,15 +1674,20 @@ fn supervise_claude_child(
         }
         let mut live_native = false;
         let mut live_mismatch = false;
+        let mut live_unknown = false;
         // Exited natives that another parent must still collect. Their pidfds stay readable.
         let mut uncollected = HashSet::new();
         let mut wait_error = None;
+        let now = Instant::now();
         native.retain(|pid, fd| {
-            let matches = is_native_claude(*pid, native_id);
+            let identity = read_resume_identity(*pid, native_id);
             // Reject a /proc result if the pinned process exited during the read.
             if !pidfd_exited(fd) {
-                live_native |= matches;
-                live_mismatch |= !matches;
+                match identity {
+                    ResumeIdentity::Claude => live_native = true,
+                    ResumeIdentity::NotClaude => live_mismatch = true,
+                    ResumeIdentity::Unknown => live_unknown = true,
+                }
                 return true;
             }
             if *pid == launcher_pid {
@@ -1741,18 +1746,22 @@ fn supervise_claude_child(
         {
             return Ok(native_status.unwrap_or(status));
         }
-        let now = Instant::now();
-        // Linux can clear argv before the pidfd reports exit. Early wakes must not shorten the wait.
-        if live_mismatch && !live_native {
+        // Linux can clear argv before the pidfd reports exit. Unknown is not evidence of a change.
+        let mismatch = live_mismatch && !live_native;
+        if mismatch {
             mismatch_since.get_or_insert(now);
-        } else {
+        } else if live_native || !live_unknown {
             mismatch_since = None;
         }
         if confirmed
             && launcher_status.is_none()
+            && mismatch
             && now >= confirmation_deadline
             && mismatch_since.is_some_and(|since| now - since >= CONFIRMED_POLL_INTERVAL)
         {
+            if child.try_wait()?.is_some() {
+                continue;
+            }
             return Err(ClaudeIdentityLost.into());
         }
         // A signal during ppoll interrupts it. A signal just before ppoll waits at most one tick.
@@ -1908,16 +1917,50 @@ fn direct_children(pid: u32) -> impl Iterator<Item = u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn is_native_claude(pid: u32, native_id: &str) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
+#[derive(Debug, PartialEq, Eq)]
+enum ResumeIdentity {
+    Claude,
+    NotClaude,
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+fn classify_resume_identity(comm: &str, argv: &[String], native_id: &str) -> ResumeIdentity {
+    if argv.is_empty() {
+        ResumeIdentity::Unknown
+    } else if comm == "claude"
+        && matches!(argv, [.., flag, id] if flag == "--resume" && id == native_id)
+    {
+        ResumeIdentity::Claude
+    } else {
+        ResumeIdentity::NotClaude
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resume_comm(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(&stat).map(|(_, comm)| comm)
+}
+
+#[cfg(target_os = "linux")]
+fn read_resume_identity(pid: u32, native_id: &str) -> ResumeIdentity {
+    let Some(comm) = resume_comm(pid) else {
+        return ResumeIdentity::Unknown;
     };
-    parse_proc_stat(&stat).is_some_and(|(_, comm)| comm == "claude")
-        && process_argv(pid).is_some_and(|argv| {
-            argv.windows(2)
-                .last()
-                .is_some_and(|pair| pair == ["--resume", native_id])
-        })
+    process_argv(pid).map_or(ResumeIdentity::Unknown, |argv| {
+        classify_resume_identity(&comm, &argv, native_id)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_native_claude(pid: u32, native_id: &str) -> bool {
+    resume_comm(pid).is_some_and(|comm| {
+        comm == "claude"
+            && process_argv(pid).is_some_and(|argv| {
+                classify_resume_identity(&comm, &argv, native_id) == ResumeIdentity::Claude
+            })
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -6026,21 +6069,27 @@ mod tests {
             .spawn()
             .unwrap();
         let pinned = executable.runs_in(child.id());
-        let proc_exe = format!("/proc/{}/exe", child.id());
-        let identity = |info: std::fs::Metadata| (info.dev(), info.ino());
-        let proc_identity = std::fs::metadata(&proc_exe).map(identity);
-        let proc_target = std::fs::read_link(&proc_exe);
-        let pinned_identity = executable.image.metadata().map(identity);
-        let launch_target = std::fs::read_link(&launch);
-        let child_status = child.try_wait();
-        child.kill().unwrap();
-        child.wait().unwrap();
+        let details = (!pinned).then(|| {
+            let proc_exe = format!("/proc/{}/exe", child.id());
+            let identity = |info: std::fs::Metadata| (info.dev(), info.ino());
+            let proc_identity = std::fs::metadata(&proc_exe).map(identity);
+            let proc_target = std::fs::read_link(&proc_exe);
+            let pinned_identity = executable.image.metadata().map(identity);
+            let launch_target = std::fs::read_link(&launch);
+            format!(
+                "{proc_exe}: {proc_identity:?} -> {proc_target:?}; \
+                 pinned dev/inode: {pinned_identity:?}; launch: {launch:?} -> {launch_target:?}"
+            )
+        });
+        let kill = child.kill();
+        let status = child.wait();
         assert!(
             pinned,
-            "the descriptor path must run the pinned build; child: {child_status:?}; \
-             {proc_exe}: {proc_identity:?} -> {proc_target:?}; \
-             pinned dev/inode: {pinned_identity:?}; launch: {launch:?} -> {launch_target:?}"
+            "the descriptor path must run the pinned build; wait: {status:?}; kill: {kill:?}; {}",
+            details.as_deref().unwrap_or_default()
         );
+        kill.unwrap();
+        status.unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(executable.launch_path(), launch);
     }
@@ -6381,6 +6430,42 @@ mod tests {
         let (permanent, calls) = failing(libc::EINVAL);
         assert_eq!(permanent.unwrap_err().raw_os_error(), Some(libc::EINVAL));
         assert_eq!(calls, 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resume_identity_requires_readable_nonempty_argv() {
+        if run_supervisor_fixture("pty::tests::resume_identity_requires_readable_nonempty_argv") {
+            return;
+        }
+        let mut fixture = std::process::Command::new("/bin/sh")
+            .args(["-c", "read -r gate || :"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let identity = read_resume_identity(fixture.id(), "fixture");
+        drop(fixture.stdin.take());
+        assert!(fixture.wait().unwrap().success());
+        assert_eq!(identity, ResumeIdentity::NotClaude);
+
+        let shell_args = ["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()];
+        let resume_args = ["claude".to_owned(), "--resume".to_owned(), "fixture".to_owned()];
+        assert_eq!(
+            classify_resume_identity("sh", &resume_args, "fixture"),
+            ResumeIdentity::NotClaude
+        );
+        assert_eq!(
+            classify_resume_identity("claude", &shell_args, "fixture"),
+            ResumeIdentity::NotClaude
+        );
+        assert_eq!(
+            classify_resume_identity("claude", &[], "fixture"),
+            ResumeIdentity::Unknown
+        );
+        assert_eq!(
+            classify_resume_identity("claude", &resume_args, "fixture"),
+            ResumeIdentity::Claude
+        );
     }
 
     #[test]
