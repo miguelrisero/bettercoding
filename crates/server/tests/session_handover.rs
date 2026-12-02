@@ -525,8 +525,8 @@ exec /usr/bin/tmux "$@"
         let payload = json!({ "workspace_id": workspace.id, "expected_binding_id": binding.id, "successor_session_id": sessions[1].id,
             "fallback_session_id": native, "initial_prompt": "/goal Read context.txt", "request_id": scenario, "confirm_deadline_secs": 900 });
         if scenario == "expired_successor_fence" {
-            // The successor stays out of the pane's Claude list until the test lets it exit.
-            let stall = "#!/bin/sh\ncase \" $* \" in *\" --session-id \"*) : > \"$PWD/successor-stalled\"; exec /bin/sh -c 'while [ ! -f successor-exit ]; do /bin/sleep 0.05; done; exit 23';; esac\n";
+            // The successor execs first, so the poll never sees a `claude --session-id` process.
+            let stall = "#!/bin/sh\ncase \" $* \" in *\" --session-id \"*) exec /bin/sh -c ': > successor-stalled; while [ ! -f successor-exit ]; do /bin/sleep 0.05; done; exit 23';; esac\n";
             fs::write(
                 &fake,
                 [stall.as_bytes(), &original_fake[b"#!/bin/sh\n".len()..]].concat(),
@@ -555,6 +555,13 @@ exec /usr/bin/tmux "$@"
             fs::write(cwd.join("successor-exit"), "").unwrap();
             let (status, response) = handover.await.unwrap();
             assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(response["data"]["phase"], "starting", "{response}");
+            assert!(
+                response["data"]["failure"]
+                    .as_str()
+                    .is_some_and(|failure| failure.starts_with("Successor launch failed:")),
+                "{response}"
+            );
             let operation_id =
                 Uuid::parse_str(response["data"]["operation_id"].as_str().unwrap()).unwrap();
             wait_for(cwd.join("agent-pid")).await;
