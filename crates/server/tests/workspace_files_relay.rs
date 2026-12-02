@@ -34,6 +34,37 @@ async fn get(app: &Router, uri: &str, relayed: bool) -> (StatusCode, Bytes) {
     )
 }
 
+/// The names a `list` of `dir` returns, or `None` for a 403.
+async fn listed(app: &Router, prefix: &str, dir: &str, relayed: bool) -> Option<Vec<String>> {
+    let (status, body) = get(app, &format!("{prefix}/list?path={dir}"), relayed).await;
+    if status == StatusCode::FORBIDDEN {
+        return None;
+    }
+    assert_eq!(status, StatusCode::OK, "{dir} relayed={relayed}");
+    let listing: Value = serde_json::from_slice(&body).unwrap();
+    Some(
+        listing["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_owned())
+            .collect(),
+    )
+}
+
+/// The sorted entry names of a `download-zip` of `dir`, or `None` for a 403.
+async fn zipped(app: &Router, prefix: &str, dir: &str, relayed: bool) -> Option<Vec<String>> {
+    let (status, body) = get(app, &format!("{prefix}/download-zip?path={dir}"), relayed).await;
+    if status == StatusCode::FORBIDDEN {
+        return None;
+    }
+    assert_eq!(status, StatusCode::OK, "{dir} relayed={relayed}");
+    let archive = zip::ZipArchive::new(Cursor::new(body)).unwrap();
+    let mut names: Vec<_> = archive.file_names().map(str::to_owned).collect();
+    names.sort();
+    Some(names)
+}
+
 /// Removes the workspace short temporary directory when the test ends, also
 /// after a failed assertion. The cleanup helper supports only Linux.
 struct ShortTmpCleanup(Uuid);
@@ -181,6 +212,94 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
         zipped.sort();
         assert_eq!(zipped, visible, "relayed={relayed}");
     }
+
+    // Credential files that only relayed requests refuse; local reads open them.
+    let credential_files = [
+        ".kube/config",
+        ".docker/config.json",
+        ".config/gh/hosts.yml",
+        ".ssh/config",
+        ".dev.vars",
+        "prod.tfvars",
+        ".aws/credentials",
+        ".config/gcloud/configurations/config_default",
+        ".terraformrc",
+        "vault.kdbx",
+        ".gnupg/pubring.kbx",
+        ".azure/msal_token_cache.json",
+        "terraform.rc",
+        ".vault-token",
+        ".my.cnf",
+        ".s3cfg",
+        ".boto",
+        ".dockercfg",
+        "rclone.conf",
+        "kubeconfig.yaml",
+        "terraform.tfstate",
+        ".config/hub",
+    ];
+    let remote = base.join("remote");
+    for path in credential_files
+        .iter()
+        .chain(&["notes.md", ".config/gh/config.yml"])
+    {
+        let file = remote.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "dummy").unwrap();
+    }
+    for path in credential_files {
+        let (dir, name) = path
+            .rsplit_once('/')
+            .map_or(("remote".to_owned(), path), |(dir, name)| {
+                (format!("remote/{dir}"), name)
+            });
+        for uri in [
+            format!("{prefix}/preview/remote/{path}"),
+            format!("{prefix}/download?path=remote/{path}"),
+        ] {
+            assert_eq!(
+                get(&app, &uri, true).await.0,
+                StatusCode::FORBIDDEN,
+                "{uri}"
+            );
+            let (status, body) = get(&app, &uri, false).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(body, "dummy", "{uri}");
+        }
+        for names in [
+            listed(&app, &prefix, &dir, true).await,
+            zipped(&app, &prefix, &dir, true).await,
+        ] {
+            assert!(
+                names.is_none_or(|names| !names.iter().any(|entry| entry == name)),
+                "relayed {path}"
+            );
+        }
+        for names in [
+            listed(&app, &prefix, &dir, false).await,
+            zipped(&app, &prefix, &dir, false).await,
+        ] {
+            assert!(
+                names.unwrap().iter().any(|entry| entry == name),
+                "local {path}"
+            );
+        }
+    }
+    // The relay still serves the other names.
+    assert_eq!(
+        zipped(&app, &prefix, "remote", true).await.unwrap(),
+        ["notes.md"]
+    );
+    assert_eq!(
+        listed(&app, &prefix, "remote/.config/gh", true)
+            .await
+            .unwrap(),
+        ["config.yml"]
+    );
+    assert_eq!(
+        zipped(&app, &prefix, "remote", false).await.unwrap().len(),
+        credential_files.len() + 2
+    );
 
     shutdown.cancel();
 }
