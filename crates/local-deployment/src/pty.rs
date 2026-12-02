@@ -1678,7 +1678,7 @@ fn supervise_claude_child(
         // Exited natives that another parent must still collect. Their pidfds stay readable.
         let mut uncollected = HashSet::new();
         let mut wait_error = None;
-        let now = Instant::now();
+        let scan_start = Instant::now();
         native.retain(|pid, fd| {
             let identity = read_resume_identity(*pid, native_id);
             // Reject a /proc result if the pinned process exited during the read.
@@ -1720,6 +1720,13 @@ fn supervise_claude_child(
                 }
             }
         });
+        // Measure persistence from the end of one scan to the start of a later scan.
+        let mismatch = live_mismatch && !live_native;
+        if mismatch {
+            mismatch_since.get_or_insert_with(Instant::now);
+        } else if live_native || !live_unknown {
+            mismatch_since = None;
+        }
         // A permanent wait error would keep the lock forever. End supervision and reap instead.
         if let Some(error) = wait_error {
             return Err(error).context("could not collect native Claude");
@@ -1746,18 +1753,13 @@ fn supervise_claude_child(
         {
             return Ok(native_status.unwrap_or(status));
         }
-        // Linux can clear argv before the pidfd reports exit. Unknown is not evidence of a change.
-        let mismatch = live_mismatch && !live_native;
-        if mismatch {
-            mismatch_since.get_or_insert(now);
-        } else if live_native || !live_unknown {
-            mismatch_since = None;
-        }
         if confirmed
             && launcher_status.is_none()
             && mismatch
-            && now >= confirmation_deadline
-            && mismatch_since.is_some_and(|since| now - since >= CONFIRMED_POLL_INTERVAL)
+            && scan_start >= confirmation_deadline
+            && mismatch_since.is_some_and(|since| {
+                scan_start.saturating_duration_since(since) >= CONFIRMED_POLL_INTERVAL
+            })
         {
             if child.try_wait()?.is_some() {
                 continue;
@@ -1925,15 +1927,22 @@ enum ResumeIdentity {
 }
 
 #[cfg(target_os = "linux")]
-fn classify_resume_identity(comm: &str, argv: &[String], native_id: &str) -> ResumeIdentity {
-    if argv.is_empty() {
-        ResumeIdentity::Unknown
-    } else if comm == "claude"
-        && matches!(argv, [.., flag, id] if flag == "--resume" && id == native_id)
-    {
-        ResumeIdentity::Claude
-    } else {
-        ResumeIdentity::NotClaude
+fn classify_resume_identity(
+    comm: Option<&str>,
+    argv: Option<&[String]>,
+    native_id: &str,
+) -> ResumeIdentity {
+    match (comm, argv) {
+        (None, _) | (_, None | Some([])) => ResumeIdentity::Unknown,
+        (Some(comm), _) if comm != "claude" => ResumeIdentity::NotClaude,
+        (_, Some([.., flag, id])) if flag == "--resume" => {
+            if id == native_id {
+                ResumeIdentity::Claude
+            } else {
+                ResumeIdentity::NotClaude
+            }
+        }
+        _ => ResumeIdentity::Unknown,
     }
 }
 
@@ -1948,9 +1957,7 @@ fn read_resume_identity(pid: u32, native_id: &str) -> ResumeIdentity {
     let Some(comm) = resume_comm(pid) else {
         return ResumeIdentity::Unknown;
     };
-    process_argv(pid).map_or(ResumeIdentity::Unknown, |argv| {
-        classify_resume_identity(&comm, &argv, native_id)
-    })
+    classify_resume_identity(Some(&comm), process_argv(pid).as_deref(), native_id)
 }
 
 #[cfg(target_os = "linux")]
@@ -1958,7 +1965,8 @@ fn is_native_claude(pid: u32, native_id: &str) -> bool {
     resume_comm(pid).is_some_and(|comm| {
         comm == "claude"
             && process_argv(pid).is_some_and(|argv| {
-                classify_resume_identity(&comm, &argv, native_id) == ResumeIdentity::Claude
+                classify_resume_identity(Some(&comm), Some(&argv), native_id)
+                    == ResumeIdentity::Claude
             })
     })
 }
@@ -6434,38 +6442,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn resume_identity_requires_readable_nonempty_argv() {
-        if run_supervisor_fixture("pty::tests::resume_identity_requires_readable_nonempty_argv") {
-            return;
-        }
-        let mut fixture = std::process::Command::new("/bin/sh")
-            .args(["-c", "read -r gate || :"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let identity = read_resume_identity(fixture.id(), "fixture");
-        drop(fixture.stdin.take());
-        assert!(fixture.wait().unwrap().success());
-        assert_eq!(identity, ResumeIdentity::NotClaude);
+    fn resume_identity_requires_unambiguous_evidence() {
+        use ResumeIdentity::{Claude, NotClaude, Unknown};
 
-        let shell_args = ["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()];
-        let resume_args = ["claude".to_owned(), "--resume".to_owned(), "fixture".to_owned()];
-        assert_eq!(
-            classify_resume_identity("sh", &resume_args, "fixture"),
-            ResumeIdentity::NotClaude
-        );
-        assert_eq!(
-            classify_resume_identity("claude", &shell_args, "fixture"),
-            ResumeIdentity::NotClaude
-        );
-        assert_eq!(
-            classify_resume_identity("claude", &[], "fixture"),
-            ResumeIdentity::Unknown
-        );
-        assert_eq!(
-            classify_resume_identity("claude", &resume_args, "fixture"),
-            ResumeIdentity::Claude
-        );
+        let resume = ["claude", "--resume", "fixture"].map(str::to_owned);
+        let other_resume = ["claude", "--resume", "other"].map(str::to_owned);
+        let title = ["claude: running"].map(str::to_owned);
+        for (comm, argv, expected) in [
+            (Some("claude"), Some(resume.as_slice()), Claude),
+            (Some("claude"), Some(other_resume.as_slice()), NotClaude),
+            (Some("claude"), Some(title.as_slice()), Unknown),
+            (Some("sh"), Some(resume.as_slice()), NotClaude),
+            (Some("sh"), Some(&[]), Unknown),
+            (Some("sh"), None, Unknown),
+            (None, Some(other_resume.as_slice()), Unknown),
+        ] {
+            assert_eq!(
+                classify_resume_identity(comm, argv, "fixture"),
+                expected,
+                "comm: {comm:?}; argv: {argv:?}"
+            );
+        }
     }
 
     #[test]
