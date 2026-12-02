@@ -1,4 +1,4 @@
-use std::{fs, io::Cursor, process::Command};
+use std::{collections::BTreeMap, fs, io::Cursor, process::Command};
 
 use axum::{
     Router,
@@ -122,6 +122,8 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
     ] {
         let output = Command::new("git")
             .current_dir(&repo_path)
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
             .args(args)
             .output()
             .unwrap();
@@ -181,16 +183,11 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
         (true, &["README.md"][..], StatusCode::FORBIDDEN),
         (false, &every_name[..], StatusCode::OK),
     ] {
-        let (status, body) = get(&app, &format!("{prefix}/list?path=docs"), relayed).await;
-        assert_eq!(status, StatusCode::OK, "relayed={relayed}");
-        let listing: Value = serde_json::from_slice(&body).unwrap();
-        let listed: Vec<_> = listing["data"]["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| entry["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(listed, visible, "relayed={relayed}");
+        assert_eq!(
+            listed(&app, &prefix, "docs", relayed).await.unwrap(),
+            visible,
+            "relayed={relayed}"
+        );
 
         for uri in [
             format!("{prefix}/preview/docs/.env"),
@@ -205,12 +202,11 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
         assert_eq!(status, StatusCode::OK, "relayed={relayed}");
         assert_eq!(body, "readme");
 
-        let (status, body) = get(&app, &format!("{prefix}/download-zip?path=docs"), relayed).await;
-        assert_eq!(status, StatusCode::OK, "relayed={relayed}");
-        let archive = zip::ZipArchive::new(Cursor::new(body)).unwrap();
-        let mut zipped: Vec<_> = archive.file_names().collect();
-        zipped.sort();
-        assert_eq!(zipped, visible, "relayed={relayed}");
+        assert_eq!(
+            zipped(&app, &prefix, "docs", relayed).await.unwrap(),
+            visible,
+            "relayed={relayed}"
+        );
     }
 
     // Credential files that only relayed requests refuse; local reads open them.
@@ -266,12 +262,14 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "dummy").unwrap();
     }
+    let mut credentials_by_dir = BTreeMap::<String, Vec<&str>>::new();
     for path in credential_files {
         let (dir, name) = path
             .rsplit_once('/')
             .map_or(("remote".to_owned(), path), |(dir, name)| {
                 (format!("remote/{dir}"), name)
             });
+        credentials_by_dir.entry(dir).or_default().push(name);
         for uri in [
             format!("{prefix}/preview/remote/{path}"),
             format!("{prefix}/download?path=remote/{path}"),
@@ -283,42 +281,30 @@ async fn files_router_keeps_refusals_for_host_relay_requests() {
             );
             let (status, body) = get(&app, &uri, false).await;
             assert_eq!(status, StatusCode::OK, "{uri}");
-            assert_eq!(body, "dummy", "{uri}");
-        }
-        for names in [
-            listed(&app, &prefix, &dir, true).await,
-            zipped(&app, &prefix, &dir, true).await,
-        ] {
-            assert!(
-                names.is_none_or(|names| !names.iter().any(|entry| entry == name)),
-                "relayed {path}"
-            );
-        }
-        for names in [
-            listed(&app, &prefix, &dir, false).await,
-            zipped(&app, &prefix, &dir, false).await,
-        ] {
-            assert!(
-                names.unwrap().iter().any(|entry| entry == name),
-                "local {path}"
-            );
+            assert!(body == "dummy", "{uri}: contents differ");
         }
     }
-    // The relay still serves the other names.
-    assert_eq!(
-        zipped(&app, &prefix, "remote", true).await.unwrap(),
-        ["notes.md"]
-    );
-    assert_eq!(
-        listed(&app, &prefix, "remote/.config/gh", true)
-            .await
-            .unwrap(),
-        ["config.yml"]
-    );
-    assert_eq!(
-        zipped(&app, &prefix, "remote", false).await.unwrap().len(),
-        credential_files.len() + 2
-    );
+    for (dir, credentials) in credentials_by_dir {
+        for relayed in [true, false] {
+            let listing = listed(&app, &prefix, &dir, relayed).await;
+            let archive = zipped(&app, &prefix, &dir, relayed).await;
+            for names in [&listing, &archive] {
+                assert!(relayed || names.is_some(), "local {dir}");
+                for name in &credentials {
+                    let visible = names
+                        .as_ref()
+                        .is_some_and(|names| names.iter().any(|entry| entry.as_str() == *name));
+                    assert_eq!(visible, !relayed, "{dir}/{name} relayed={relayed}");
+                }
+            }
+            match (dir.as_str(), relayed) {
+                ("remote", true) => assert_eq!(archive.unwrap(), ["notes.md"]),
+                ("remote/.config/gh", true) => assert_eq!(listing.unwrap(), ["config.yml"]),
+                ("remote", false) => assert_eq!(archive.unwrap().len(), credential_files.len() + 2),
+                _ => {}
+            }
+        }
+    }
 
     shutdown.cancel();
     #[cfg(unix)]
