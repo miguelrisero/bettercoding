@@ -39,7 +39,10 @@ import { WorkspaceFilesContainer } from './WorkspaceFilesContainer';
 import { ChangesPanelContainer } from './ChangesPanelContainer';
 import { CreateChatBoxContainer } from '@/shared/components/CreateChatBoxContainer';
 import { PreviewBrowserContainer } from './PreviewBrowserContainer';
-import { WorkspacesGuideDialog } from '@/shared/dialogs/shared/WorkspacesGuideDialog';
+import {
+  WORKSPACES_GUIDE_ID,
+  WorkspacesGuideDialog,
+} from '@/shared/dialogs/shared/WorkspacesGuideDialog';
 import { useUserSystem } from '@/shared/hooks/useUserSystem';
 
 import {
@@ -61,8 +64,6 @@ import {
   writeSidebarWidth,
   WORKSPACE_CENTER_MIN_WIDTH,
 } from './workspaceSidebarWidths';
-
-const WORKSPACES_GUIDE_ID = 'workspaces-guide';
 
 export function WorkspacesLayout() {
   const appNavigation = useAppNavigation();
@@ -189,28 +190,24 @@ export function WorkspacesLayout() {
     setMainPaneMode,
   } = useWorkspacePanelState(isCreateMode ? undefined : workspaceId);
 
-  const {
-    config,
-    updateAndSaveConfig,
-    loading: configLoading,
-  } = useUserSystem();
+  const { config, loading: configLoading } = useUserSystem();
   const hasAutoShownWorkspacesGuide = useRef(false);
 
-  // Auto-show Workspaces Guide on first visit
+  // Auto-show Workspaces Guide on first visit; the dialog marks it seen.
+  // Phones skip it (it would cover the whole screen) and keep it unseen for
+  // a later desktop visit; the command bar's Workspaces Guide action opens
+  // it on demand.
   useEffect(() => {
     if (hasAutoShownWorkspacesGuide.current) return;
-    if (configLoading || !config) return;
+    if (isMobile || configLoading || !config) return;
 
     const seenFeatures = config.showcases?.seen_features ?? [];
     if (seenFeatures.includes(WORKSPACES_GUIDE_ID)) return;
 
     hasAutoShownWorkspacesGuide.current = true;
 
-    void updateAndSaveConfig({
-      showcases: { seen_features: [...seenFeatures, WORKSPACES_GUIDE_ID] },
-    });
     WorkspacesGuideDialog.show().finally(() => WorkspacesGuideDialog.hide());
-  }, [configLoading, config, updateAndSaveConfig]);
+  }, [isMobile, configLoading, config]);
 
   // Ensure left panels visible when right main panel hidden
   useEffect(() => {
