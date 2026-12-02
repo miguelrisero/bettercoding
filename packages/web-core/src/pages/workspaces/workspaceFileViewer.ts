@@ -1,0 +1,73 @@
+/** Text and Markdown previews read at most this many bytes. */
+export const PREVIEW_TEXT_BYTES = 1048576;
+
+const MARKDOWN = /\.(md|markdown)$/i;
+
+export type FilePreviewKind =
+  | 'markdown'
+  | 'text'
+  | 'sandbox'
+  | 'image'
+  | 'frame'
+  | 'download';
+
+export interface FilePreview {
+  kind: FilePreviewKind;
+  text?: string;
+  truncated: boolean;
+}
+
+function previewKind(path: string, headers: Headers): FilePreviewKind {
+  const type = (headers.get('content-type') ?? '').toLowerCase();
+  if (
+    /^\s*attachment/i.test(headers.get('content-disposition') ?? '') ||
+    type.startsWith('font/')
+  )
+    return 'download';
+  if (MARKDOWN.test(path)) return 'markdown';
+  if (type.startsWith('text/html') || type.startsWith('image/svg+xml'))
+    return 'sandbox';
+  if (type.startsWith('text/') || type.startsWith('application/json'))
+    return 'text';
+  if (type.startsWith('image/')) return 'image';
+  return 'frame';
+}
+
+/** Classify a ranged preview response and read its text when it shows inline. */
+export async function readPreview(
+  path: string,
+  response: Response
+): Promise<FilePreview> {
+  // The server answers a range request for an empty file with 416.
+  if (response.status === 416) {
+    await response.body?.cancel();
+    return {
+      kind: MARKDOWN.test(path) ? 'markdown' : 'text',
+      text: '',
+      truncated: false,
+    };
+  }
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as {
+      message?: unknown;
+    } | null;
+    throw new Error(
+      typeof body?.message === 'string' && body.message
+        ? body.message
+        : `HTTP ${response.status}`
+    );
+  }
+  const kind = previewKind(path, response.headers);
+  if (kind !== 'markdown' && kind !== 'text') {
+    await response.body?.cancel();
+    return { kind, truncated: false };
+  }
+  const total = Number(
+    /\/(\d+)\s*$/.exec(response.headers.get('content-range') ?? '')?.[1]
+  );
+  return {
+    kind,
+    text: await response.text(),
+    truncated: total > PREVIEW_TEXT_BYTES,
+  };
+}
