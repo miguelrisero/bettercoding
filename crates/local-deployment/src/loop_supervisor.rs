@@ -15,9 +15,10 @@
 //! Enabled by default per workspace. Kill-switch: `DISABLE_LOOP_AUTOMATION`.
 //! An automatic retry is scheduled and sent only while the agent waits on that
 //! limit with an empty prompt: the newest message above the agent's empty
-//! input box starts with an exact limit banner, the agent's last hook report
-//! is the StopFailure that banner comes with, and no client typed or attached
-//! since. Agents without those hook reports get no automatic retries.
+//! input box starts with an exact limit banner, the agent waits at the
+//! StopFailure that banner comes with, and no client typed or attached since.
+//! A retry answers one stop and is sent only while the agent still waits at
+//! that stop. Agents without those hook reports get no automatic retries.
 
 use std::time::Duration;
 
@@ -25,9 +26,9 @@ use chrono::{DateTime, FixedOffset, Local, Offset, TimeZone, Utc};
 use db::{
     DBService,
     models::{
-        loop_automation::{LoopAutomation, ScheduledWakeup, WakeupKind, retry_gate},
+        loop_automation::{LoopAutomation, ScheduledWakeup, WakeupKind, WakeupStop, retry_gate},
         session::Session,
-        workspace_cli_activity::{CliPhase, WorkspaceCliActivity},
+        workspace_cli_activity::WorkspaceCliActivity,
     },
 };
 use uuid::Uuid;
@@ -52,8 +53,15 @@ trait Panes {
     /// when no agent owns a live pane.
     async fn pin(&self, workspace_id: Uuid) -> Option<Self::Pinned>;
     async fn capture_pinned(&self, pane: &Self::Pinned) -> Option<String>;
-    /// Type and submit `text` into the pinned pane.
-    async fn send_pinned(&self, pane: &Self::Pinned, text: &str) -> Sent;
+    /// Stage `text`, then run `commit` and paste and submit the text only
+    /// while the pinned pane still holds the processes it was pinned with.
+    /// Nothing reaches the pane unless `commit` returned true.
+    async fn send_pinned(
+        &self,
+        pane: &Self::Pinned,
+        text: &str,
+        commit: impl Future<Output = bool>,
+    ) -> Sent;
 }
 
 /// How far a send into a pane got.
@@ -61,9 +69,10 @@ trait Panes {
 enum Sent {
     /// The text reached the pane.
     Delivered,
-    /// The send ran, and the text may not have reached the pane.
+    /// The paste ran, and the text may not have reached the pane.
     Failed,
-    /// Nothing reached the pane.
+    /// Nothing reached the pane: the text was not staged, the pane changed,
+    /// or `commit` returned false.
     NotStarted,
 }
 
@@ -99,8 +108,13 @@ impl Panes for Tmux {
         pane.capture().await
     }
 
-    async fn send_pinned(&self, pane: &LockedCliPane, text: &str) -> Sent {
-        match pane.send(text).await {
+    async fn send_pinned(
+        &self,
+        pane: &LockedCliPane,
+        text: &str,
+        commit: impl Future<Output = bool>,
+    ) -> Sent {
+        match pane.send(text, commit).await {
             Some(result) if result.delivered() => Sent::Delivered,
             Some(_) => Sent::Failed,
             None => Sent::NotStarted,
@@ -533,7 +547,7 @@ async fn deliver_wakeup<P: Panes>(
 }
 
 /// Send an automatic retry at most once, and only while retries are allowed
-/// and the agent still waits on the same limit, at the same stop, with an
+/// and the agent still waits at the exact stop the retry answers, with an
 /// empty prompt.
 async fn deliver_retry<P: Panes>(
     pool: &sqlx::SqlitePool,
@@ -550,9 +564,9 @@ async fn deliver_retry<P: Panes>(
         return Ok(());
     }
 
-    // Check and send under the gate that OFF and archive take, and under the
-    // pane's send lock, so no OFF, archive, other sender or pane swap lands
-    // between the check and the send.
+    // Check, claim and send under the gate that OFF and archive take, and
+    // under the pane's send lock, so no OFF, archive, other pane write or pane
+    // swap lands between the check and the send.
     let _gate = retry_gate().await;
     let Some(policy) = LoopAutomation::get(pool, wid)
         .await?
@@ -572,15 +586,16 @@ async fn deliver_retry<P: Panes>(
         tracing::warn!("loop: pane capture failed for due wake-up on workspace {wid}");
         return Ok(());
     };
-    // A resumed agent must not be interrupted, an overload retry must not fire
-    // into a different limit, and a typed draft must not be submitted. An
-    // `Unknown` kind matches no signal and skips itself.
+    // A resumed agent must not be interrupted, a retry must not answer another
+    // stop, and a typed draft must not be submitted. An `Unknown` kind matches
+    // no signal and skips itself.
+    let answers = ScheduledWakeup::stop(pool, wakeup.id).await?;
     let waits = match waiting_limit(&content, now, local_offset())
         .filter(|signal| signal.wakeup_kind() == wakeup.kind)
     {
-        Some(signal) => {
-            agent_waits_on_limit(pool, panes, wid, &signal, Some(wakeup.created_at)).await?
-        }
+        Some(signal) => waiting_stop(pool, panes, wid, &signal)
+            .await?
+            .is_some_and(|stop| answers.as_ref() == Some(&stop)),
         None => false,
     };
     if !waits {
@@ -588,14 +603,24 @@ async fn deliver_retry<P: Panes>(
         return Ok(());
     }
 
-    // The claim and its attempt commit together, so the attempt cap bounds
-    // every send. Claiming fails when OFF deleted the row, and a claimed row
-    // is never sent twice.
-    if !ScheduledWakeup::claim_retry(pool, wakeup.id, wid).await? {
-        return Ok(());
-    }
+    // The claim and its attempt commit together right before the paste, so
+    // the attempt cap bounds every send, and a failure before the paste leaves
+    // the retry pending and uncounted. Claiming fails when OFF deleted the row.
     let prompt = wakeup.prompt.clone().unwrap_or(policy.continuation_prompt);
-    match panes.send_pinned(&pane, &prompt).await {
+    let mut claim_error = None;
+    let claim = async {
+        ScheduledWakeup::claim_retry(pool, wakeup.id, wid)
+            .await
+            .unwrap_or_else(|error| {
+                claim_error = Some(error);
+                false
+            })
+    };
+    let sent = panes.send_pinned(&pane, &prompt, claim).await;
+    if let Some(error) = claim_error {
+        return Err(error);
+    }
+    match sent {
         Sent::Delivered => tracing::info!(
             "loop: delivered {} wake-up to workspace {wid}",
             wakeup.kind.as_str()
@@ -605,17 +630,17 @@ async fn deliver_retry<P: Panes>(
             "loop: automatic retry to workspace {wid} not delivered; attempt counted"
         ),
         Sent::NotStarted => {
-            ScheduledWakeup::release_retry(pool, wakeup.id, wid).await?;
-            tracing::warn!("loop: automatic retry to workspace {wid} did not start; still pending");
+            tracing::warn!("loop: automatic retry to workspace {wid} not sent; not claimed")
         }
     }
     Ok(())
 }
 
 /// Deliver a user-scheduled wake-up. It is the user's explicit prompt, so it
-/// re-parks for the next attach when no agent pane is live or the send fails.
-/// It runs under the gate that OFF and wake-up deletion take, and claims the
-/// live row before it sends or parks, so a cancelled wake-up never goes out.
+/// re-parks for the next attach when no agent pane is live or the paste
+/// fails. It runs under the gate that OFF and wake-up deletion take, and
+/// claims the live row right before it pastes or parks, so a cancelled
+/// wake-up never goes out and a failure before that leaves it pending.
 async fn deliver_manual<P: Panes>(
     pool: &sqlx::SqlitePool,
     panes: &P,
@@ -632,12 +657,6 @@ async fn deliver_manual<P: Panes>(
     if parked_prompt_waits(pool, wid).await? {
         return Ok(());
     }
-
-    let _gate = retry_gate().await;
-    // Claiming fails when OFF or the user deleted the wake-up since the tick read it.
-    if !ScheduledWakeup::mark_fired(pool, wakeup.id).await? {
-        return Ok(());
-    }
     let prompt = match &wakeup.prompt {
         Some(prompt) => prompt.clone(),
         None => LoopAutomation::get(pool, wid).await?.map_or_else(
@@ -646,15 +665,40 @@ async fn deliver_manual<P: Panes>(
         ),
     };
 
-    // The agent may have exited before the wake-up came due, or the send may
-    // fail (e.g. tmux rejected an over-long send).
-    let delivered = match panes.pin(wid).await {
-        Some(pane) => panes.send_pinned(&pane, &prompt).await == Sent::Delivered,
-        None => false,
-    };
-    if delivered {
-        tracing::info!("loop: delivered manual wake-up to workspace {wid}");
-        return Ok(());
+    let _gate = retry_gate().await;
+    // The agent may have exited before the wake-up came due, or the paste may
+    // fail (e.g. tmux rejected an over-long send). Claiming fails when OFF or
+    // the user deleted the wake-up since the tick read it.
+    match panes.pin(wid).await {
+        Some(pane) => {
+            let mut claim_error = None;
+            let claim = async {
+                ScheduledWakeup::mark_fired(pool, wakeup.id)
+                    .await
+                    .unwrap_or_else(|error| {
+                        claim_error = Some(error);
+                        false
+                    })
+            };
+            let sent = panes.send_pinned(&pane, &prompt, claim).await;
+            if let Some(error) = claim_error {
+                return Err(error);
+            }
+            match sent {
+                Sent::Delivered => {
+                    tracing::info!("loop: delivered manual wake-up to workspace {wid}");
+                    return Ok(());
+                }
+                // Not claimed and nothing sent: the next tick tries again.
+                Sent::NotStarted => return Ok(()),
+                Sent::Failed => {}
+            }
+        }
+        None => {
+            if !ScheduledWakeup::mark_fired(pool, wakeup.id).await? {
+                return Ok(());
+            }
+        }
     }
 
     // Re-park so the next attach delivers it.
@@ -676,40 +720,43 @@ async fn deliver_manual<P: Panes>(
     Ok(())
 }
 
-/// Whether the agent still waits at the stop `signal` caused. Its last hook
-/// report must be the StopFailure that banner comes with (`rate_limit` for a
-/// rate or usage limit, another API error for an overload), made no later
-/// than `stopped_by` when given, and no client may have typed or attached
-/// since that stop. An unknown input time counts as input. The raw phase is
-/// used without the display TTL, because a usage limit can outlast that TTL.
-async fn agent_waits_on_limit<P: Panes>(
+/// The stop the agent waits at for `signal`, if it still waits there: the
+/// stop's raw `StopFailure` reason is the one that banner comes with
+/// (`rate_limit` for a rate or usage limit, `server_error` for an overload),
+/// and no client typed or attached since the agent's last hook report. An
+/// unknown input time counts as input. The stop is read without the display
+/// TTL, because a usage limit can outlast that TTL.
+async fn waiting_stop<P: Panes>(
     pool: &sqlx::SqlitePool,
     panes: &P,
     wid: Uuid,
     signal: &LimitSignal,
-    stopped_by: Option<DateTime<Utc>>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<WakeupStop>, sqlx::Error> {
     let Some(activity) = WorkspaceCliActivity::find_by_workspace_id(pool, wid).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let stop_phase = match signal {
-        LimitSignal::Overloaded => CliPhase::Error,
-        LimitSignal::RateLimited | LimitSignal::UsageLimited { .. } => CliPhase::RateLimit,
+    let (Some(hook), Some(reported_at)) = (activity.hook, activity.hook_at) else {
+        return Ok(None);
     };
-    let (Some(phase), Some(stopped_at)) = (activity.phase, activity.hook_at) else {
-        return Ok(false);
+    let Some(stop) = hook.stop else {
+        return Ok(None);
     };
-    if phase != stop_phase {
-        return Ok(false);
+    let reason = match signal {
+        LimitSignal::Overloaded => "server_error",
+        LimitSignal::RateLimited | LimitSignal::UsageLimited { .. } => "rate_limit",
+    };
+    if stop.reason != reason {
+        return Ok(None);
     }
-    // A later stop is not the one that scheduled the retry.
-    if stopped_by.is_some_and(|at| stopped_at > at) {
-        return Ok(false);
-    }
-    Ok(panes
+    let idle = panes
         .last_input(wid)
         .await
-        .is_some_and(|input| input < stopped_at.timestamp()))
+        .is_some_and(|input| input < reported_at.timestamp());
+    Ok(idle.then(|| WakeupStop {
+        seq: stop.seq,
+        session_id: hook.agent_session_id,
+        reason: stop.reason,
+    }))
 }
 
 /// Index of the top border of Claude Code's input box when the box holds no
@@ -886,9 +933,9 @@ async fn schedule_retry<P: Panes>(
     let Some(signal) = waiting_limit(&pane, now, local_offset()) else {
         return Ok(());
     };
-    if !agent_waits_on_limit(pool, panes, wid, &signal, None).await? {
+    let Some(stop) = waiting_stop(pool, panes, wid, &signal).await? else {
         return Ok(());
-    }
+    };
     let kind = signal.wakeup_kind();
 
     // Insert under the gate, after a re-check, so a detection that raced OFF
@@ -920,7 +967,7 @@ async fn schedule_retry<P: Panes>(
         return Ok(());
     };
     let attempt = policy.attempts_used.saturating_add(1);
-    ScheduledWakeup::create(pool, wid, fire_at, kind, None, attempt).await?;
+    ScheduledWakeup::create_retry(pool, wid, fire_at, kind, attempt, &stop).await?;
     tracing::info!(
         "loop: {} on workspace {wid}; wake at {fire_at}",
         kind.as_str()
@@ -1008,7 +1055,8 @@ mod tests {
         live: Vec<Uuid>,
         pane: String,
         last_input: Option<i64>,
-        /// The send result; `None` delivers.
+        /// The send result; `None` delivers. `NotStarted` stages nothing and
+        /// never commits.
         send_outcome: Option<Sent>,
         probe: Mutex<Option<Probe>>,
         writes: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -1052,7 +1100,15 @@ mod tests {
             Some(self.pane.clone())
         }
 
-        async fn send_pinned(&self, _pane: &Uuid, text: &str) -> Sent {
+        async fn send_pinned(
+            &self,
+            _pane: &Uuid,
+            text: &str,
+            commit: impl Future<Output = bool>,
+        ) -> Sent {
+            if self.send_outcome == Some(Sent::NotStarted) || !commit.await {
+                return Sent::NotStarted;
+            }
             self.sent.lock().unwrap().push(text.to_string());
             self.events.lock().unwrap().push("send");
             self.send_outcome.unwrap_or(Sent::Delivered)

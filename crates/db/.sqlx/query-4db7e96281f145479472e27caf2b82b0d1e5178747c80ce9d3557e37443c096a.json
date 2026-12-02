@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT\n                 id as \"id!: Uuid\",\n                 workspace_id as \"workspace_id!: Uuid\",\n                 fire_at as \"fire_at!: DateTime<Utc>\",\n                 kind,\n                 prompt,\n                 attempt,\n                 fired_at as \"fired_at?: DateTime<Utc>\",\n                 created_at as \"created_at!: DateTime<Utc>\"\n               FROM scheduled_wakeups\n               WHERE fired_at IS NULL AND datetime(fire_at) <= datetime($1)\n               ORDER BY fire_at ASC",
+  "query": "INSERT INTO scheduled_wakeups\n                 (id, workspace_id, fire_at, kind, prompt, attempt, created_at,\n                  stop_seq, stop_session_id, stop_reason)\n               VALUES ($1, $2, $3, $4, $5, $6, datetime('now', 'subsec'), $7, $8, $9)\n               RETURNING\n                 id as \"id!: Uuid\",\n                 workspace_id as \"workspace_id!: Uuid\",\n                 fire_at as \"fire_at!: DateTime<Utc>\",\n                 kind as \"kind!: String\",\n                 prompt as \"prompt?: String\",\n                 attempt as \"attempt!: i64\",\n                 fired_at as \"fired_at?: DateTime<Utc>\",\n                 created_at as \"created_at!: DateTime<Utc>\"",
   "describe": {
     "columns": [
       {
@@ -19,17 +19,17 @@
         "type_info": "Text"
       },
       {
-        "name": "kind",
+        "name": "kind!: String",
         "ordinal": 3,
         "type_info": "Text"
       },
       {
-        "name": "prompt",
+        "name": "prompt?: String",
         "ordinal": 4,
         "type_info": "Text"
       },
       {
-        "name": "attempt",
+        "name": "attempt!: i64",
         "ordinal": 5,
         "type_info": "Integer"
       },
@@ -45,7 +45,7 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 9
     },
     "nullable": [
       true,
@@ -58,5 +58,5 @@
       false
     ]
   },
-  "hash": "c52ec8777d15043be2aa8cc8b898f5e28c0c2aa17c4ac6e0b5daa1f67d35e39c"
+  "hash": "4db7e96281f145479472e27caf2b82b0d1e5178747c80ce9d3557e37443c096a"
 }

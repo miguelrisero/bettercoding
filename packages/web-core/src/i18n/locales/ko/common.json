@@ -51,7 +51,6 @@
     "attempts": "시도 {{used}}/{{max}}",
     "cancelWakeup": "예약된 재시도 취소",
     "heldPrompt": "보류된 프롬프트",
-    "sendHeldPrompt": "보류된 프롬프트 보내기",
     "discardHeldPrompt": "보류된 프롬프트 삭제"
   },
   "editorNames": {

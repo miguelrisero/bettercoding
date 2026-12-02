@@ -6,7 +6,7 @@ import { LoopAutomationControl } from './LoopAutomationControl';
 
 const { mutate, held, handlers, passThrough } = vi.hoisted(() => ({
   mutate: vi.fn(),
-  held: { send: vi.fn(), discard: vi.fn() },
+  held: { discard: vi.fn() },
   handlers: {} as {
     checked?: boolean;
     save?: () => void;
@@ -45,7 +45,6 @@ vi.mock('@/shared/hooks/useLoopAutomation', () => ({
     status,
     updatePolicy: { mutate, isPending: false },
     deleteWakeup: { mutate: vi.fn(), isPending: false },
-    sendHeldPrompt: { mutate: held.send, isPending: false },
     discardHeldPrompt: { mutate: held.discard, isPending: false },
   }),
 }));
@@ -100,7 +99,6 @@ const render = (next: LoopAutomationStatus) => {
 describe('LoopAutomationControl', () => {
   beforeEach(() => {
     mutate.mockClear();
-    held.send.mockClear();
     held.discard.mockClear();
   });
 

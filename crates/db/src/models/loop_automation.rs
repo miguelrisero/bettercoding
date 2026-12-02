@@ -195,6 +195,15 @@ impl LoopAutomation {
     }
 }
 
+/// The provider stop an automatic retry answers: the stamp of the agent's
+/// `StopFailure` report, its conversation and the report's raw reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeupStop {
+    pub seq: i64,
+    pub session_id: String,
+    pub reason: String,
+}
+
 /// A pending or delivered re-prompt for a workspace's CLI agent.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -213,6 +222,8 @@ pub struct ScheduledWakeup {
 }
 
 impl ScheduledWakeup {
+    /// A wake-up that answers no stop. The supervisor never sends such a row
+    /// as an automatic retry.
     pub async fn create(
         pool: &SqlitePool,
         workspace_id: Uuid,
@@ -221,13 +232,41 @@ impl ScheduledWakeup {
         prompt: Option<&str>,
         attempt: i64,
     ) -> Result<Self, sqlx::Error> {
+        Self::insert(pool, workspace_id, fire_at, kind, prompt, attempt, None).await
+    }
+
+    /// An automatic retry that answers `stop`.
+    pub async fn create_retry(
+        pool: &SqlitePool,
+        workspace_id: Uuid,
+        fire_at: DateTime<Utc>,
+        kind: WakeupKind,
+        attempt: i64,
+        stop: &WakeupStop,
+    ) -> Result<Self, sqlx::Error> {
+        Self::insert(pool, workspace_id, fire_at, kind, None, attempt, Some(stop)).await
+    }
+
+    async fn insert(
+        pool: &SqlitePool,
+        workspace_id: Uuid,
+        fire_at: DateTime<Utc>,
+        kind: WakeupKind,
+        prompt: Option<&str>,
+        attempt: i64,
+        stop: Option<&WakeupStop>,
+    ) -> Result<Self, sqlx::Error> {
         let id = Uuid::new_v4();
         let kind_s = kind.as_str();
+        let stop_seq = stop.map(|stop| stop.seq);
+        let stop_session_id = stop.map(|stop| stop.session_id.as_str());
+        let stop_reason = stop.map(|stop| stop.reason.as_str());
         // RETURNING, not a second read: OFF can delete the row right after insert.
         let r = sqlx::query!(
             r#"INSERT INTO scheduled_wakeups
-                 (id, workspace_id, fire_at, kind, prompt, attempt, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6, datetime('now', 'subsec'))
+                 (id, workspace_id, fire_at, kind, prompt, attempt, created_at,
+                  stop_seq, stop_session_id, stop_reason)
+               VALUES ($1, $2, $3, $4, $5, $6, datetime('now', 'subsec'), $7, $8, $9)
                RETURNING
                  id as "id!: Uuid",
                  workspace_id as "workspace_id!: Uuid",
@@ -242,7 +281,10 @@ impl ScheduledWakeup {
             fire_at,
             kind_s,
             prompt,
-            attempt
+            attempt,
+            stop_seq,
+            stop_session_id,
+            stop_reason
         )
         .fetch_one(pool)
         .await?;
@@ -286,8 +328,26 @@ impl ScheduledWakeup {
         }))
     }
 
+    /// The stop an automatic retry answers, if it names one.
+    pub async fn stop(pool: &SqlitePool, id: Uuid) -> Result<Option<WakeupStop>, sqlx::Error> {
+        let row = sqlx::query!(
+            r#"SELECT stop_seq, stop_session_id, stop_reason
+               FROM scheduled_wakeups WHERE id = $1"#,
+            id
+        )
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.and_then(|r| {
+            Some(WakeupStop {
+                seq: r.stop_seq?,
+                session_id: r.stop_session_id?,
+                reason: r.stop_reason?,
+            })
+        }))
+    }
+
     /// Pending wake-ups whose fire time is at or before `now` (the supervisor's
-    /// deliver set).
+    /// deliver set), compared to the subsecond.
     pub async fn list_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<Self>, sqlx::Error> {
         let rows = sqlx::query!(
             r#"SELECT
@@ -300,7 +360,7 @@ impl ScheduledWakeup {
                  fired_at as "fired_at?: DateTime<Utc>",
                  created_at as "created_at!: DateTime<Utc>"
                FROM scheduled_wakeups
-               WHERE fired_at IS NULL AND datetime(fire_at) <= datetime($1)
+               WHERE fired_at IS NULL AND unixepoch(fire_at, 'subsec') <= unixepoch($1, 'subsec')
                ORDER BY fire_at ASC"#,
             now
         )
@@ -414,36 +474,6 @@ impl ScheduledWakeup {
         }
         tx.commit().await?;
         Ok(claimed)
-    }
-
-    /// Undo [`Self::claim_retry`] for a send that never started: the retry is
-    /// pending again and its attempt is not counted.
-    pub async fn release_retry(
-        pool: &SqlitePool,
-        id: Uuid,
-        workspace_id: Uuid,
-    ) -> Result<(), sqlx::Error> {
-        let mut tx = pool.begin().await?;
-        let released = sqlx::query!(
-            r#"UPDATE scheduled_wakeups SET fired_at = NULL
-               WHERE id = $1 AND fired_at IS NOT NULL"#,
-            id
-        )
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        if released {
-            sqlx::query!(
-                r#"UPDATE loop_automations SET attempts_used = MAX(attempts_used - 1, 0)
-                   WHERE workspace_id = $1"#,
-                workspace_id
-            )
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
     }
 
     /// Return a claimed wake-up to pending, for a delivery that could neither

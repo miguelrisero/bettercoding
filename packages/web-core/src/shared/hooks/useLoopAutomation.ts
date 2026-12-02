@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { loopAutomationApi } from '@/shared/lib/api';
 import type {
   CreateWakeupRequest,
+  HeldPrompt,
   LoopAutomationStatus,
   UpsertLoopAutomationRequest,
 } from 'shared/types';
@@ -104,19 +105,9 @@ export function useLoopAutomation(workspaceId: string | undefined) {
   });
 
   // A failure means the held prompt changed elsewhere, so refetch it.
-  const sendHeldPrompt = useMutation({
-    mutationFn: (prompt: string) =>
-      loopAutomationApi.heldPrompt(workspaceId!, 'send', prompt),
-    onSuccess: setStatus,
-    onError: (err) => {
-      console.error('Failed to send held prompt:', err);
-      invalidate();
-    },
-  });
-
   const discardHeldPrompt = useMutation({
-    mutationFn: (prompt: string) =>
-      loopAutomationApi.heldPrompt(workspaceId!, 'discard', prompt),
+    mutationFn: (held: HeldPrompt) =>
+      loopAutomationApi.discardHeldPrompt(workspaceId!, held),
     onSuccess: setStatus,
     onError: (err) => {
       console.error('Failed to discard held prompt:', err);
@@ -130,7 +121,6 @@ export function useLoopAutomation(workspaceId: string | undefined) {
     updatePolicy,
     addWakeup,
     deleteWakeup,
-    sendHeldPrompt,
     discardHeldPrompt,
   };
 }

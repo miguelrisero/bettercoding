@@ -38,7 +38,7 @@ pub struct ParkedCliPrompt {
     pub session_id: Uuid,
     pub prompt: String,
     /// Parked before prompt sources were stored, so it may be automatic retry
-    /// text. Attach never sends it; the user sends or discards it.
+    /// text. Nothing sends it; the user can only discard it.
     pub held: bool,
 }
 
@@ -324,37 +324,18 @@ impl Session {
         }))
     }
 
-    /// Let the next attach deliver the workspace's held CLI prompt, if it is
-    /// still `prompt`. Returns whether a held prompt was released.
-    pub async fn release_held_cli_prompt(
-        pool: &SqlitePool,
-        workspace_id: Uuid,
-        prompt: &str,
-    ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query!(
-            r#"UPDATE sessions SET pending_cli_prompt_source = 'user'
-               WHERE workspace_id = $1 AND pending_cli_prompt = $2
-                 AND pending_cli_prompt_source IS NULL"#,
-            workspace_id,
-            prompt
-        )
-        .execute(pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Drop the workspace's held CLI prompt, if it is still `prompt`. Returns
-    /// whether a held prompt was dropped.
+    /// Drop the held CLI prompt on session row `session_id`, if that row still
+    /// holds `prompt`. Returns whether a held prompt was dropped.
     pub async fn discard_held_cli_prompt(
         pool: &SqlitePool,
-        workspace_id: Uuid,
+        session_id: Uuid,
         prompt: &str,
     ) -> Result<bool, sqlx::Error> {
         let result = sqlx::query!(
             r#"UPDATE sessions SET pending_cli_prompt = NULL
-               WHERE workspace_id = $1 AND pending_cli_prompt = $2
+               WHERE id = $1 AND pending_cli_prompt = $2
                  AND pending_cli_prompt_source IS NULL"#,
-            workspace_id,
+            session_id,
             prompt
         )
         .execute(pool)

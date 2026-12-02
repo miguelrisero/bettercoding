@@ -51,7 +51,6 @@
     "attempts": "intento {{used}}/{{max}}",
     "cancelWakeup": "Cancelar reintento programado",
     "heldPrompt": "Mensaje retenido",
-    "sendHeldPrompt": "Enviar mensaje retenido",
     "discardHeldPrompt": "Descartar mensaje retenido"
   },
   "editorNames": {

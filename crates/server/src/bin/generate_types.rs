@@ -151,6 +151,7 @@ fn generate_types_content() -> String {
         db::models::loop_automation::LoopAutomation::decl(),
         db::models::loop_automation::ScheduledWakeup::decl(),
         server::routes::loop_automation::LoopAutomationStatus::decl(),
+        server::routes::loop_automation::HeldPrompt::decl(),
         server::routes::loop_automation::UpsertLoopAutomationRequest::decl(),
         server::routes::loop_automation::CreateWakeupRequest::decl(),
         services::services::claude_transcript_ingest::NativeFeedOrigin::decl(),

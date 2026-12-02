@@ -51,7 +51,6 @@
     "attempts": "試行 {{used}}/{{max}}",
     "cancelWakeup": "予約された再試行をキャンセル",
     "heldPrompt": "保留中のプロンプト",
-    "sendHeldPrompt": "保留中のプロンプトを送信",
     "discardHeldPrompt": "保留中のプロンプトを破棄"
   },
   "editorNames": {

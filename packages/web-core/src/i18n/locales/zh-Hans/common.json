@@ -51,7 +51,6 @@
     "attempts": "尝试 {{used}}/{{max}}",
     "cancelWakeup": "取消已计划的重试",
     "heldPrompt": "暂存的提示",
-    "sendHeldPrompt": "发送暂存的提示",
     "discardHeldPrompt": "丢弃暂存的提示"
   },
   "editorNames": {

@@ -467,9 +467,11 @@ export type LoopAutomationStatus = {
 policy: LoopAutomation | null, pending_wakeups: Array<ScheduledWakeup>, 
 /**
  * A prompt parked by an earlier build, which may be automatic retry text.
- * It waits until the user sends or discards it.
+ * Nothing sends it; the user can only discard it.
  */
-held_prompt: string | null, };
+held_prompt: HeldPrompt | null, };
+
+export type HeldPrompt = { session_id: string, prompt: string, };
 
 export type UpsertLoopAutomationRequest = { 
 /**

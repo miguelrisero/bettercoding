@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO scheduled_wakeups\n                 (id, workspace_id, fire_at, kind, prompt, attempt, created_at)\n               VALUES ($1, $2, $3, $4, $5, $6, datetime('now', 'subsec'))\n               RETURNING\n                 id as \"id!: Uuid\",\n                 workspace_id as \"workspace_id!: Uuid\",\n                 fire_at as \"fire_at!: DateTime<Utc>\",\n                 kind as \"kind!: String\",\n                 prompt as \"prompt?: String\",\n                 attempt as \"attempt!: i64\",\n                 fired_at as \"fired_at?: DateTime<Utc>\",\n                 created_at as \"created_at!: DateTime<Utc>\"",
+  "query": "SELECT\n                 id as \"id!: Uuid\",\n                 workspace_id as \"workspace_id!: Uuid\",\n                 fire_at as \"fire_at!: DateTime<Utc>\",\n                 kind,\n                 prompt,\n                 attempt,\n                 fired_at as \"fired_at?: DateTime<Utc>\",\n                 created_at as \"created_at!: DateTime<Utc>\"\n               FROM scheduled_wakeups\n               WHERE fired_at IS NULL AND unixepoch(fire_at, 'subsec') <= unixepoch($1, 'subsec')\n               ORDER BY fire_at ASC",
   "describe": {
     "columns": [
       {
@@ -19,17 +19,17 @@
         "type_info": "Text"
       },
       {
-        "name": "kind!: String",
+        "name": "kind",
         "ordinal": 3,
         "type_info": "Text"
       },
       {
-        "name": "prompt?: String",
+        "name": "prompt",
         "ordinal": 4,
         "type_info": "Text"
       },
       {
-        "name": "attempt!: i64",
+        "name": "attempt",
         "ordinal": 5,
         "type_info": "Integer"
       },
@@ -45,7 +45,7 @@
       }
     ],
     "parameters": {
-      "Right": 6
+      "Right": 1
     },
     "nullable": [
       true,
@@ -58,5 +58,5 @@
       false
     ]
   },
-  "hash": "a05b8aead73011bbd931e350bea51670172daec31dada1dc2e0aeaf9544a7ff0"
+  "hash": "3f0f9a2008285eee48f31ce893a169dbf40b1872a2b4247153243f8b1669d88d"
 }

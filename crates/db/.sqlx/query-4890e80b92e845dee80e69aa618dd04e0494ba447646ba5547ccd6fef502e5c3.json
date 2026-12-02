@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE sessions SET pending_cli_prompt = NULL\n               WHERE id = $1 AND pending_cli_prompt = $2\n                 AND pending_cli_prompt_source IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "4890e80b92e845dee80e69aa618dd04e0494ba447646ba5547ccd6fef502e5c3"
+}

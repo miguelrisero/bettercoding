@@ -51,7 +51,6 @@
     "attempts": "tentative {{used}}/{{max}}",
     "cancelWakeup": "Annuler la nouvelle tentative programmée",
     "heldPrompt": "Message en attente",
-    "sendHeldPrompt": "Envoyer le message en attente",
     "discardHeldPrompt": "Supprimer le message en attente"
   },
   "editorNames": {
