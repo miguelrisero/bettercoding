@@ -68,7 +68,8 @@ export async function readPreview(
   // The server answers a range request for an empty file with 416, or with
   // 206 and `bytes 0-0/0` plus a body that never arrives, so skip the body.
   if (response.status === 416 || total === 0) {
-    await response.body?.cancel();
+    // Chromium can reject this cancel with a network error; never wait on it.
+    void response.body?.cancel().catch(() => {});
     return {
       kind: MARKDOWN.test(path) ? 'markdown' : 'text',
       text: '',
