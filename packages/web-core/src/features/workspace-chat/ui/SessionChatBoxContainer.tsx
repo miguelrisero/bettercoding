@@ -160,7 +160,8 @@ type SessionChatBoxContainerProps =
 
 export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
   const { t } = useTranslation('tasks');
-  // Phones: a self-focused composer hides the tab bar with no keyboard open.
+  // Phones: a self-focused composer hides the tab bar with no keyboard open,
+  // so only the user-tapped Edit and Feedback modes focus it there.
   const isMobile = useIsMobile();
   const { toast, showToast, dismissToast } = useTransientToast();
   const {
@@ -1159,7 +1160,7 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
         repoIds={repoIds}
         executor={executor}
         sessionId={sessionId}
-        autoFocus={!isMobile}
+        autoFocus={!isMobile || focusKey === 'edit' || focusKey === 'feedback'}
         onPasteFiles={onPasteFiles}
         localAttachments={localAttachments}
         sendShortcut={config?.send_message_shortcut}
