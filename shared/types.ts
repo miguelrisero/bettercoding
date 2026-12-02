@@ -346,6 +346,10 @@ export type Diff = { change: DiffChangeKind, oldPath: string | null, newPath: st
  */
 contentOmitted: boolean, 
 /**
+ * True when either path names a secret file: contents are never sent
+ */
+hidden: boolean, 
+/**
  * Optional precomputed stats for omitted content
  */
 additions: number | null, deletions: number | null, repoId: string | null, };

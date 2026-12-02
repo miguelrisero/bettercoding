@@ -8,7 +8,10 @@ use git2::{BranchType, DiffOptions, Error as GitError, Reference, Remote, Reposi
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
-use utils::diff::{Diff, DiffChangeKind};
+use utils::{
+    diff::{Diff, DiffChangeKind},
+    path::is_refused_path,
+};
 
 mod cli;
 mod validation;
@@ -395,6 +398,14 @@ impl GitService {
         let workdir = repo.workdir()?;
         let abs_path = workdir.join(rel_path);
 
+        // Git stores a symlink as its target path. Never follow it: the target
+        // can be a secret file under an innocent name.
+        if std::fs::symlink_metadata(&abs_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return std::fs::read_link(&abs_path)
+                .ok()
+                .and_then(|target| target.to_str().map(str::to_string));
+        }
+
         // Read file from filesystem
         let bytes = match std::fs::read(&abs_path) {
             Ok(bytes) => bytes,
@@ -457,8 +468,14 @@ impl GitService {
             ChangeType::Unknown(_) => (e.old_path.clone(), Some(e.path.clone())),
         };
 
+        // Secret files keep their paths and change kind but never send contents.
+        let hidden = [&old_path_opt, &new_path_opt]
+            .into_iter()
+            .flatten()
+            .any(|path| is_refused_path(path));
+
         // Decide if we should omit content by size (either side)
-        let mut content_omitted = false;
+        let mut content_omitted = hidden;
         // Old side (from base tree)
         if let Some(ref oldp) = old_path_opt {
             let rel = std::path::Path::new(oldp);
@@ -544,6 +561,7 @@ impl GitService {
             old_content,
             new_content,
             content_omitted,
+            hidden,
             additions,
             deletions,
             repo_id: None,
