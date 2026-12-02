@@ -18,6 +18,7 @@ import {
 } from '@phosphor-icons/react';
 import { ApiError, workspaceFilesApi } from '@/shared/lib/api';
 import { cn, formatFileSize } from '@/shared/lib/utils';
+import { useIsMobile } from '@/shared/hooks/useIsMobile';
 import type { WorkspaceFileEntry } from 'shared/types';
 
 interface WorkspaceFilesPanelProps {
@@ -35,6 +36,7 @@ function joinPath(base: string, name: string): string {
 
 export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
   const [path, setPath] = useState('');
   const [uploadTarget, setUploadTarget] = useState<UploadTarget>('drop');
   const [isUploading, setIsUploading] = useState(false);
@@ -146,7 +148,8 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
           onClick={() => navigateTo('')}
           className={cn(
             'flex items-center hover:text-normal',
-            path === '' && 'text-normal'
+            path === '' && 'text-normal',
+            isMobile && 'touch-target'
           )}
           title="Workspace root"
         >
@@ -160,7 +163,8 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
               onClick={() => navigateTo(crumbTargetPath(index))}
               className={cn(
                 'truncate hover:text-normal',
-                index === crumbs.length - 1 && 'text-normal'
+                index === crumbs.length - 1 && 'text-normal',
+                isMobile && 'touch-target'
               )}
               title={crumb}
             >
@@ -171,7 +175,10 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
         <button
           type="button"
           onClick={() => refetch()}
-          className="ml-auto shrink-0 hover:text-normal"
+          className={cn(
+            'ml-auto shrink-0 hover:text-normal',
+            isMobile && 'touch-target'
+          )}
           title="Refresh"
         >
           <ArrowClockwiseIcon

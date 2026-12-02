@@ -483,6 +483,16 @@ html {
   }
 }
 
+/* Touch: a 44px minimum hit area for small controls. Components add this
+   class only in the phone layout (useIsMobile). */
+@media (pointer: coarse) {
+  .touch-target {
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
+  }
+}
+
 /* Inputs: celebration when the last open Input is answered */
 @keyframes input-done-pop {
   0% {

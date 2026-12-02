@@ -13,6 +13,7 @@ import type { Repo } from 'shared/types';
 import type { BranchItem, RepoItem } from '@/shared/types/selectionItems';
 import { repoApi } from '@/shared/lib/api';
 import { cn } from '@/shared/lib/utils';
+import { useIsMobile } from '@/shared/hooks/useIsMobile';
 import { useCreateMode } from '@/features/create-mode/model/useCreateMode';
 import { FolderPickerDialog } from '@/shared/dialogs/shared/FolderPickerDialog';
 import { SettingsDialog } from '@/shared/dialogs/settings/SettingsDialog';
@@ -75,6 +76,7 @@ export function CreateModeRepoPickerBar({
 }: CreateModeRepoPickerBarProps) {
   const { t } = useTranslation('common');
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
   const { repos, targetBranches, addRepo, removeRepo, setTargetBranch } =
     useCreateMode();
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
@@ -271,7 +273,10 @@ export function CreateModeRepoPickerBar({
                       type="button"
                       onClick={() => handleChangeBranch(repo)}
                       disabled={isBusy}
-                      className={repoRowButtonClassName}
+                      className={cn(
+                        repoRowButtonClassName,
+                        isMobile && 'touch-target'
+                      )}
                       title="Change branch"
                     >
                       {isChangingBranch ? (
@@ -288,7 +293,11 @@ export function CreateModeRepoPickerBar({
                       disabled={isBusy}
                       aria-label={`Remove ${repoDisplayName}`}
                       title={`Remove ${repoDisplayName}`}
-                      className={cn(repoRowButtonClassName, 'hover:text-error')}
+                      className={cn(
+                        repoRowButtonClassName,
+                        'hover:text-error',
+                        isMobile && 'touch-target'
+                      )}
                     >
                       <XIcon className="size-icon-xs" weight="bold" />
                     </button>

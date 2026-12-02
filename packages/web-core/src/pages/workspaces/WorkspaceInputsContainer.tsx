@@ -160,6 +160,7 @@ export function WorkspaceInputsContainer({
   workspaceId: string;
 }) {
   const host = useHostId();
+  const isMobile = useIsMobile();
   const sort = useUiPreferencesStore((s) => s.inputSort);
   const [showDone, setShowDone] = useState(false);
   const [cursor, setCursor] = useState('');
@@ -189,7 +190,8 @@ export function WorkspaceInputsContainer({
               key={String(isDone)}
               className={cn(
                 quietButton,
-                showDone === isDone && 'text-high underline'
+                showDone === isDone && 'text-high underline',
+                isMobile && 'touch-target'
               )}
               aria-pressed={showDone === isDone}
               onClick={() => {
