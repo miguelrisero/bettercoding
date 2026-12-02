@@ -315,12 +315,36 @@ fn forward_headers(
     builder.header(WEBRTC_RELAY_HEADER, "1")
 }
 
+/// The backend URI for a client-supplied `path`. The path must start with `/`
+/// and the URI is built from parts, so the path never changes the backend host
+/// or port.
+fn backend_uri(scheme: &str, local_backend_addr: SocketAddr, path: &str) -> Option<http::Uri> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    http::Uri::builder()
+        .scheme(scheme)
+        .authority(local_backend_addr.to_string())
+        .path_and_query(path)
+        .build()
+        .ok()
+}
+
 async fn proxy_request(
     http_client: &reqwest::Client,
     local_backend_addr: SocketAddr,
     request: DataChannelRequest,
 ) -> DataChannelResponse {
-    let url = format!("http://{}{}", local_backend_addr, request.path);
+    let Some(url) = backend_uri("http", local_backend_addr, &request.path) else {
+        tracing::warn!("Invalid path in data channel request");
+        return DataChannelResponse {
+            id: request.id,
+            status: 400,
+            headers: Default::default(),
+            body_b64: None,
+        };
+    };
+    let url = url.to_string();
 
     let method = match request.method.to_uppercase().as_str() {
         "GET" => reqwest::Method::GET,
@@ -448,8 +472,11 @@ async fn handle_ws_open(
 fn upstream_ws_request(
     local_backend_addr: SocketAddr,
     path: &str,
-) -> Result<ClientRequest, UpstreamWsConnectError> {
-    let mut request = format!("ws://{local_backend_addr}{path}").into_client_request()?;
+) -> Result<ClientRequest, WebRtcError> {
+    let uri = backend_uri("ws", local_backend_addr, path).ok_or(WebRtcError::InvalidRequestPath)?;
+    let mut request = uri
+        .into_client_request()
+        .map_err(UpstreamWsConnectError::from)?;
     request
         .headers_mut()
         .insert(WEBRTC_RELAY_HEADER, http::HeaderValue::from_static("1"));
@@ -525,5 +552,41 @@ mod tests {
             upstream_ws_request(SocketAddr::from(([127, 0, 0, 1], 1)), "/api/files?x=1").unwrap();
         assert_eq!(request.uri(), "ws://127.0.0.1:1/api/files?x=1");
         assert_eq!(request.headers()[WEBRTC_RELAY_HEADER], "1");
+    }
+
+    #[test]
+    fn backend_uri_keeps_the_backend_host_and_port() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        for path in ["@127.0.0.1:5173/x", "127.0.0.1:5173/x", "", "x"] {
+            assert!(backend_uri("http", addr, path).is_none(), "{path}");
+            assert!(upstream_ws_request(addr, path).is_err(), "{path}");
+        }
+        for path in ["/api/x?y=1", "//127.0.0.1:5173/x", "/@127.0.0.1:5173/x"] {
+            let uri = backend_uri("http", addr, path).unwrap().to_string();
+            let url = reqwest::Url::parse(&uri).unwrap();
+            assert_eq!(
+                (url.host_str(), url.port()),
+                (Some("127.0.0.1"), Some(1)),
+                "{path}"
+            );
+            assert_eq!(&uri["http://127.0.0.1:1".len()..], path);
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_request_path_gets_400() {
+        let response = proxy_request(
+            &reqwest::Client::new(),
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            DataChannelRequest {
+                id: Uuid::nil(),
+                method: "GET".to_string(),
+                path: "@127.0.0.1:5173/api/files".to_string(),
+                headers: HashMap::new(),
+                body_b64: None,
+            },
+        )
+        .await;
+        assert_eq!(response.status, 400);
     }
 }

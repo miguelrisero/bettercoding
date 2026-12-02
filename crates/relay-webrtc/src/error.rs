@@ -18,6 +18,8 @@ pub enum WebRtcError {
     ConnectUpstreamWs(#[from] ws_bridge::UpstreamWsConnectError),
     #[error("WebRTC data-channel send queue is closed")]
     DataChannelSendQueueClosed,
+    #[error("Invalid relayed request path")]
+    InvalidRequestPath,
     #[error(transparent)]
     WsBridge(#[from] ws_bridge::WsBridgeError),
 }
