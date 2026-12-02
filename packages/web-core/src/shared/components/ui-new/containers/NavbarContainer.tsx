@@ -274,8 +274,8 @@ export function NavbarContainer({
         type="button"
         className={
           cliActive
-            ? 'flex items-center justify-center text-brand'
-            : 'flex items-center justify-center text-low hover:text-normal'
+            ? 'flex size-11 items-center justify-center text-brand'
+            : 'flex size-11 items-center justify-center text-low hover:text-normal'
         }
         onClick={() => handleExecuteAction(Actions.ToggleCliMode)}
         aria-label={getActionTooltip(Actions.ToggleCliMode, actionCtx)}

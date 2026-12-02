@@ -4830,10 +4830,12 @@ async fn guarded_restore_rejects_wrong_processes(
                 )
                 .unwrap();
                 let receipts = receipts.as_ref().unwrap();
-                // The HTTP waiter starts before restore. The helper's clock starts at spawn.
-                // The receipt follows the helper's cleanup of both processes.
+                // The HTTP waiter starts before restore. The helper's clock starts at spawn,
+                // which precedes this response, so its 30 s CLAUDE_CONFIRMATION_TIMEOUT
+                // (local-deployment pty.rs) ends within 30 s. The receipt follows the helper's
+                // cleanup of both processes (2 s TERM grace) and its reservation release.
                 let helper_deadline =
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(30 + 10);
                 tokio::time::timeout_at(helper_deadline, async {
                     while !receipts.join("finished").is_file() {
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
