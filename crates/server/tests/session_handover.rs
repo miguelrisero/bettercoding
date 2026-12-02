@@ -525,7 +525,7 @@ exec /usr/bin/tmux "$@"
         let payload = json!({ "workspace_id": workspace.id, "expected_binding_id": binding.id, "successor_session_id": sessions[1].id,
             "fallback_session_id": native, "initial_prompt": "/goal Read context.txt", "request_id": scenario, "confirm_deadline_secs": 900 });
         if scenario == "expired_successor_fence" {
-            // The successor execs first, so the poll never sees a `claude --session-id` process.
+            // The successor execs first. A short window remains while the fake still runs as `claude`.
             let stall = "#!/bin/sh\ncase \" $* \" in *\" --session-id \"*) exec /bin/sh -c ': > successor-stalled; while [ ! -f successor-exit ]; do /bin/sleep 0.05; done; exit 23';; esac\n";
             fs::write(
                 &fake,

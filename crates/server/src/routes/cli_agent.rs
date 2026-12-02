@@ -385,21 +385,28 @@ async fn restart_agent(
             Err(error) => {
                 // An ambiguous transport failure can leave the helper running.
                 if let Some(attempt) = &resume {
-                    if matches!(error, PtyError::CliRespawnRejected(_)) {
+                    if matches!(
+                        error,
+                        PtyError::CliRespawnRejected(_) | PtyError::AgentRunning
+                    ) {
                         attempt.discard_unlaunched();
                     } else {
                         helper_owns_reservation = true;
                     }
                 }
-                return Err(ApiError::BadGateway(error.to_string()));
+                return Err(match error {
+                    PtyError::AgentRunning => ApiError::Conflict(error.to_string()),
+                    error => ApiError::BadGateway(error.to_string()),
+                });
             }
         };
         helper_owns_reservation = resume.is_some();
-        if let Some(attempt) = resume {
-            attempt
-                .wait(workspace_id, Some(pane_id))
-                .await
-                .map_err(|error| ApiError::from_pty_or(error, ApiError::BadGateway))?;
+        if let Some(attempt) = resume
+            && let Err(error) = attempt.wait(workspace_id, Some(pane_id)).await
+        {
+            // A refused attempt has no helper left to release the fence.
+            helper_owns_reservation = !matches!(error, PtyError::ClaudeResumeBlocked(_));
+            return Err(ApiError::from_pty_or(error, ApiError::BadGateway));
         }
         if let Some(binding) =
             CliPaneBinding::find_active_for_workspace(&deployment.db().pool, workspace_id).await?

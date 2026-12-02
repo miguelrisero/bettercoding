@@ -2624,10 +2624,15 @@ pub async fn respawn_checked_claude_pane(
             .map_err(|error| PtyError::CliRespawnRejected(error.to_string()))?,
         None => None,
     };
-    if absent != Some(false) {
-        return Err(PtyError::CliRespawnRejected(
-            "The checked restart pane changed or has a live Claude process".into(),
-        ));
+    match absent {
+        Some(false) => {}
+        // A Claude that started after the holder check owns the pane.
+        Some(true) => return Err(PtyError::AgentRunning),
+        None => {
+            return Err(PtyError::CliRespawnRejected(
+                "The checked restart pane changed or could not be read".into(),
+            ));
+        }
     }
     respawn_exact_pane(
         socket,
@@ -4980,6 +4985,9 @@ pub enum PtyError {
     CreateFailed(String),
     #[error("{0}")]
     CliRespawnRejected(String),
+    /// A live agent owns the pane that a restart would replace.
+    #[error("The agent is already running in this workspace")]
+    AgentRunning,
     /// The guarded Claude resume refused the launch.
     #[error("{0}")]
     ClaudeResumeBlocked(String),
@@ -5975,7 +5983,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn server_executable_pins_this_process_image() {
+    fn server_executable_runs_here_from_the_startup_path() {
         let startup = std::env::current_exe().unwrap();
         assert!(server_executable().unwrap().runs_in(std::process::id()));
         assert_eq!(server_executable_path(), Some(startup));

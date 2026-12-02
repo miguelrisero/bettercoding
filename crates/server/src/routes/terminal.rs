@@ -1036,6 +1036,13 @@ async fn spawn_cli_terminal(
             if !helper_owns_reservation {
                 attempt.discard_unlaunched();
             }
+            // A refused attempt has no helper left to release the fence.
+            if matches!(
+                &spawned,
+                Err(ApiError::Pty(PtyError::ClaudeResumeBlocked(_)))
+            ) {
+                helper_owns_reservation = false;
+            }
         }
         let spawned = spawned?;
         if cli_tmux_available()
