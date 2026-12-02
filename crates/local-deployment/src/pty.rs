@@ -6448,10 +6448,12 @@ mod tests {
         let resume = ["claude", "--resume", "fixture"].map(str::to_owned);
         let other_resume = ["claude", "--resume", "other"].map(str::to_owned);
         let title = ["claude: running"].map(str::to_owned);
+        let shell = ["/bin/sh", "-c", "read -r gate"].map(str::to_owned);
         for (comm, argv, expected) in [
             (Some("claude"), Some(resume.as_slice()), Claude),
             (Some("claude"), Some(other_resume.as_slice()), NotClaude),
             (Some("claude"), Some(title.as_slice()), Unknown),
+            (Some("claude"), Some(shell.as_slice()), Unknown),
             (Some("sh"), Some(resume.as_slice()), NotClaude),
             (Some("sh"), Some(&[]), Unknown),
             (Some("sh"), None, Unknown),
