@@ -57,11 +57,9 @@ async fn diff_snapshots(url: &str, marker: Option<&'static str>) -> HashMap<Stri
                 .expect("diff stream closed before both snapshots")
                 .expect("diff frame failed")
                 .into_text()
-                .ok()
-                .expect("expected a text frame");
+                .unwrap_or_else(|_| panic!("expected a text frame"));
             let frame: Value = serde_json::from_str(text.as_str())
-                .ok()
-                .expect("expected a JSON frame");
+                .unwrap_or_else(|_| panic!("expected a JSON frame"));
             let patch = &frame["JsonPatch"][0];
             if patch["op"] == "replace"
                 && let Some(repo) = patch["path"]
