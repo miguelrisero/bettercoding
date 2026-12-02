@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  PREVIEW_SANDBOX,
   PREVIEW_TEXT_BYTES,
   clearStaleFileHash,
+  closeFileViewer,
   readPreview,
-} from './workspaceFileViewer';
+} from './filePreview';
 
 function preview(
   body: string | null,
@@ -130,20 +132,52 @@ describe('readPreview', () => {
   });
 });
 
-describe('clearStaleFileHash', () => {
+describe('PREVIEW_SANDBOX', () => {
+  it('lets HTML and SVG run scripts only, in an opaque origin', () => {
+    expect(PREVIEW_SANDBOX).toBe('allow-scripts');
+  });
+});
+
+function stubWindow(href: string) {
+  const replaceState = vi.fn();
+  const back = vi.fn();
+  const state = { router: 1 };
+  vi.stubGlobal('window', {
+    location: { href, hash: new URL(href).hash },
+    history: { state, replaceState, back },
+  });
+  return { replaceState, back, state };
+}
+
+describe('closeFileViewer', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  function stubWindow(href: string) {
-    const replaceState = vi.fn();
-    const state = { router: 1 };
-    vi.stubGlobal('window', {
-      location: { href, hash: new URL(href).hash },
-      history: { state, replaceState },
-    });
-    return { replaceState, state };
-  }
+  it('closes by state, then drops the #file history entry', () => {
+    const { back } = stubWindow('http://localhost/workspaces/w#file');
+    const close = vi.fn();
+    closeFileViewer(close);
+    expect(close).toHaveBeenCalledOnce();
+    expect(back).toHaveBeenCalledOnce();
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(
+      back.mock.invocationCallOrder[0]
+    );
+  });
+
+  it('closes without going back when the #file entry is gone', () => {
+    const { back } = stubWindow('http://localhost/workspaces/w');
+    const close = vi.fn();
+    closeFileViewer(close);
+    expect(close).toHaveBeenCalledOnce();
+    expect(back).not.toHaveBeenCalled();
+  });
+});
+
+describe('clearStaleFileHash', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
 
   it('drops a stale #file hash and keeps the history state', () => {
     const { replaceState, state } = stubWindow(

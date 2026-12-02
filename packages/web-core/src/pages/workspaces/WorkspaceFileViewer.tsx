@@ -11,7 +11,7 @@ import { useTheme } from '@/shared/hooks/useTheme';
 import { workspaceFilesApi } from '@/shared/lib/api';
 import { makeLocalApiRequest } from '@/shared/lib/localApiTransport';
 import { getActualTheme } from '@/shared/lib/theme';
-import { readPreview } from './workspaceFileViewer';
+import { PREVIEW_SANDBOX, readPreview } from './filePreview';
 
 interface WorkspaceFileViewerProps {
   workspaceId: string;
@@ -119,7 +119,7 @@ export function WorkspaceFileViewer({
       <iframe
         src={previewUrl}
         title={name}
-        sandbox={data.kind === 'sandbox' ? 'allow-scripts' : undefined}
+        sandbox={data.kind === 'sandbox' ? PREVIEW_SANDBOX : undefined}
         className="block size-full border-0 bg-white"
       />
     );

@@ -20,7 +20,7 @@ import { ApiError, workspaceFilesApi } from '@/shared/lib/api';
 import { cn, formatFileSize } from '@/shared/lib/utils';
 import type { WorkspaceFileEntry } from 'shared/types';
 import { WorkspaceFileViewer } from './WorkspaceFileViewer';
-import { clearStaleFileHash } from './workspaceFileViewer';
+import { clearStaleFileHash, closeFileViewer } from './filePreview';
 
 interface WorkspaceFilesPanelProps {
   workspaceId: string;
@@ -51,7 +51,6 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
   const [viewing, setViewing] = useState<string | null>(null);
 
   useEffect(() => {
-    clearStaleFileHash();
     const onHashChange = () => {
       if (window.location.hash !== '#file') setViewing(null);
     };
@@ -65,12 +64,10 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
     setViewing(filePath);
   }, []);
 
-  const closeFile = useCallback(() => {
-    // Close by state first: a link followed in a preview frame adds history
-    // entries, so Back alone may not reach the `#file` entry.
-    setViewing(null);
-    if (window.location.hash === '#file') window.history.back();
-  }, []);
+  const closeFile = useCallback(
+    () => closeFileViewer(() => setViewing(null)),
+    []
+  );
 
   const {
     data: listing,

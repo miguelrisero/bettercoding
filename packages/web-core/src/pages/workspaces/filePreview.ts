@@ -1,6 +1,9 @@
 /** Text and Markdown previews read at most this many bytes. */
 export const PREVIEW_TEXT_BYTES = 1048576;
 
+/** Sandbox tokens for HTML and SVG previews: scripts run in an opaque origin. */
+export const PREVIEW_SANDBOX = 'allow-scripts';
+
 const MARKDOWN = /\.(md|markdown)$/i;
 
 export type FilePreviewKind =
@@ -42,6 +45,16 @@ export function clearStaleFileHash() {
   const url = new URL(window.location.href);
   url.hash = '';
   window.history.replaceState(window.history.state, '', url);
+}
+
+/**
+ * Close the viewer by state first, then drop its `#file` history entry. A link
+ * followed in a preview frame adds history entries, so Back alone may not
+ * reach the `#file` entry.
+ */
+export function closeFileViewer(close: () => void) {
+  close();
+  if (window.location.hash === '#file') window.history.back();
 }
 
 /** Classify a ranged preview response and read its text when it shows inline. */
