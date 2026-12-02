@@ -32,34 +32,46 @@ use db::{
 use uuid::Uuid;
 
 use crate::pty::{
-    CliPromptDelivery, capture_cli_pane, cli_tmux_available, cli_tmux_session_exists,
-    list_cli_tmux_sessions, now_unix_secs, send_cli_keys,
+    CliPromptDelivery, LockedCliPane, capture_cli_pane, cli_tmux_available, list_cli_tmux_sessions,
+    now_unix_secs,
 };
 
 /// What the supervisor reads from and types into CLI panes. Production uses
 /// tmux; tests use a fake, so no test touches a real tmux server.
 trait Panes {
+    /// A live agent pane, pinned while the workspace's send lock is held.
+    type Pinned;
     /// Workspaces with a live CLI tmux session.
     async fn sessions(&self) -> Result<Vec<Uuid>, String>;
-    async fn exists(&self, workspace_id: Uuid) -> bool;
     async fn capture(&self, workspace_id: Uuid) -> Option<String>;
     /// Unix seconds of the last client keystroke or attach on the session.
     /// tmux sends (`send-keys`, `paste-buffer`) do not move it.
     async fn last_input(&self, workspace_id: Uuid) -> Option<i64>;
-    /// Type and submit `text`. `true` when the text reached the pane.
-    async fn send(&self, workspace_id: Uuid, text: &str) -> bool;
+    /// Take the workspace's send lock and pin the pane its agent owns. `None`
+    /// when no agent owns a live pane.
+    async fn pin(&self, workspace_id: Uuid) -> Option<Self::Pinned>;
+    async fn capture_pinned(&self, pane: &Self::Pinned) -> Option<String>;
+    /// Type and submit `text` into the pinned pane.
+    async fn send_pinned(&self, pane: &Self::Pinned, text: &str) -> Sent;
+}
+
+/// How far a send into a pane got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// The text reached the pane.
+    Delivered,
+    /// The send ran, and the text may not have reached the pane.
+    Failed,
 }
 
 struct Tmux;
 
 impl Panes for Tmux {
+    type Pinned = LockedCliPane;
+
     async fn sessions(&self) -> Result<Vec<Uuid>, String> {
         let sessions = list_cli_tmux_sessions().await?;
         Ok(sessions.into_iter().map(|(wid, _, _)| wid).collect())
-    }
-
-    async fn exists(&self, workspace_id: Uuid) -> bool {
-        cli_tmux_session_exists(workspace_id).await
     }
 
     async fn capture(&self, workspace_id: Uuid) -> Option<String> {
@@ -76,8 +88,20 @@ impl Panes for Tmux {
         Some(now_unix_secs() - idle_secs)
     }
 
-    async fn send(&self, workspace_id: Uuid, text: &str) -> bool {
-        send_cli_keys(workspace_id, text).await
+    async fn pin(&self, workspace_id: Uuid) -> Option<LockedCliPane> {
+        LockedCliPane::lock(workspace_id).await
+    }
+
+    async fn capture_pinned(&self, pane: &LockedCliPane) -> Option<String> {
+        pane.capture().await
+    }
+
+    async fn send_pinned(&self, pane: &LockedCliPane, text: &str) -> Sent {
+        if pane.send(text).await.delivered() {
+            Sent::Delivered
+        } else {
+            Sent::Failed
+        }
     }
 }
 
@@ -466,42 +490,14 @@ async fn deliver_wakeup<P: Panes>(
 }
 
 /// Send an automatic retry at most once, and only while retries are allowed
-/// and the agent still waits on the same limit with an empty prompt.
+/// and the agent still waits on the same limit, at the same stop, with an
+/// empty prompt.
 async fn deliver_retry<P: Panes>(
     pool: &sqlx::SqlitePool,
     panes: &P,
     wakeup: &ScheduledWakeup,
 ) -> Result<(), sqlx::Error> {
     let wid = wakeup.workspace_id;
-    // The user may have turned the loop OFF or archived the workspace since.
-    if !LoopAutomation::get(pool, wid)
-        .await?
-        .is_some_and(|policy| policy.retries_allowed())
-    {
-        ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
-        return Ok(());
-    }
-
-    // A retry waits for a live pane, where turning the loop OFF still cancels
-    // it. It never parks on a session row, where OFF could not cancel it.
-    if !panes.exists(wid).await {
-        return Ok(());
-    }
-
-    // Re-prompt only while the SAME kind of limit still shows: a resumed agent
-    // must not be interrupted, and an overload retry must not fire into a
-    // different limit. An `Unknown` kind matches no signal and skips itself. A
-    // failed capture is transient, so the retry stays pending.
-    let Some(pane) = panes.capture(wid).await else {
-        tracing::warn!("loop: pane capture failed for due wake-up on workspace {wid}");
-        return Ok(());
-    };
-    let same_limit = detect_limit(&pane).is_some_and(|sig| sig.wakeup_kind() == wakeup.kind);
-    if !same_limit || !agent_waits_on_limit(pool, panes, wid, Some(wakeup.created_at)).await? {
-        ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
-        return Ok(());
-    }
-
     let Some(_claim) = CliPromptDelivery::try_claim(wid) else {
         tracing::debug!("loop: prompt delivery in flight for workspace {wid}; deferring wake-up");
         return Ok(());
@@ -510,32 +506,63 @@ async fn deliver_retry<P: Panes>(
         return Ok(());
     }
 
-    // Re-check and send under the gate that OFF and archive take, so neither
-    // can land between this check and the send.
+    // Check and send under the gate that OFF and archive take, and under the
+    // pane's send lock, so no OFF, archive, other sender or pane swap lands
+    // between the check and the send.
     let _gate = retry_gate().await;
-    let policy = LoopAutomation::get(pool, wid).await?;
-    // Claiming fails when OFF deleted the row, and a claimed row is never sent twice.
-    let claimed = ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
-    let Some(policy) = policy.filter(|policy| claimed && policy.retries_allowed()) else {
+    let Some(policy) = LoopAutomation::get(pool, wid)
+        .await?
+        .filter(LoopAutomation::retries_allowed)
+    else {
+        // The user turned the loop OFF or archived the workspace since.
+        ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
         return Ok(());
     };
+    // A retry waits for a live agent pane, where turning the loop OFF still
+    // cancels it. It never parks on a session row, where OFF could not cancel it.
+    let Some(pane) = panes.pin(wid).await else {
+        return Ok(());
+    };
+    // A failed capture is transient, so the retry stays pending.
+    let Some(content) = panes.capture_pinned(&pane).await else {
+        tracing::warn!("loop: pane capture failed for due wake-up on workspace {wid}");
+        return Ok(());
+    };
+    // A resumed agent must not be interrupted, an overload retry must not fire
+    // into a different limit, and a typed draft must not be submitted. An
+    // `Unknown` kind matches no signal and skips itself.
+    let same_limit =
+        detect_limit(&content).is_some_and(|signal| signal.wakeup_kind() == wakeup.kind);
+    if !same_limit
+        || empty_prompt_box(&content.lines().collect::<Vec<_>>()).is_none()
+        || !agent_waits_on_limit(pool, panes, wid, Some(wakeup.created_at)).await?
+    {
+        ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
+        return Ok(());
+    }
+
+    // Claiming fails when OFF deleted the row, and a claimed row is never sent twice.
+    if !ScheduledWakeup::mark_fired(pool, wakeup.id).await? {
+        return Ok(());
+    }
     let prompt = wakeup.prompt.clone().unwrap_or(policy.continuation_prompt);
     // Every send counts one attempt, so the attempt cap also bounds failed
     // sends. A failed retry is dropped, never resent.
     LoopAutomation::increment_attempts(pool, wid).await?;
-    if panes.send(wid, &prompt).await {
-        tracing::info!(
+    match panes.send_pinned(&pane, &prompt).await {
+        Sent::Delivered => tracing::info!(
             "loop: delivered {} wake-up to workspace {wid}",
             wakeup.kind.as_str()
-        );
-    } else {
-        tracing::warn!("loop: automatic retry to workspace {wid} not delivered; attempt counted");
+        ),
+        Sent::Failed => tracing::warn!(
+            "loop: automatic retry to workspace {wid} not delivered; attempt counted"
+        ),
     }
     Ok(())
 }
 
 /// Deliver a user-scheduled wake-up. It is the user's explicit prompt, so it
-/// re-parks for the next attach when the pane is gone or the send fails.
+/// re-parks for the next attach when no agent pane is live or the send fails.
 async fn deliver_manual<P: Panes>(
     pool: &sqlx::SqlitePool,
     panes: &P,
@@ -550,9 +577,9 @@ async fn deliver_manual<P: Panes>(
         ),
     };
 
-    // The tmux session may have exited before the wake-up came due: re-park so
-    // the next attach delivers it.
-    if !panes.exists(wid).await {
+    // The agent may have exited before the wake-up came due: re-park so the
+    // next attach delivers it.
+    let Some(pane) = panes.pin(wid).await else {
         let outcome = repark_prompt(pool, wid, &prompt).await;
         if wakeup_stays_pending(&outcome) {
             // Not re-parked and not deliverable now (transient DB error, or
@@ -567,7 +594,7 @@ async fn deliver_manual<P: Panes>(
         tracing::info!("loop: workspace {wid} session gone; re-park outcome {outcome:?}");
         ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
         return Ok(());
-    }
+    };
 
     // Serialize with any in-flight parked-prompt delivery (terminal attach):
     // two concurrent paste+Enter pairs into the same pane would interleave
@@ -580,7 +607,7 @@ async fn deliver_manual<P: Panes>(
         return Ok(());
     }
 
-    if panes.send(wid, &prompt).await {
+    if panes.send_pinned(&pane, &prompt).await == Sent::Delivered {
         tracing::info!("loop: delivered manual wake-up to workspace {wid}");
     } else {
         // Delivery failed (e.g. tmux rejected an over-long send). Re-park the
@@ -598,16 +625,16 @@ async fn deliver_manual<P: Panes>(
     Ok(())
 }
 
-/// Whether the agent waits on a limit with an empty prompt. Its last hook
-/// report must be an API-error stop (Claude's `StopFailure`), and no client may
-/// have typed or attached after `since` or the stop, whichever is earlier. An
-/// unknown input time counts as input. The raw phase is used without the
-/// display TTL, because a usage limit can outlast that TTL.
+/// Whether the agent still waits at the stop a limit caused. Its last hook
+/// report must be an API-error stop (Claude's `StopFailure`) made no later than
+/// `stopped_by`, when given, and no client may have typed or attached since
+/// that stop. An unknown input time counts as input. The raw phase is used
+/// without the display TTL, because a usage limit can outlast that TTL.
 async fn agent_waits_on_limit<P: Panes>(
     pool: &sqlx::SqlitePool,
     panes: &P,
     wid: Uuid,
-    since: Option<DateTime<Utc>>,
+    stopped_by: Option<DateTime<Utc>>,
 ) -> Result<bool, sqlx::Error> {
     let Some(activity) = WorkspaceCliActivity::find_by_workspace_id(pool, wid).await? else {
         return Ok(false);
@@ -617,11 +644,45 @@ async fn agent_waits_on_limit<P: Panes>(
     else {
         return Ok(false);
     };
-    let since = since.map_or(stopped_at, |at| at.min(stopped_at));
+    // A later stop is not the one that scheduled the retry.
+    if stopped_by.is_some_and(|at| stopped_at > at) {
+        return Ok(false);
+    }
     Ok(panes
         .last_input(wid)
         .await
-        .is_some_and(|input| input < since.timestamp()))
+        .is_some_and(|input| input < stopped_at.timestamp()))
+}
+
+/// Index of the top border of Claude Code's input box when the box holds no
+/// draft. Claude Code 2.1.334 draws the box as a border line, a line that
+/// starts with its pointer (`❯`, or `>` without Unicode), any further draft
+/// lines, and a border line. `None` when no box shows or it holds any text,
+/// placeholder text included.
+fn empty_prompt_box(lines: &[&str]) -> Option<usize> {
+    let pointer = (1..lines.len())
+        .rev()
+        .find(|&i| is_box_border(lines[i - 1]) && pointer_text(lines[i]).is_some())?;
+    let bottom = (pointer + 1..lines.len()).find(|&i| is_box_border(lines[i]))?;
+    let draft_empty = pointer_text(lines[pointer]).is_some_and(|text| text.trim().is_empty())
+        && lines[pointer + 1..bottom]
+            .iter()
+            .all(|line| line.trim().is_empty());
+    draft_empty.then_some(pointer - 1)
+}
+
+/// The text after Claude Code's prompt pointer, if `line` starts with one.
+fn pointer_text(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    line.strip_prefix('❯').or_else(|| line.strip_prefix('>'))
+}
+
+fn is_box_border(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty()
+        && line
+            .chars()
+            .all(|c| matches!(c, '─' | '╭' | '╮' | '╰' | '╯'))
 }
 
 /// "Parked prompt delivers first": a wake-up sent ahead of an undelivered

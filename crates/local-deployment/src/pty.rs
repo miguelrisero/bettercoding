@@ -4258,6 +4258,56 @@ pub async fn send_cli_keys_to_confirmed_claude(
     }
 }
 
+/// A workspace's live agent pane, pinned by ID while the workspace's send lock
+/// is held, so a caller reads the pane and sends to that same pane with no
+/// other sender in between. Dropping it releases the lock. The caller's task
+/// must not be cancelled mid-send (the loop supervisor runs each tick in its
+/// own task).
+pub struct LockedCliPane {
+    target: CliTmuxTarget,
+    pane: String,
+    program: &'static str,
+    _send_lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl LockedCliPane {
+    /// Take the workspace's send lock and pin the pane a CLI agent owns.
+    /// `None` when tmux is unreadable or no agent owns the pane.
+    pub async fn lock(workspace_id: Uuid) -> Option<Self> {
+        let target = locate_cli_tmux_target(workspace_id).await?;
+        let send_lock = cli_send_lock(workspace_id).lock_owned().await;
+        let (pane, pid) = selected_cli_pane(&target).await?;
+        let listing = process_listing().await?;
+        let program = owner_among(&listing, pid, CLI_AGENT_PROGRAMS)?;
+        Some(Self {
+            target,
+            pane,
+            program,
+            _send_lock: send_lock,
+        })
+    }
+
+    /// The pinned pane's visible content.
+    pub async fn capture(&self) -> Option<String> {
+        let output = run_cli_tmux(&[
+            "-L",
+            &self.target.socket,
+            "capture-pane",
+            "-p",
+            "-t",
+            &self.pane,
+        ])
+        .await
+        .ok()?;
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Paste `text` into the pinned pane and submit it.
+    pub async fn send(&self, text: &str) -> CliSendResult {
+        send_cli_keys_locked(&self.target, &self.pane, self.program, text).await
+    }
+}
+
 pub async fn confirmed_claude_still_in_pane(
     target: &CliTmuxTarget,
     confirmed: &ConfirmedClaudePane,
