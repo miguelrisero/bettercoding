@@ -4,18 +4,22 @@
 //! Every list/download/zip/upload handler routes filesystem access through these
 //! helpers so the rules live in exactly one auditable place. The core guarantee:
 //! a caller-supplied relative path can never escape the workspace worktree root,
-//! reach git/control directories, or follow a symlink out of bounds.
+//! reach git/control directories or secret file names (see `is_refused` in
+//! `crates/utils/src/path.rs`), or follow a symlink out of bounds.
 //!
 //! These helpers return `Result<_, ApiError>`; `ApiError` is a large enum, so
 //! `clippy::result_large_err` is allowed module-wide (matching `error.rs`'s
 //! per-fn allows) rather than boxing it through every call site.
 #![allow(clippy::result_large_err)]
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
+};
 
 use services::services::file::FileError;
 // The refused-name rule is shared with the workspace diff stream (crates/git).
-pub use utils::path::{is_denied_component, is_refused, is_secret_name};
+pub use utils::path::{is_refused, is_secret_name};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -54,6 +58,19 @@ pub fn is_hidden(name: &str) -> bool {
     name.starts_with('.') && name != UPLOADS_DIR
 }
 
+/// Check one path segment: 400 for non-UTF-8, then 403 if it is refused under
+/// `parent`. On success the segment becomes the next segment's parent.
+fn refuse_segment<'a>(parent: &mut Option<&'a str>, seg: &'a OsStr) -> Result<(), ApiError> {
+    let s = seg
+        .to_str()
+        .ok_or_else(|| ApiError::BadRequest("Invalid path encoding".to_string()))?;
+    if is_refused(*parent, s) {
+        return Err(refused_error());
+    }
+    *parent = Some(s);
+    Ok(())
+}
+
 /// Validate a caller-supplied relative path string. Rejects absolute paths,
 /// `..`/root/prefix components, non-UTF-8 segments, and refused components
 /// (see [`is_refused`]). `.`/empty segments are ignored. Returns the cleaned
@@ -64,13 +81,7 @@ fn validate_relative(rel: &str) -> Result<PathBuf, ApiError> {
     for comp in Path::new(rel).components() {
         match comp {
             Component::Normal(seg) => {
-                let s = seg
-                    .to_str()
-                    .ok_or_else(|| ApiError::BadRequest("Invalid path encoding".to_string()))?;
-                if is_refused(parent, s) {
-                    return Err(refused_error());
-                }
-                parent = Some(s);
+                refuse_segment(&mut parent, seg)?;
                 out.push(seg);
             }
             Component::CurDir => {}
@@ -115,13 +126,7 @@ pub fn resolve_existing_path(base: &Path, rel: &str) -> Result<PathBuf, ApiError
     let mut parent = None;
     for comp in canonical_rel.components() {
         if let Component::Normal(seg) = comp {
-            let s = seg
-                .to_str()
-                .ok_or_else(|| ApiError::BadRequest("Invalid path encoding".to_string()))?;
-            if is_refused(parent, s) {
-                return Err(refused_error());
-            }
-            parent = Some(s);
+            refuse_segment(&mut parent, seg)?;
         }
     }
 
@@ -141,9 +146,9 @@ pub fn resolve_existing_dir(base: &Path, rel: &str) -> Result<PathBuf, ApiError>
 }
 
 /// Reduce a multipart-supplied filename to a safe basename: strips any directory
-/// components, rejects empty/`..`/separators/NUL, over-long names, and denied
-/// names (e.g. a file literally named `.git`).
-pub fn safe_basename(raw: &str) -> Result<String, ApiError> {
+/// components, rejects empty/`..`/separators/NUL, over-long names, and names
+/// refused under the target folder named `parent` (see [`is_refused`]).
+pub fn safe_basename(parent: Option<&str>, raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     let base = Path::new(trimmed)
         .file_name()
@@ -160,10 +165,8 @@ pub fn safe_basename(raw: &str) -> Result<String, ApiError> {
     {
         return Err(ApiError::BadRequest("Invalid file name".to_string()));
     }
-    if is_denied_component(base) {
-        return Err(ApiError::Forbidden(format!(
-            "A file named '{base}' is not allowed"
-        )));
+    if is_refused(parent, base) {
+        return Err(refused_error());
     }
     Ok(base.to_string())
 }
@@ -250,13 +253,20 @@ pub fn valid_input_slug(slug: &str) -> bool {
 }
 
 /// Require a regular file, including for absolute agent-supplied link paths.
+/// An absolute path under `base` is stripped lexically, so the refusal check
+/// runs before any filesystem call and a refused name gets the same 403
+/// whether or not it exists. Only other absolute paths are canonicalized.
 pub fn resolve_link_path(base: &Path, path: &str) -> Result<PathBuf, ApiError> {
     let relative = if Path::new(path).is_absolute() {
-        let canonical =
-            std::fs::canonicalize(path).map_err(|_| ApiError::File(FileError::NotFound))?;
-        canonical
-            .strip_prefix(base)
-            .map_err(|_| ApiError::BadRequest("Path is outside the workspace".to_string()))?
+        let inside = match Path::new(path).strip_prefix(base) {
+            Ok(inside) => inside.to_path_buf(),
+            Err(_) => std::fs::canonicalize(path)
+                .map_err(|_| ApiError::File(FileError::NotFound))?
+                .strip_prefix(base)
+                .map_err(|_| ApiError::BadRequest("Path is outside the workspace".to_string()))?
+                .to_path_buf(),
+        };
+        inside
             .to_str()
             .ok_or_else(|| ApiError::BadRequest("Invalid path encoding".to_string()))?
             .to_string()
@@ -424,6 +434,24 @@ mod tests {
             &resolve_link_path(&base, outside.path().to_str().unwrap()).unwrap_err()
         ));
         assert!(resolve_link_path(&base, "").is_err());
+    }
+
+    #[test]
+    fn absolute_link_refusal_does_not_depend_on_existence() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let absolute = base.join(".env");
+        for exists in [false, true] {
+            if exists {
+                fs::write(&absolute, b"x").unwrap();
+            }
+            let err = resolve_link_path(&base, absolute.to_str().unwrap()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                refused_error().to_string(),
+                "exists={exists}"
+            );
+        }
     }
 
     fn is_bad_request(err: &ApiError) -> bool {
@@ -645,20 +673,20 @@ mod tests {
 
     #[test]
     fn safe_basename_strips_dirs_and_rejects_traversal() {
-        assert_eq!(safe_basename("report.txt").unwrap(), "report.txt");
-        assert_eq!(safe_basename("a/b/c.txt").unwrap(), "c.txt");
-        assert_eq!(safe_basename("  spaced.bin  ").unwrap(), "spaced.bin");
+        assert_eq!(safe_basename(None, "report.txt").unwrap(), "report.txt");
+        assert_eq!(safe_basename(None, "a/b/c.txt").unwrap(), "c.txt");
+        assert_eq!(safe_basename(None, "  spaced.bin  ").unwrap(), "spaced.bin");
         // Traversal components are stripped to a safe basename (lands in the
         // target dir, never escapes it), not rejected.
-        assert_eq!(safe_basename("../escape").unwrap(), "escape");
-        assert_eq!(safe_basename("../../etc/passwd").unwrap(), "passwd");
+        assert_eq!(safe_basename(None, "../escape").unwrap(), "escape");
+        assert_eq!(safe_basename(None, "../../etc/passwd").unwrap(), "passwd");
         // A path that reduces to nothing usable IS rejected.
-        assert!(safe_basename("..").is_err());
-        assert!(safe_basename("a/b/..").is_err());
-        assert!(safe_basename("").is_err());
-        assert!(safe_basename("a\\b.txt").is_err());
-        assert!(safe_basename(".git").is_err());
-        assert!(safe_basename(&"x".repeat(MAX_FILENAME_LEN + 1)).is_err());
+        assert!(safe_basename(None, "..").is_err());
+        assert!(safe_basename(None, "a/b/..").is_err());
+        assert!(safe_basename(None, "").is_err());
+        assert!(safe_basename(None, "a\\b.txt").is_err());
+        assert!(safe_basename(None, ".git").is_err());
+        assert!(safe_basename(None, &"x".repeat(MAX_FILENAME_LEN + 1)).is_err());
     }
 
     #[test]
