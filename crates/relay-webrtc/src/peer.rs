@@ -291,6 +291,27 @@ pub async fn run_peer(
 // HTTP proxy
 // ---------------------------------------------------------------------------
 
+/// Marker the peer sets on every request it proxies to the local backend, so
+/// the backend can tell host-relay requests from local ones. Any copy the
+/// client sends is dropped first.
+pub const WEBRTC_RELAY_HEADER: &str = "x-vk-webrtc-relayed";
+
+fn forward_headers(
+    mut builder: reqwest::RequestBuilder,
+    headers: &HashMap<String, Vec<String>>,
+) -> reqwest::RequestBuilder {
+    for (key, values) in headers {
+        let k = key.to_ascii_lowercase();
+        if k == "origin" || k == "host" || k == "x-vk-relayed" || k == WEBRTC_RELAY_HEADER {
+            continue;
+        }
+        for value in values {
+            builder = builder.header(key.as_str(), value.as_str());
+        }
+    }
+    builder.header(WEBRTC_RELAY_HEADER, "1")
+}
+
 async fn proxy_request(
     http_client: &reqwest::Client,
     local_backend_addr: SocketAddr,
@@ -317,17 +338,7 @@ async fn proxy_request(
         }
     };
 
-    let mut req_builder = http_client.request(method, &url);
-
-    for (key, values) in &request.headers {
-        let k = key.to_ascii_lowercase();
-        if k == "origin" || k == "host" || k == "x-vk-relayed" {
-            continue;
-        }
-        for value in values {
-            req_builder = req_builder.header(key.as_str(), value.as_str());
-        }
-    }
+    let mut req_builder = forward_headers(http_client.request(method, &url), &request.headers);
 
     if let Some(body_b64) = &request.body_b64 {
         use base64::Engine as _;
@@ -458,4 +469,36 @@ async fn run_ws_bridge(
     bridge_tungstenite_ws(ws_stream, bridge)
         .await
         .map_err(WebRtcError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_replaces_client_sent_marker() {
+        let headers = HashMap::from([
+            (
+                "X-VK-WebRTC-Relayed".to_string(),
+                vec!["0".to_string(), "spoofed".to_string()],
+            ),
+            ("x-vk-relayed".to_string(), vec!["1".to_string()]),
+            ("accept".to_string(), vec!["text/plain".to_string()]),
+        ]);
+        let request = forward_headers(
+            reqwest::Client::new().get("http://127.0.0.1:1/api"),
+            &headers,
+        )
+        .build()
+        .unwrap();
+        let markers: Vec<_> = request
+            .headers()
+            .get_all(WEBRTC_RELAY_HEADER)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(markers, ["1"]);
+        assert!(!request.headers().contains_key("x-vk-relayed"));
+        assert_eq!(request.headers()["accept"], "text/plain");
+    }
 }
