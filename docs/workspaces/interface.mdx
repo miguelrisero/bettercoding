@@ -244,6 +244,40 @@ The expandable notes section lets you document important information:
 - **Per-workspace** - Each workspace has its own notes
 - **Persistent** - Notes are preserved across sessions
 
+### Files Section
+
+<Note>
+The Files section is available only in a local deployment. It is hidden when you select a remote host.
+</Note>
+
+The expandable Files section lists the files and folders in the workspace. Select a folder to open it, and use the breadcrumbs to return to a parent folder. Dot files and dot folders, such as `.gitignore`, are not listed. The `.bettercoding-uploads` upload folder is the only exception.
+
+On a phone, open the **Files** tab to see the same list. File rows are at least 44 pixels tall on touch screens, so they are easy to tap.
+
+Select a file to open it in a full-screen viewer. The viewer shows each type of file as follows:
+
+| File type | What the viewer shows |
+|-----------|-----------------------|
+| Markdown (`.md`, `.markdown`) | Formatted text in the current theme |
+| HTML and SVG | The rendered page in a sandbox, so its scripts cannot reach the app |
+| Other text, code and JSON, such as `.txt`, `.log`, `.ts` and `.json` | Plain text in a monospace font, with long lines wrapped |
+| Images | The image, scaled down to fit the width of the viewer |
+| PDF, video and audio | The browser's built-in viewer or player |
+| Fonts and all other types | "No preview for this file type." and a **Download** button |
+
+For text and Markdown files, the viewer shows the first 1 MB. A larger file shows "Showing the first 1 MB." and a **Download** button for the full file. If the file cannot be read, the viewer shows the error message from the server.
+
+The viewer header contains these controls:
+
+- **Back** - Closes the viewer and returns to the same folder. The Escape key and the phone's Back gesture also close the viewer.
+- **File name** - Shows the name of the file. Hover over it to see the full path.
+- **Open in new tab** - Opens the file in a new browser tab.
+- **Download** - Saves the file to your device.
+
+<Tip>
+To open a file directly in a new browser tab, Ctrl-click it (Windows and Linux) or Cmd-click it (macOS) in the list.
+</Tip>
+
 ## Context Bar
 
 <Frame>
