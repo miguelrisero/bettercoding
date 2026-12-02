@@ -250,7 +250,9 @@ The expandable notes section lets you document important information:
 The Files section is available only in a local deployment. It is hidden when you select a remote host.
 </Note>
 
-The expandable Files section lists the files and folders in the workspace. Select a folder to open it, and use the breadcrumbs to return to a parent folder. Dot files and dot folders, such as `.gitignore`, are not listed. The `.bettercoding-uploads` upload folder is the only exception.
+The expandable Files section lists every file and folder in the workspace. This includes dot files such as `.env` and `.gitignore`, gitignored files, and the `.git` and `node_modules` folders. Select a folder to open it, and use the breadcrumbs to return to a parent folder.
+
+Requests through a paired host keep the refusals: they do not list dot files, and they get HTTP 403 (Forbidden) for secret-named files and the `.git` and `node_modules` folders. Uploads refuse secret file names, and they refuse the `.git` and `node_modules` folders as targets.
 
 On a phone, open the **Files** tab to see the same list. File rows are at least 44 pixels tall on touch screens, so they are easy to tap.
 
@@ -260,7 +262,7 @@ Select a file to open it in a full-screen viewer. The viewer shows each type of 
 |-----------|-----------------------|
 | Markdown (`.md`, `.markdown`) | Formatted text in the current theme |
 | HTML and SVG | The rendered page in a sandbox, so its scripts cannot reach the app |
-| Other text, code and JSON, such as `.txt`, `.log`, `.ts` and `.json` | Plain text in a monospace font, with long lines wrapped |
+| Other text, code and JSON, such as `.txt`, `.log`, `.ts` and `.json`, and dot files without a known extension, such as `.env` and `.gitignore` | Plain text in a monospace font, with long lines wrapped |
 | Images | The image, scaled down to fit the width of the viewer |
 | PDF, video and audio | The browser's built-in viewer or player |
 | Fonts and all other types | "No preview for this file type." and a **Download** button |
