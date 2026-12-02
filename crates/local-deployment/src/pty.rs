@@ -6008,7 +6008,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn replaced_executable_keeps_launching_the_pinned_build() {
-        use std::os::unix::process::CommandExt;
+        use std::os::unix::{fs::MetadataExt, process::CommandExt};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server");
         // A symlink pins a real binary without writing an executable that a fork could hold open.
@@ -6026,9 +6026,21 @@ mod tests {
             .spawn()
             .unwrap();
         let pinned = executable.runs_in(child.id());
+        let proc_exe = format!("/proc/{}/exe", child.id());
+        let identity = |info: std::fs::Metadata| (info.dev(), info.ino());
+        let proc_identity = std::fs::metadata(&proc_exe).map(identity);
+        let proc_target = std::fs::read_link(&proc_exe);
+        let pinned_identity = executable.image.metadata().map(identity);
+        let launch_target = std::fs::read_link(&launch);
+        let child_status = child.try_wait();
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(pinned, "the descriptor path must run the pinned build");
+        assert!(
+            pinned,
+            "the descriptor path must run the pinned build; child: {child_status:?}; \
+             {proc_exe}: {proc_identity:?} -> {proc_target:?}; \
+             pinned dev/inode: {pinned_identity:?}; launch: {launch:?} -> {launch_target:?}"
+        );
         std::fs::remove_file(&path).unwrap();
         assert_eq!(executable.launch_path(), launch);
     }
