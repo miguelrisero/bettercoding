@@ -2,6 +2,9 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use tokio::sync::{Mutex, mpsc};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, handshake::client::Request as ClientRequest,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use webrtc::{
@@ -15,7 +18,7 @@ use webrtc::{
         sdp::session_description::RTCSessionDescription,
     },
 };
-use ws_bridge::{bridge_tungstenite_ws, connect_upstream_ws};
+use ws_bridge::{UpstreamWsConnectError, bridge_tungstenite_ws, connect_upstream_ws};
 
 use crate::{
     WebRtcError, fragment,
@@ -439,6 +442,19 @@ async fn handle_ws_open(
 // WS bridge using ws_copy_bidirectional
 // ---------------------------------------------------------------------------
 
+/// The handshake for a WebSocket the peer opens on the local backend. It
+/// carries the same marker as proxied HTTP requests.
+fn upstream_ws_request(
+    local_backend_addr: SocketAddr,
+    path: &str,
+) -> Result<ClientRequest, UpstreamWsConnectError> {
+    let mut request = format!("ws://{local_backend_addr}{path}").into_client_request()?;
+    request
+        .headers_mut()
+        .insert(WEBRTC_RELAY_HEADER, http::HeaderValue::from_static("1"));
+    Ok(request)
+}
+
 async fn run_ws_bridge(
     ws_open: WsOpen,
     local_backend_addr: SocketAddr,
@@ -446,9 +462,9 @@ async fn run_ws_bridge(
     dc_tx: &mpsc::Sender<Vec<u8>>,
 ) -> Result<(), WebRtcError> {
     let conn_id = ws_open.conn_id;
-    let url = format!("ws://{}{}", local_backend_addr, ws_open.path);
+    let request = upstream_ws_request(local_backend_addr, &ws_open.path)?;
     let (ws_stream, selected_protocol) =
-        connect_upstream_ws(url, ws_open.protocols.as_deref()).await?;
+        connect_upstream_ws(request, ws_open.protocols.as_deref()).await?;
 
     let opened_msg = DataChannelMessage::WsOpened(WsOpened {
         conn_id,
@@ -500,5 +516,13 @@ mod tests {
         assert_eq!(markers, ["1"]);
         assert!(!request.headers().contains_key("x-vk-relayed"));
         assert_eq!(request.headers()["accept"], "text/plain");
+    }
+
+    #[test]
+    fn ws_handshake_carries_marker() {
+        let request =
+            upstream_ws_request(SocketAddr::from(([127, 0, 0, 1], 1)), "/api/files?x=1").unwrap();
+        assert_eq!(request.uri(), "ws://127.0.0.1:1/api/files?x=1");
+        assert_eq!(request.headers()[WEBRTC_RELAY_HEADER], "1");
     }
 }

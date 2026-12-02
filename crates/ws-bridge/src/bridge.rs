@@ -29,9 +29,10 @@ pub enum UpstreamWsConnectError {
 type UpstreamWebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Connect to an upstream websocket endpoint and optionally negotiate subprotocols.
+/// Connect to an upstream websocket endpoint (a URL or a prepared handshake
+/// request) and optionally negotiate subprotocols.
 pub async fn connect_upstream_ws(
-    ws_url: String,
+    ws_url: impl IntoClientRequest,
     protocols: Option<&str>,
 ) -> Result<(UpstreamWebSocket, Option<String>), UpstreamWsConnectError> {
     let mut ws_request = ws_url.into_client_request()?;
