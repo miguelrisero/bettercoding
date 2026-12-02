@@ -213,6 +213,17 @@ Other file types download when opened.
 The tool uses your current workspace context.
 Supply `workspace_id` when you call it outside a workspace.
 
+Secret-named files are never listed or served.
+The Files browser, its previews, downloads and zip archives, and `file_link` refuse these names in any letter case:
+- `.env` and every name that starts with `.env`, such as `.env.local`
+- names that end with `.pem` or `.key`
+- SSH key files: names that start with `id_` and have no extension or end with `.pub`, such as `id_rsa` and `id_ed25519.pub`
+- names that start with `credentials`
+- `.npmrc`, `.netrc`, `auth.json` and `.mcp.json`
+- `.claude/settings.local.json`
+
+`file_link` returns HTTP 403 (Forbidden) for these files and for any path through a folder with one of these names.
+
 HTML pages open sandboxed.
 Keep them self-contained with inline scripts and styles, and embed images as `data:` URLs.
 Link other files in the same tab with their own `file_link` URLs.
