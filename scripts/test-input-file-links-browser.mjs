@@ -35,6 +35,8 @@ const timestamp = '2026-11-01T00:00:00Z';
 const expiresAt = '2026-11-01T02:05:00Z';
 const expiredId = '00000000-0000-4000-8000-000000000002';
 const expiredTitle = 'Synthetic expired Input';
+const closedId = '00000000-0000-4000-8000-000000000003';
+const closedTitle = 'Synthetic closed Input';
 const detail = {
   input: {
     id,
@@ -73,6 +75,12 @@ const expired = {
   version: { ...detail.version, title: expiredTitle },
 };
 
+const closed = {
+  ...detail,
+  input: { ...detail.input, id: closedId, status: 'closed' },
+  version: { ...detail.version, title: closedTitle },
+};
+
 const server = createServer((request, response) => {
   const send = (type, body) => {
     response.setHeader('Content-Type', type);
@@ -99,7 +107,7 @@ const server = createServer((request, response) => {
     if (pathname === api)
       return json({
         inputs: searchParams.get('status')?.split(',').includes('expired')
-          ? [expired]
+          ? [expired, closed]
           : [detail],
         pending_count: 1,
         awaiting_agent_count: 0,
@@ -147,8 +155,13 @@ const cases = [
 
 async function verifyExpiry(browser, viewport) {
   const context = await browser.newContext(viewport);
-  context.setDefaultTimeout(5000);
+  context.setDefaultTimeout(10000);
   try {
+    await context.route('**/*', (route) =>
+      route.request().url().startsWith(`${origin}/`)
+        ? route.continue()
+        : route.abort()
+    );
     const page = await context.newPage();
     await page.clock.install({ time: new Date(timestamp) });
     await page.goto(origin);
@@ -172,6 +185,9 @@ async function verifyExpiry(browser, viewport) {
     await list.getByRole('button', { name: 'Done' }).click();
     await list
       .getByRole('button', { name: /Synthetic expired Input.*Expired/ })
+      .waitFor();
+    await list
+      .getByRole('button', { name: /Synthetic closed Input.*Closed/ })
       .waitFor();
     assert.equal(await list.getByText('1 pending', { exact: true }).count(), 1);
     assert.equal(await list.getByText(/expires in/).count(), 0);
