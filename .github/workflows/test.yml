@@ -53,6 +53,7 @@ jobs:
               - 'scripts/legacy-frontend-paths-allowlist.txt'
               - 'scripts/test-input-file-links-browser.mjs'
               - 'scripts/test-terminal-file-links-browser.mjs'
+              - 'scripts/test-startup-browser.mjs'
               - 'crates/server/src/routes/workspaces/input-rich-content.js'
               - 'crates/server/src/routes/workspaces/inputs.rs'
               - 'pnpm-lock.yaml'
@@ -241,6 +242,12 @@ jobs:
             "GITHUB_BASE_REF=${{ github.base_ref || 'main' }} ./scripts/check-i18n.sh" \
             "node scripts/check-unused-i18n-keys.mjs" \
             "./scripts/check-legacy-frontend-paths.sh"
+
+      - name: Test workspace startup in Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/input-file-link-playwright/browsers
+          INPUT_FILE_LINK_PLAYWRIGHT: ${{ runner.temp }}/input-file-link-playwright/node_modules/playwright/index.mjs
+        run: node scripts/test-startup-browser.mjs
 
   backend-schema-checks:
     needs: changes
