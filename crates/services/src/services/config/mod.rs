@@ -77,25 +77,15 @@ pub async fn save_config_to_file(
 
 #[cfg(test)]
 mod tests {
-    use serde::Deserialize;
-
     use super::*;
 
     #[tokio::test]
     async fn saved_config_preserves_settings_for_older_v8_reader() {
-        #[derive(Deserialize)]
-        struct OlderV8DiskConfig {
-            config_version: String,
-            show_release_notes: bool,
-            onboarding_acknowledged: bool,
-            remote_onboarding_acknowledged: bool,
-            analytics_enabled: bool,
-            git_branch_prefix: String,
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let config = Config {
+            theme: ThemeMode::Dark,
+            workspace_dir: Some("/custom/workspaces".to_string()),
             onboarding_acknowledged: true,
             remote_onboarding_acknowledged: true,
             analytics_enabled: false,
@@ -106,12 +96,19 @@ mod tests {
         save_config_to_file(&config, &path).await.unwrap();
 
         let raw = std::fs::read_to_string(path).unwrap();
-        let saved: OlderV8DiskConfig = serde_json::from_str(&raw).unwrap();
+        let saved: Config = serde_json::from_str(&raw).unwrap();
         assert_eq!(saved.config_version, "v8");
-        assert!(!saved.show_release_notes);
+        assert!(matches!(saved.theme, ThemeMode::Dark));
+        assert_eq!(saved.workspace_dir.as_deref(), Some("/custom/workspaces"));
         assert!(saved.onboarding_acknowledged);
         assert!(saved.remote_onboarding_acknowledged);
         assert!(!saved.analytics_enabled);
         assert_eq!(saved.git_branch_prefix, "keep");
+
+        let disk: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            disk.get("show_release_notes"),
+            Some(&serde_json::Value::Bool(false))
+        );
     }
 }
