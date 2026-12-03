@@ -221,10 +221,13 @@ impl CliNativeFile {
     /// `PRAGMA foreign_keys` defaults to off on every connection.
     ///
     /// A file is prunable only once it is older than `retention_days` *and*
-    /// unreachable: it has no [`claude_session_links`] row, so no session can
-    /// render it and the unassigned-CLI adoption list has had the whole window
-    /// to claim it, and it has no outbox row belonging to a session that still
-    /// exists, so no live feed can be replaying it.
+    /// unreachable: no [`claude_session_links`] row ties it to a workspace that
+    /// is neither archived nor has its worktree deleted, so no open workspace
+    /// renders it and the unassigned-CLI adoption list has had the whole window
+    /// to claim it, and no outbox row belongs to a session of such a workspace,
+    /// so no live feed can be replaying it. Ingest skips archived and deleted
+    /// workspaces, and the Claude JSONL originals are never touched, so a
+    /// workspace that is restored later imports its transcripts again.
     ///
     /// Each file is deleted in its own transaction and `file_limit` bounds the
     /// sweep: holding the single write lock is the precise problem retention
@@ -242,12 +245,16 @@ impl CliNativeFile {
                      < datetime('now', $1)
                  AND NOT EXISTS (
                      SELECT 1 FROM claude_session_links l
+                     JOIN workspaces w ON w.id = l.workspace_id
                      WHERE l.claude_session_id = f.claude_session_id
+                       AND w.archived = 0 AND w.worktree_deleted = 0
                  )
                  AND NOT EXISTS (
                      SELECT 1 FROM cli_ingest_outbox o
                      JOIN sessions s ON s.id = o.session_id
+                     JOIN workspaces w ON w.id = s.workspace_id
                      WHERE o.file_id = f.id
+                       AND w.archived = 0 AND w.worktree_deleted = 0
                  )
                ORDER BY COALESCE(f.last_import_at, f.updated_at, f.created_at) ASC
                LIMIT $2"#,
@@ -566,6 +573,69 @@ mod tests {
 
         assert!(pruned.is_empty(), "a linked transcript is still renderable");
         assert_eq!(remaining_records(&pool).await, 3);
+    }
+
+    #[tokio::test]
+    async fn prune_removes_transcripts_of_a_deleted_workspace() {
+        let pool = pool().await;
+        let file = CliNativeFile::register(&pool, &registration(120, Some(9)))
+            .await
+            .unwrap();
+        add_records(&pool, file.id, 3).await;
+        backdate(&pool, file.id).await;
+
+        let workspace_id = Uuid::new_v4();
+        Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "main".to_string(),
+                name: Some("deleted".to_string()),
+            },
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        let session = Session::create(
+            &pool,
+            &CreateSession {
+                executor: Some("CLAUDE_CODE".to_string()),
+                name: None,
+            },
+            Uuid::new_v4(),
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO claude_session_links
+                 (claude_session_id, session_id, workspace_id, cwd, bound_via)
+             VALUES (?, ?, ?, '/home/dev/project', 'executor')",
+        )
+        .bind(SID)
+        .bind(session.id)
+        .bind(workspace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO cli_ingest_outbox (session_id, seq, file_id, line_seq)
+             VALUES (?, 1, ?, 0)",
+        )
+        .bind(session.id)
+        .bind(file.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        Workspace::mark_worktree_deleted(&pool, workspace_id)
+            .await
+            .unwrap();
+
+        let pruned = CliNativeFile::prune_unreachable(&pool, 14, 25)
+            .await
+            .unwrap();
+
+        assert_eq!(pruned.files, 1, "no workspace can render this any more");
+        assert_eq!(remaining_records(&pool).await, 0);
     }
 
     #[tokio::test]

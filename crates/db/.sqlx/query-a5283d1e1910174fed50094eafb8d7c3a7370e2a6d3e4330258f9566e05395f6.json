@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT f.id AS \"id!: Uuid\"\n               FROM cli_native_files f\n               WHERE COALESCE(f.last_import_at, f.updated_at, f.created_at)\n                     < datetime('now', $1)\n                 AND NOT EXISTS (\n                     SELECT 1 FROM claude_session_links l\n                     JOIN workspaces w ON w.id = l.workspace_id\n                     WHERE l.claude_session_id = f.claude_session_id\n                       AND w.archived = 0 AND w.worktree_deleted = 0\n                 )\n                 AND NOT EXISTS (\n                     SELECT 1 FROM cli_ingest_outbox o\n                     JOIN sessions s ON s.id = o.session_id\n                     JOIN workspaces w ON w.id = s.workspace_id\n                     WHERE o.file_id = f.id\n                       AND w.archived = 0 AND w.worktree_deleted = 0\n                 )\n               ORDER BY COALESCE(f.last_import_at, f.updated_at, f.created_at) ASC\n               LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: Uuid",
+        "ordinal": 0,
+        "type_info": "Blob"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a5283d1e1910174fed50094eafb8d7c3a7370e2a6d3e4330258f9566e05395f6"
+}
