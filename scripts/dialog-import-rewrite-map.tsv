@@ -11,7 +11,6 @@
 @/features/settings/ui/dialogs/InviteMemberDialog	@/dialogs/org/InviteMemberDialog
 @/features/settings/ui/dialogs/GhCliSetupDialog	@/dialogs/auth/GhCliSetupDialog
 @/features/settings/ui/dialogs/OAuthDialog	@/dialogs/global/OAuthDialog
-@/features/settings/ui/dialogs/ReleaseNotesDialog	@/dialogs/global/ReleaseNotesDialog
 @/features/settings/ui/dialogs/settings/	@/dialogs/settings/settings/
 @/features/settings/ui/dialogs/CreateConfigurationDialog	@/dialogs/settings/CreateConfigurationDialog
 @/features/settings/ui/dialogs/DeleteConfigurationDialog	@/dialogs/settings/DeleteConfigurationDialog
@@ -41,7 +40,6 @@
 @/components/ui-new/dialogs/settings/rjsf/	@/dialogs/settings/settings/rjsf/
 @/components/ui-new/dialogs/settings/	@/dialogs/settings/settings/
 @/components/dialogs/global/OAuthDialog	@/dialogs/global/OAuthDialog
-@/components/dialogs/global/ReleaseNotesDialog	@/dialogs/global/ReleaseNotesDialog
 @/components/dialogs/auth/GhCliSetupDialog	@/dialogs/auth/GhCliSetupDialog
 @/components/dialogs/org/CreateOrganizationDialog	@/dialogs/org/CreateOrganizationDialog
 @/components/dialogs/org/InviteMemberDialog	@/dialogs/org/InviteMemberDialog
