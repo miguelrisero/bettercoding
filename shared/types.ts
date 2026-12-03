@@ -14,9 +14,13 @@ export type InputContent = { title: string, html: string, contract: InputContrac
 
 export type CreateInput = { 
 /**
- * Omit or null for no deadline. Requires timezone-bearing RFC3339.
+ * Absolute deadline in timezone-bearing RFC3339. Null sets no deadline.
  */
 expires_at?: string | null, 
+/**
+ * Positive whole seconds after creation. Supply only one of expires_in and expires_at.
+ */
+expires_in?: number, 
 /**
  * Omit to preserve the schedule; null clears it. Timestamps require RFC3339 with a timezone.
  */

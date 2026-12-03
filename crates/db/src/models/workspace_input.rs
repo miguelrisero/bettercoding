@@ -21,6 +21,11 @@ fn required_nullable<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<String>, D::Error> {
     Option::<String>::deserialize(deserializer)
 }
+fn deserialize_expiry_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    i64::deserialize(deserializer).map(Some)
+}
 fn serialize_allow_text<S: serde::Serializer>(
     allow_text: &Option<bool>,
     serializer: S,
@@ -81,7 +86,7 @@ pub struct InputContent {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateInput {
-    /// Omit or null for no deadline. Requires timezone-bearing RFC3339.
+    /// Absolute deadline in timezone-bearing RFC3339. Null sets no deadline.
     #[serde(
         default,
         with = "serde_with::rust::double_option",
@@ -90,6 +95,16 @@ pub struct CreateInput {
     #[schemars(with = "Option<String>")]
     #[ts(optional, type = "string | null")]
     pub expires_at: Option<Option<String>>,
+
+    /// Positive whole seconds after creation. Supply only one of expires_in and expires_at.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_expiry_seconds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "i64", range(min = 1))]
+    #[ts(optional, type = "number")]
+    pub expires_in: Option<i64>,
 
     /// Omit to preserve the schedule; null clears it. Timestamps require RFC3339 with a timezone.
     #[serde(
@@ -608,7 +623,7 @@ impl WorkspaceInput {
         id: &str,
         priority: &str,
     ) -> Result<Self> {
-        Self::reconcile_expiry(pool, Some(workspace), Some(id)).await?;
+        Self::reconcile_expiry(pool, Some(workspace), Some(id), None).await?;
         validate_priority(priority)?;
         let input = sqlx::query_as("UPDATE workspace_inputs SET priority=? WHERE workspace_id=? AND id=? AND status IN ('open','answered') RETURNING *")
             .bind(priority).bind(workspace).bind(id).fetch_optional(pool).await?;
@@ -622,7 +637,7 @@ impl WorkspaceInput {
     }
 
     pub async fn get(pool: &SqlitePool, workspace: Uuid, id: &str) -> Result<Self> {
-        Self::reconcile_expiry(pool, Some(workspace), Some(id)).await?;
+        Self::reconcile_expiry(pool, Some(workspace), Some(id), None).await?;
         sqlx::query_as("SELECT * FROM workspace_inputs WHERE workspace_id=? AND id=?")
             .bind(workspace)
             .bind(id)
@@ -637,7 +652,7 @@ impl WorkspaceInput {
         version: Option<i64>,
         html: bool,
     ) -> Result<InputDetail> {
-        Self::reconcile_expiry(pool, Some(workspace), Some(id)).await?;
+        Self::reconcile_expiry(pool, Some(workspace), Some(id), None).await?;
         let mut tx = pool.begin().await?;
         let input = sqlx::query_as("SELECT * FROM workspace_inputs WHERE workspace_id=? AND id=?")
             .bind(workspace)
@@ -706,11 +721,12 @@ impl WorkspaceInput {
             return Err(InputError::Code("INVALID_TRANSITION"));
         }
         let filter = statuses.join(",");
-        Self::reconcile_expiry(pool, Some(workspace), None).await?;
+        let cutoff = utc_string(Utc::now());
+        Self::reconcile_expiry(pool, Some(workspace), None, Some(&cutoff)).await?;
         let mut tx = pool.begin().await?;
-        let now = utc_string(Utc::now());
-        let rows: Vec<WorkspaceInput> = sqlx::query_as("SELECT * FROM workspace_inputs WHERE workspace_id=? AND id>? AND (?='' OR instr(','||?||',', ','||status||',')>0) AND (status!='open' OR show_at IS NULL OR show_at<=?) ORDER BY id LIMIT ?")
-            .bind(workspace).bind(cursor).bind(&filter).bind(&filter).bind(&now).bind(limit.clamp(1, 100)+1).fetch_all(&mut *tx).await?;
+        // A writer can make a due row visible after the probe and before this snapshot.
+        let rows: Vec<WorkspaceInput> = sqlx::query_as("SELECT * FROM workspace_inputs WHERE workspace_id=?1 AND id>?2 AND (?3='' OR instr(','||?3||',', ','||status||',')>0) AND (status!='open' OR ((show_at IS NULL OR show_at<=?4) AND (expires_at IS NULL OR expires_at>?4))) ORDER BY id LIMIT ?5")
+            .bind(workspace).bind(cursor).bind(&filter).bind(&cutoff).bind(limit.clamp(1, 100)+1).fetch_all(&mut *tx).await?;
         let more = rows.len() > limit.clamp(1, 100) as usize;
         let mut inputs = Vec::new();
         for row in rows.into_iter().take(limit.clamp(1, 100) as usize) {
@@ -718,10 +734,10 @@ impl WorkspaceInput {
         }
         let next_cursor = more.then(|| inputs.last().unwrap().input.id.clone());
         let (pending_count,): (i64,) = sqlx::query_as(
-            "SELECT count(*) FROM workspace_inputs WHERE workspace_id=? AND status='open' AND (show_at IS NULL OR show_at<=?)",
+            "SELECT count(*) FROM workspace_inputs WHERE workspace_id=?1 AND status='open' AND (show_at IS NULL OR show_at<=?2) AND (expires_at IS NULL OR expires_at>?2)",
         )
         .bind(workspace)
-        .bind(&now)
+        .bind(&cutoff)
         .fetch_one(&mut *tx)
         .await?;
         let (awaiting_agent_count,): (i64,) = sqlx::query_as(AWAITING_AGENT_COUNT)
@@ -743,7 +759,7 @@ impl WorkspaceInput {
         cursor: i64,
         limit: i64,
     ) -> Result<InputEventPage> {
-        Self::reconcile_expiry(pool, Some(workspace), id).await?;
+        Self::reconcile_expiry(pool, Some(workspace), id, None).await?;
         let events: Vec<InputEvent> = sqlx::query_as("SELECT * FROM workspace_input_events WHERE workspace_id=? AND cursor>? AND (? IS NULL OR input_id=?) ORDER BY cursor LIMIT ?")
             .bind(workspace).bind(cursor).bind(id).bind(id).bind(limit.clamp(1,100)).fetch_all(pool).await?;
         let next_cursor = events.last().map_or(cursor, |e| e.cursor);
@@ -820,7 +836,8 @@ impl WorkspaceInput {
                 .to_string();
             return Ok(receipt(event, status));
         }
-        let now = utc_string(Utc::now());
+        let accepted_at = Utc::now();
+        let now = utc_string(accepted_at);
         let mut content = None;
         let mut new_generation = false;
         let (mut input, event_type, payload) = match &write {
@@ -848,11 +865,21 @@ impl WorkspaceInput {
                 if exists.is_some() {
                     return Err(InputError::Code("IDEMPOTENCY_CONFLICT"));
                 }
+                let expires_at = if let Some(seconds) = request.expires_in {
+                    if seconds <= 0 || request.expires_at.is_some() {
+                        return Err(InputError::Code("SCHEMA_INVALID"));
+                    }
+                    let deadline = chrono::TimeDelta::try_seconds(seconds)
+                        .and_then(|duration| accepted_at.checked_add_signed(duration))
+                        .filter(|deadline| deadline.year() <= 9999)
+                        .ok_or(InputError::Code("SCHEMA_INVALID"))?;
+                    Some(utc_string(deadline))
+                } else {
+                    normalize_show_at(request.expires_at.as_ref().and_then(|v| v.as_deref()))?
+                };
                 new_generation = true;
                 let input = Self {
-                    expires_at: normalize_show_at(
-                        request.expires_at.as_ref().and_then(|v| v.as_deref()),
-                    )?,
+                    expires_at,
                     show_at: normalize_show_at(
                         request.show_at.as_ref().and_then(|v| v.as_deref()),
                     )?,
@@ -889,7 +916,7 @@ impl WorkspaceInput {
                         .fetch_optional(&mut *tx)
                         .await?
                         .ok_or(InputError::Code("NOT_FOUND"))?;
-                if expire_on(&mut tx, Some(workspace), Some(id), &now).await? > 0 {
+                if expire_on(&mut tx, Some(workspace), Some(id), &now, None).await? > 0 {
                     tx.commit().await?;
                     return Err(InputError::Code("INVALID_TRANSITION"));
                 }
@@ -1116,7 +1143,7 @@ impl WorkspaceInput {
                     .bind(&event.id).bind(workspace).bind(&input.id).bind(available.then_some(&event.id)).execute(&mut *tx).await?;
             }
         }
-        expire_on(&mut tx, Some(workspace), Some(&input.id), &now).await?;
+        expire_on(&mut tx, Some(workspace), Some(&input.id), &now, None).await?;
         tx.commit().await?;
         Ok(receipt(event, receipt_status))
     }
@@ -1144,9 +1171,10 @@ async fn expire_on(
     workspace: Option<Uuid>,
     id: Option<&str>,
     now: &str,
+    cutoff: Option<&str>,
 ) -> Result<usize> {
     let due: Vec<WorkspaceInput> = sqlx::query_as("SELECT * FROM workspace_inputs WHERE status='open' AND expires_at<=? AND (? IS NULL OR workspace_id=?) AND (? IS NULL OR id=?) ORDER BY expires_at,id")
-        .bind(now).bind(workspace).bind(workspace).bind(id).bind(id).fetch_all(&mut **tx).await?;
+        .bind(cutoff.unwrap_or(now)).bind(workspace).bind(workspace).bind(id).bind(id).fetch_all(&mut **tx).await?;
     for input in &due {
         let (previous,): (String,) = sqlx::query_as("SELECT hash FROM workspace_input_events WHERE workspace_id=? AND input_id=? ORDER BY sequence DESC LIMIT 1")
             .bind(input.workspace_id).bind(&input.id).fetch_one(&mut **tx).await?;
@@ -1183,14 +1211,17 @@ impl WorkspaceInput {
         pool: &SqlitePool,
         workspace: Option<Uuid>,
         id: Option<&str>,
+        cutoff: Option<&str>,
     ) -> Result<usize> {
+        let probe_time = cutoff.map_or_else(|| Cow::Owned(utc_string(Utc::now())), Cow::Borrowed);
         let due = sqlx::query_scalar::<_, i64>("SELECT 1 FROM workspace_inputs WHERE status='open' AND expires_at<=? AND (? IS NULL OR workspace_id=?) AND (? IS NULL OR id=?) LIMIT 1")
-            .bind(utc_string(Utc::now())).bind(workspace).bind(workspace).bind(id).bind(id).fetch_optional(pool).await?;
+            .bind(probe_time.as_ref()).bind(workspace).bind(workspace).bind(id).bind(id).fetch_optional(pool).await?;
         if due.is_none() {
             return Ok(0);
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let count = expire_on(&mut tx, workspace, id, &utc_string(Utc::now())).await?;
+        let now = utc_string(Utc::now());
+        let count = expire_on(&mut tx, workspace, id, &now, cutoff).await?;
         tx.commit().await?;
         Ok(count)
     }
@@ -1199,7 +1230,7 @@ impl WorkspaceInput {
     pub async fn release_due(pool: &SqlitePool) -> Result<usize> {
         let now = utc_string(Utc::now());
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        expire_on(&mut tx, None, None, &now).await?;
+        expire_on(&mut tx, None, None, &now, None).await?;
         let due: Vec<(String, Uuid, String, i64, i64)> = sqlx::query_as("SELECT a.generation,i.workspace_id,i.id,i.sequence,i.current_version FROM workspace_input_availability a JOIN workspace_inputs i ON i.id=a.input_id AND i.workspace_id=a.workspace_id JOIN workspaces w ON w.id=i.workspace_id WHERE a.generation=i.availability_generation AND a.available_event_id IS NULL AND a.finished_at IS NULL AND i.status='open' AND (i.expires_at IS NULL OR i.expires_at>?) AND (i.show_at IS NULL OR i.show_at<=?) ORDER BY i.show_at,i.id LIMIT 100")
             .bind(&now).bind(&now).fetch_all(&mut *tx).await?;
         for (generation, workspace, id, sequence, version) in &due {
@@ -1246,7 +1277,7 @@ impl WorkspaceInput {
 
     /// One atomic, expiring claim. Competing workers cannot own the same token.
     pub async fn claim_notification(pool: &SqlitePool) -> Result<Option<InputNotificationClaim>> {
-        Self::reconcile_expiry(pool, None, None).await?;
+        Self::reconcile_expiry(pool, None, None, None).await?;
         let time = Utc::now();
         let now = utc_string(time);
         let until = utc_string(time + chrono::Duration::seconds(60));
@@ -1307,6 +1338,137 @@ mod tests {
             let parsed: CreateInput = serde_json::from_value(body.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), body);
         }
+    }
+
+    fn relative_expiry_request(seconds: Value) -> Value {
+        json!({
+            "external_key": "relative", "request_id": "relative", "expected_sequence": 0,
+            "content": content(), "expires_in": seconds,
+        })
+    }
+
+    async fn write_expiring_input(
+        pool: &SqlitePool,
+        workspace: Uuid,
+        body: Value,
+    ) -> Result<InputReceipt> {
+        WorkspaceInput::write(
+            pool,
+            workspace,
+            None,
+            InputActorKind::AgentMcp,
+            "requester",
+            InputWrite::Create(serde_json::from_value(body)?),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn relative_expiry_retries_keep_the_first_deadline() {
+        let (pool, workspace) = setup().await;
+        let body = relative_expiry_request(json!(7200));
+        let first = write_expiring_input(&pool, workspace, body.clone())
+            .await
+            .unwrap();
+        let retry = write_expiring_input(&pool, workspace, body).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::to_value(retry).unwrap()
+        );
+        let row = WorkspaceInput::get(&pool, workspace, &first.input_id)
+            .await
+            .unwrap();
+        let deadline = row.expires_at.unwrap();
+        assert_eq!(first.event.payload["expires_at"], deadline);
+        assert_eq!(row.created_at, first.event.created_at);
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&deadline).unwrap()
+                - DateTime::parse_from_rfc3339(&row.created_at).unwrap(),
+            chrono::TimeDelta::hours(2)
+        );
+        assert!(matches!(
+            write_expiring_input(&pool, workspace, relative_expiry_request(json!(7201))).await,
+            Err(InputError::Code("IDEMPOTENCY_CONFLICT"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn relative_expiry_rejects_invalid_seconds_and_absolute_conflicts() {
+        let (pool, workspace) = setup().await;
+        for seconds in [Value::Null, json!(1.5), json!("60"), json!(u64::MAX)] {
+            assert!(matches!(
+                write_expiring_input(&pool, workspace, relative_expiry_request(seconds)).await,
+                Err(InputError::Json(_))
+            ));
+        }
+        for seconds in [0, -1, i64::MAX, 1_000_000_000_000] {
+            assert!(matches!(
+                write_expiring_input(&pool, workspace, relative_expiry_request(json!(seconds)))
+                    .await,
+                Err(InputError::Code("SCHEMA_INVALID"))
+            ));
+        }
+        for absolute in [Value::Null, json!("2099-01-01T00:00:00Z")] {
+            let mut body = relative_expiry_request(json!(60));
+            body["expires_at"] = absolute;
+            assert!(matches!(
+                write_expiring_input(&pool, workspace, body).await,
+                Err(InputError::Code("SCHEMA_INVALID"))
+            ));
+        }
+        let page = WorkspaceInput::list(&pool, workspace, None, "", 10)
+            .await
+            .unwrap();
+        assert!(page.inputs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn relative_expiry_keeps_due_inputs_in_done_and_counts_only_available_pending() {
+        let (pool, workspace) = setup().await;
+        let expired = write_expiring_input(&pool, workspace, relative_expiry_request(json!(7200)))
+            .await
+            .unwrap();
+        let mut body = relative_expiry_request(json!(7200));
+        body["external_key"] = json!("live");
+        body["request_id"] = json!("live");
+        let live = write_expiring_input(&pool, workspace, body.clone())
+            .await
+            .unwrap();
+        body["external_key"] = json!("scheduled");
+        body["request_id"] = json!("scheduled");
+        body["show_at"] = json!("2099-01-01T00:00:00Z");
+        write_expiring_input(&pool, workspace, body).await.unwrap();
+
+        sqlx::query(
+            "UPDATE workspace_inputs SET expires_at='2000-01-01T00:00:00.000000000Z' WHERE id=?",
+        )
+        .bind(&expired.input_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let pending = WorkspaceInput::list(&pool, workspace, Some("open"), "", 10)
+            .await
+            .unwrap();
+        assert_eq!(pending.pending_count, 1);
+        assert_eq!(pending.inputs.len(), 1);
+        assert_eq!(pending.inputs[0].input.id, live.input_id);
+        let done = WorkspaceInput::list(
+            &pool,
+            workspace,
+            Some("answered,closed,cancelled,expired"),
+            "",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.pending_count, 1);
+        assert_eq!(done.inputs.len(), 1);
+        assert_eq!(done.inputs[0].input.id, expired.input_id);
+        assert_eq!(done.inputs[0].input.status, "expired");
+        let detail = WorkspaceInput::detail(&pool, workspace, &expired.input_id, None, true)
+            .await
+            .unwrap();
+        assert_eq!(detail.version.html, Some(content().html));
     }
 
     #[tokio::test]
@@ -1570,20 +1732,22 @@ mod tests {
                 &mut tx,
                 Some(workspace),
                 None,
-                "2098-12-31T23:59:59.999999999Z"
+                deadline,
+                Some("2098-12-31T23:59:59.999999999Z"),
             )
             .await
             .unwrap(),
             0
         );
+        let recorded_at = "2099-01-01T00:00:00.000000001Z";
         assert_eq!(
-            expire_on(&mut tx, Some(workspace), None, deadline)
+            expire_on(&mut tx, Some(workspace), None, recorded_at, Some(deadline))
                 .await
                 .unwrap(),
             1
         );
         assert_eq!(
-            expire_on(&mut tx, Some(workspace), None, deadline)
+            expire_on(&mut tx, Some(workspace), None, deadline, None)
                 .await
                 .unwrap(),
             0
@@ -1594,6 +1758,7 @@ mod tests {
             .unwrap();
         assert_eq!(detail.input.sequence, 3);
         assert_eq!(detail.input.current_version, 1);
+        assert_eq!(detail.input.updated_at, recorded_at);
         assert_eq!(detail.answers.len(), 1);
         for terminal in ["answered", "closed", "cancelled"] {
             let mut request = match create() {
@@ -2812,6 +2977,67 @@ mod tests {
         pool.close().await;
     }
 
+    #[tokio::test]
+    async fn pending_excludes_due_open_rows_visible_after_reconciliation_probe() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+
+        let checkouts = Arc::new(AtomicU8::new(0));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .before_acquire({
+                let checkouts = checkouts.clone();
+                move |conn, _| {
+                    let step = checkouts.load(Ordering::Relaxed);
+                    if step > 0 {
+                        checkouts.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    Box::pin(async move {
+                        if step == 1 {
+                            // Make a due row visible after the probe but before the read snapshot.
+                            sqlx::query("UPDATE workspace_inputs SET expires_at='2000-01-01T00:00:00.000000000Z'")
+                                .execute(conn)
+                                .await?;
+                        }
+                        Ok(true)
+                    })
+                }
+            })
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let (pool, workspace) = setup_on(pool).await;
+        let id = seed(&pool, workspace).await.input_id;
+        checkouts.store(2, Ordering::Relaxed);
+        let pending = WorkspaceInput::list(&pool, workspace, Some("open"), "", 10)
+            .await
+            .unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM workspace_inputs WHERE id=?")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "open");
+        assert_eq!(pending.pending_count, 0);
+        assert!(pending.inputs.is_empty());
+
+        let done = WorkspaceInput::list(&pool, workspace, Some("expired"), "", 10)
+            .await
+            .unwrap();
+        assert_eq!(done.pending_count, 0);
+        assert_eq!(done.inputs.len(), 1);
+        assert_eq!(done.inputs[0].input.id, id);
+        assert_eq!(done.inputs[0].input.status, "expired");
+        let events = WorkspaceInput::events(&pool, workspace, Some(&id), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.events.len(), 2);
+        assert_eq!(events.events[1].event_type, "expired");
+        assert_eq!(events.events[1].prev_hash, events.events[0].hash);
+    }
+
     async fn setup() -> (SqlitePool, Uuid) {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -2879,6 +3105,7 @@ mod tests {
             content.title = title.into();
             InputWrite::Create(CreateInput {
                 expires_at: None,
+                expires_in: None,
                 show_at: None,
                 priority: priority.map(Into::into),
                 external_key: key.into(),
@@ -3122,6 +3349,7 @@ mod tests {
     fn create() -> InputWrite {
         InputWrite::Create(CreateInput {
             expires_at: None,
+            expires_in: None,
             show_at: None,
             priority: None,
             external_key: "rollout".into(),
