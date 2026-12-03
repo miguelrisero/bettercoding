@@ -21,12 +21,13 @@ use crate::{
     approvals::ExecutorApprovalService,
     command::CommandBuildError,
     env::ExecutionEnv,
-    executors::{claude::ClaudeCode, codex::Codex},
+    executors::{antigravity::Antigravity, claude::ClaudeCode, codex::Codex},
     logs::utils::patch,
     mcp_config::McpConfig,
     profile::ExecutorConfig,
 };
 
+pub mod antigravity;
 pub mod claude;
 pub mod cli;
 pub mod codex;
@@ -112,6 +113,7 @@ pub enum ExecutorError {
     sqlx(type_name = "TEXT", rename_all = "SCREAMING_SNAKE_CASE")
 )]
 pub enum CodingAgent {
+    Antigravity,
     ClaudeCode,
     Codex,
     #[cfg(feature = "qa-mode")]
@@ -146,6 +148,7 @@ impl CodingAgent {
 
     pub fn capabilities(&self) -> Vec<BaseAgentCapability> {
         match self {
+            Self::Antigravity(_) => vec![],
             Self::ClaudeCode(_) => vec![
                 BaseAgentCapability::SessionFork,
                 BaseAgentCapability::ContextUsage,
@@ -374,6 +377,24 @@ mod cli_spec_tests {
 
     use super::{BaseCodingAgent, StandardCodingAgentExecutor};
     use crate::profile::{ExecutorConfigs, ExecutorProfileId};
+
+    #[test]
+    fn antigravity_profile_starts_its_cli_with_the_default_model() {
+        let agent = "ANTIGRAVITY"
+            .parse::<BaseCodingAgent>()
+            .expect("Antigravity is registered");
+        let spec = ExecutorConfigs::from_defaults()
+            .get_coding_agent(&ExecutorProfileId::new(agent))
+            .expect("default profile")
+            .interactive_cli_spec(Path::new("/tmp"))
+            .expect("interactive support");
+        assert_eq!(spec.program, "agy");
+        assert_eq!(spec.base_args, ["--model", "gemini-4-neon-xhigh"]);
+        assert_eq!(
+            spec.resume,
+            super::cli::CliResume::Flag("--conversation".into())
+        );
+    }
 
     /// Every supported agent advertises an interactive CLI launch via its
     /// default profile, with the expected binary name.

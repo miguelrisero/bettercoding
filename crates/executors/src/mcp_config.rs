@@ -142,6 +142,7 @@ impl CodingAgent {
         use Adapter::*;
 
         let adapter = match self {
+            CodingAgent::Antigravity(_) => return serde_json::json!({}),
             CodingAgent::ClaudeCode(_) => Passthrough,
             CodingAgent::Codex(_) => Codex,
             #[cfg(feature = "qa-mode")]

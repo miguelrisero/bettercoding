@@ -115,6 +115,16 @@ impl CliPaneBinding {
             .await
     }
 
+    pub async fn has_launch_history(
+        pool: &SqlitePool,
+        session_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cli_pane_bindings WHERE session_id = ?)")
+            .bind(session_id)
+            .fetch_one(pool)
+            .await
+    }
+
     pub async fn list_active(pool: &SqlitePool) -> Result<Vec<Self>, sqlx::Error> {
         let sql = format!(
             "SELECT {} FROM cli_pane_bindings \

@@ -2708,6 +2708,7 @@ async fn queued_resume_preserves_control(
                     connect_hidden: false,
                     spec: CliLaunchSpec {
                         program: "claude".into(),
+                        executable: None,
                         session_args: vec![],
                         base_args: vec![],
                         resume: CliResume::Flag("--resume".into()),

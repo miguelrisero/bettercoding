@@ -32,6 +32,8 @@ pub enum CliResume {
 pub enum CliPromptArg {
     /// Trailing positional argument: `<program> <base_args> '<prompt>'`.
     Positional,
+    /// A named flag accepts the first prompt as a single value.
+    Flag(String),
     /// No command-line way to seed the first prompt; it must be delivered after
     /// launch (e.g. via tmux send-keys). The bootstrap starts a bare TUI.
     Unsupported,
@@ -59,9 +61,10 @@ pub enum CliContinue {
 /// [`StandardCodingAgentExecutor::interactive_cli_spec`]: super::StandardCodingAgentExecutor::interactive_cli_spec
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliLaunchSpec {
-    /// Binary the bootstrap gates on (`command -v <program>`) and exec's. Must
-    /// be a bare command name (validated by the bootstrap before use).
+    /// Binary name used for display and process detection.
     pub program: String,
+    /// Absolute executable validated by the launcher, when required.
+    pub executable: Option<String>,
     /// Flags applied to every launch form except the resume-by-subcommand form
     /// (model / reasoning effort / sandbox / approval / autonomy / cwd …).
     /// Returned as discrete argv entries; the bootstrap shell-quotes each.
@@ -85,6 +88,7 @@ impl CliLaunchSpec {
     pub fn new(program: impl Into<String>, base_args: Vec<String>) -> Self {
         Self {
             program: program.into(),
+            executable: None,
             base_args,
             session_args: Vec::new(),
             short_tmp: None,

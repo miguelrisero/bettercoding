@@ -27,7 +27,7 @@ use axum::{
 };
 use db::models::{
     cli_pane_binding::{CliPaneBinding, CliPaneBoundVia},
-    execution_process::ExecutionProcess,
+    execution_process::{AntigravityContinuation, ExecutionProcess},
     session::Session,
     workspace::Workspace,
     workspace_spawn_reservation::{SpawnReservationHolder, WorkspaceSpawnReservation},
@@ -118,6 +118,20 @@ pub(super) struct CliContext {
     pub(super) spec: executors::executors::cli::CliLaunchSpec,
 }
 
+impl CliContext {
+    fn restart_blocker(&self) -> Option<CliRestartBlocker> {
+        if self.executor_active {
+            Some(CliRestartBlocker::ExecutorRunning)
+        } else if self.program == executors::executors::antigravity::PROGRAM
+            && self.resume_session_id.is_none()
+        {
+            Some(CliRestartBlocker::Unknown)
+        } else {
+            None
+        }
+    }
+}
+
 /// Resolve a workspace's CLI launch parameters the same way the terminal attach
 /// does, so a restart lands on the same agent, model, effort and directory as
 /// the launch it is replacing.
@@ -178,8 +192,20 @@ async fn cli_context_from_pool(
         None => (false, None),
     };
 
-    let (model_id, reasoning_id) =
+    let (mut model_id, reasoning_id) =
         terminal::resolve_cli_model_effort(pool, session.as_ref()).await?;
+    let mut known_session_id = known_session_id;
+    if let Some(session) = &session
+        && session.executor.as_deref() == Some("ANTIGRAVITY")
+    {
+        known_session_id = None;
+        if let AntigravityContinuation::Verified { id, model } =
+            ExecutionProcess::antigravity_continuation(pool, session.id).await?
+        {
+            known_session_id = Some(id);
+            model_id = Some(model);
+        }
+    }
     let spec =
         terminal::resolve_cli_agent_spec(session.as_ref(), model_id, reasoning_id, &working_dir);
 
@@ -226,9 +252,7 @@ async fn get_agent_status(
     // ExecutorRunning, so the UI explains the wait instead of offering a button
     // that would only ever be refused.
     let blocker = if agent_alive == Some(false) {
-        context
-            .executor_active
-            .then_some(CliRestartBlocker::ExecutorRunning)
+        context.restart_blocker()
     } else {
         blocker
     };
@@ -250,11 +274,11 @@ async fn restart_agent(
     let _guard = cli_lifecycle_lock(workspace_id).lock_owned().await;
     let context = cli_context(&deployment, workspace_id).await?;
 
-    if context.executor_active {
-        return Err(ApiError::Conflict(
-            "A headless run still owns this conversation; wait for it to finish before restarting"
-                .to_string(),
-        ));
+    if let Some(blocker) = context.restart_blocker() {
+        return Err(ApiError::Conflict(match blocker {
+            CliRestartBlocker::ExecutorRunning => "A headless run still owns this conversation; wait for it to finish before restarting",
+            _ => executors::executors::antigravity::UNVERIFIED_CONVERSATION,
+        }.into()));
     }
 
     // Re-probe rather than trusting the status the client saw: the agent may
@@ -295,7 +319,8 @@ async fn restart_agent(
     };
 
     let pool = &deployment.db().pool;
-    let reservation = if guarded {
+    let needs_fence = guarded || context.program == executors::executors::antigravity::PROGRAM;
+    let reservation = if needs_fence {
         Some(
             WorkspaceSpawnReservation::acquire(pool, workspace_id, SpawnReservationHolder::Cli)
                 .await?
@@ -308,7 +333,7 @@ async fn restart_agent(
     };
     let mut helper_owns_reservation = false;
     let result = async {
-        if guarded
+        if needs_fence
             && cli_context_from_pool(pool, workspace_id)
                 .await?
                 .executor_active
@@ -457,6 +482,12 @@ async fn switch_agent_session(
         .await?
         .filter(|session| session.workspace_id == workspace_id)
         .ok_or_else(|| ApiError::BadRequest("Session does not belong to this workspace".into()))?;
+    // The handover selection row cannot attest that an agy pane ran this conversation.
+    if session.executor.as_deref() == Some("ANTIGRAVITY") {
+        return Err(ApiError::Conflict(
+            "Switch Antigravity conversations in the CLI pane.".into(),
+        ));
+    }
     let reservation =
         WorkspaceSpawnReservation::acquire(pool, workspace_id, SpawnReservationHolder::Cli)
             .await?
@@ -515,6 +546,27 @@ pub(super) fn router() -> Router<DeploymentImpl> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_restart_requires_verified_identity_and_free_writer() {
+        let mut context = CliContext {
+            program: "agy".into(),
+            workspace_name: None,
+            working_dir: "synthetic".into(),
+            resume_session_id: None,
+            executor_active: false,
+            spec: executors::executors::cli::CliLaunchSpec::new("agy", vec![]),
+        };
+        assert_eq!(context.restart_blocker(), Some(CliRestartBlocker::Unknown));
+        context.executor_active = true;
+        assert_eq!(
+            context.restart_blocker(),
+            Some(CliRestartBlocker::ExecutorRunning)
+        );
+        context.executor_active = false;
+        context.resume_session_id = Some(Uuid::new_v4().to_string());
+        assert_eq!(context.restart_blocker(), None);
+    }
 
     #[tokio::test]
     async fn status_context_resolves_without_generating_launch_settings() {

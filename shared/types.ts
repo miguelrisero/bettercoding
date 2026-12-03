@@ -896,9 +896,9 @@ working_dir: string | null, };
 
 export type ScriptRequestLanguage = "Bash";
 
-export enum BaseCodingAgent { CLAUDE_CODE = "CLAUDE_CODE", CODEX = "CODEX" }
+export enum BaseCodingAgent { ANTIGRAVITY = "ANTIGRAVITY", CLAUDE_CODE = "CLAUDE_CODE", CODEX = "CODEX" }
 
-export type CodingAgent = { "CLAUDE_CODE": ClaudeCode } | { "CODEX": Codex };
+export type CodingAgent = { "ANTIGRAVITY": Antigravity } | { "CLAUDE_CODE": ClaudeCode } | { "CODEX": Codex };
 
 export type SlashCommandDescription = { 
 /**
@@ -938,7 +938,7 @@ models?: Array<string>,
  */
 reasoning_by_model?: { [key in string]?: string }, };
 
-export type ExecutorProfile = { recently_used_models?: ExecutorRecentModels | null, } & ({ [key in string]?: { "CLAUDE_CODE": ClaudeCode } | { "CODEX": Codex } });
+export type ExecutorProfile = { recently_used_models?: ExecutorRecentModels | null, } & ({ [key in string]?: { "ANTIGRAVITY": Antigravity } | { "CLAUDE_CODE": ClaudeCode } | { "CODEX": Codex } });
 
 export type ExecutorConfigs = { executors: { [key in BaseCodingAgent]?: ExecutorProfile }, };
 
@@ -947,6 +947,8 @@ export enum BaseAgentCapability { SESSION_FORK = "SESSION_FORK", SETUP_HELPER = 
 export type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultracode";
 
 export type ClaudeCode = { append_prompt: AppendPrompt, claude_code_router?: boolean | null, plan?: boolean | null, approvals?: boolean | null, model?: string | null, effort?: ClaudeEffort | null, agent?: string | null, dangerously_skip_permissions?: boolean | null, disable_api_key?: boolean | null, base_command_override?: string | null, additional_params?: Array<string> | null, env?: { [key in string]?: string } | null, };
+
+export type Antigravity = { model?: string | null, };
 
 export type Codex = { append_prompt: AppendPrompt, sandbox?: SandboxMode | null, ask_for_approval?: AskForApproval | null, oss?: boolean | null, model?: string | null, model_reasoning_effort?: ReasoningEffort | null, model_reasoning_summary?: ReasoningSummary | null, model_reasoning_summary_format?: ReasoningSummaryFormat | null, profile?: string | null, base_instructions?: string | null, include_apply_patch_tool?: boolean | null, model_provider?: string | null, compact_prompt?: string | null, developer_instructions?: string | null, plan: boolean, base_command_override?: string | null, additional_params?: Array<string> | null, env?: { [key in string]?: string } | null, };
 

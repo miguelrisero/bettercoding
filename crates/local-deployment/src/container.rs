@@ -14,7 +14,8 @@ use db::{
     models::{
         coding_agent_turn::{CodingAgentResumeInfo, CodingAgentTurn},
         execution_process::{
-            ExecutionContext, ExecutionProcess, ExecutionProcessRunReason, ExecutionProcessStatus,
+            AntigravityContinuation, ExecutionContext, ExecutionProcess, ExecutionProcessRunReason,
+            ExecutionProcessStatus,
         },
         execution_process_repo_state::ExecutionProcessRepoState,
         repo::Repo,
@@ -1876,9 +1877,28 @@ impl LocalContainerService {
             Session::update_executor(&self.db.pool, session.id, &executor.to_string()).await?;
         }
 
-        // Get latest agent turn for session continuity (from coding agent turns)
-        let latest_session_info =
-            CodingAgentTurn::find_latest_session_info(&self.db.pool, session.id).await?;
+        let mut queued_data = queued_data.clone();
+        let latest_session_info = if executor == BaseCodingAgent::Antigravity {
+            match ExecutionProcess::antigravity_continuation(&self.db.pool, session.id).await? {
+                AntigravityContinuation::FirstTurn => None,
+                AntigravityContinuation::Verified { id, model } => {
+                    queued_data.executor_config.model_id = Some(model);
+                    Some(CodingAgentResumeInfo {
+                        session_id: id,
+                        message_id: None,
+                    })
+                }
+                AntigravityContinuation::Unverified
+                | AntigravityContinuation::PendingCliFirstTurn => {
+                    return Err(executors::executors::ExecutorError::FollowUpNotSupported(
+                        executors::executors::antigravity::UNVERIFIED_CONVERSATION.into(),
+                    )
+                    .into());
+                }
+            }
+        } else {
+            CodingAgentTurn::find_latest_session_info(&self.db.pool, session.id).await?
+        };
 
         let repos = WorkspaceRepo::find_repos_for_workspace(&self.db.pool, workspace.id).await?;
         let cleanup_action = self.cleanup_actions_for_repos(&repos);
@@ -1890,7 +1910,7 @@ impl LocalContainerService {
             .cloned();
 
         let action_type = queued_action_type(
-            queued_data,
+            &queued_data,
             latest_session_info,
             working_dir,
             reset_to_message_id,
@@ -2073,8 +2093,20 @@ impl CliExecutorDispatcher for LocalContainerService {
         cancel: CancellationToken,
         spawn_notice: watch::Sender<Option<Uuid>>,
     ) -> anyhow::Result<ExecutionProcess> {
-        if retry.is_some() && needs_retry_preflight(executor_config) {
-            anyhow::bail!("Claude retry requires a prepared launch under a workspace reservation");
+        if retry.is_some() {
+            if needs_retry_preflight(executor_config) {
+                anyhow::bail!(
+                    "Claude retry requires a prepared launch under a workspace reservation"
+                );
+            }
+            if executor_config.executor == BaseCodingAgent::Antigravity {
+                return Err(ContainerError::from(
+                    executors::executors::ExecutorError::FollowUpNotSupported(
+                        "Antigravity cannot rewind a conversation".into(),
+                    ),
+                )
+                .into());
+            }
         }
         let workspace = Workspace::find_by_id(&self.db.pool, session.workspace_id)
             .await?

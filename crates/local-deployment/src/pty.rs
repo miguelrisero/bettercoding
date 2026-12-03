@@ -119,9 +119,8 @@ fn cli_bootstrap_with_exit(
     on_exit: &str,
     claude_resume: Option<&ClaudeResumeAttempt>,
 ) -> String {
-    // The program is a bare binary name from our own code; quote it anyway so
-    // it can never be anything but a single command word.
-    let prog = shell_single_quote(&spec.program);
+    let prog = shell_single_quote(spec.executable.as_deref().unwrap_or(&spec.program));
+    let label = shell_single_quote(&spec.program);
     // The program plus the flags every launch form carries (resume included).
     let head: String = std::iter::once(prog.clone())
         .chain(spec.session_args.iter().map(|arg| shell_single_quote(arg)))
@@ -228,6 +227,10 @@ fn cli_bootstrap_with_exit(
             CliPromptArg::Positional => {
                 format!(r#"{read_rm} {base} "$bc_p""#)
             }
+            CliPromptArg::Flag(flag) => {
+                let flag = shell_single_quote(flag);
+                format!(r#"{read_rm} {base} {flag}="$bc_p""#)
+            }
             // No CLI way to seed the prompt — start the TUI and rely on a
             // post-launch keystroke delivery (loop automation / send-keys).
             CliPromptArg::Unsupported => continue_launch(),
@@ -248,10 +251,10 @@ fn cli_bootstrap_with_exit(
     // they can install it right there or switch agents.
     let missing = match cli_install_hint(&spec.program) {
         Some(hint) => format!(
-            "printf '\\n  [!] %s is not installed or not on PATH.\\n      Install: %s\\n      then reopen this terminal, or pick another agent.\\n\\n' {prog} {}",
+            "printf '\\n  [!] %s is not installed or not on PATH.\\n      Install: %s\\n      then reopen this terminal, or pick another agent.\\n\\n' {label} {}",
             shell_single_quote(hint)
         ),
-        None => format!("printf '\\n  [!] %s is not installed or not on PATH.\\n\\n' {prog}"),
+        None => format!("printf '\\n  [!] %s is not installed or not on PATH.\\n\\n' {label}"),
     };
 
     let env = cli_bootstrap_environment(spec);
@@ -2117,7 +2120,7 @@ fn active_resume_id(resume_session_id: Option<&str>) -> Option<&str> {
 /// argv entry and is capped; `Unsupported` has no launch-time transport at all.
 fn cli_prompt_fits_inline(prompt_arg: &CliPromptArg, byte_len: usize) -> bool {
     match prompt_arg {
-        CliPromptArg::Positional => byte_len <= MAX_INLINE_PROMPT_BYTES,
+        CliPromptArg::Positional | CliPromptArg::Flag(_) => byte_len <= MAX_INLINE_PROMPT_BYTES,
         CliPromptArg::Unsupported => false,
     }
 }
@@ -2193,6 +2196,7 @@ fn cli_prompt_file_content(prompt_arg: &CliPromptArg, prompt: &str) -> Option<St
                 prompt.to_string()
             }
         }
+        CliPromptArg::Flag(_) => prompt.to_string(),
         CliPromptArg::Unsupported => return None,
     })
 }
@@ -3785,7 +3789,7 @@ pub async fn cli_pane_agent_running_at(target: &CliTmuxTarget, program: &str) ->
 
 /// Binary names of the agents CLI mode can launch (`CliLaunchSpec::program`
 /// of every shipped `interactive_cli_spec`).
-pub const CLI_AGENT_PROGRAMS: &[&str] = &["claude", "codex"];
+pub const CLI_AGENT_PROGRAMS: &[&str] = &["claude", "codex", "agy"];
 
 /// Which of `programs` owns the pane, from ONE process snapshot. When several
 /// run (an agent can run another as a tool: claude shelling out to
@@ -3800,15 +3804,7 @@ pub async fn cli_pane_agent_program_at<'a>(
     Some(first_program_in_pane_subtree(&listing, pane_pid, programs))
 }
 
-/// The pane's agent, if it is one of `programs`. Ownership is decided among
-/// every shipped agent, so an agent that merely runs as a descendant of
-/// another (claude shelling out to `codex exec`) never counts as the owner.
-/// `programs` keeps its tie-break priority.
-async fn pane_owner_among<'a>(target: &CliTmuxTarget, programs: &[&'a str]) -> Option<&'a str> {
-    let (pane_pid, listing) = pane_process_listing(target).await?;
-    owner_among(&listing, pane_pid, programs)
-}
-
+/// Ownership is decided among every shipped agent, including agents the caller excludes.
 fn owner_among<'a>(ps_listing: &str, root_pid: u32, programs: &[&'a str]) -> Option<&'a str> {
     let order: Vec<&str> = programs
         .iter()
@@ -4283,6 +4279,7 @@ pub async fn send_cli_keys(workspace_id: Uuid, text: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliSendResult {
     NotDelivered,
+    UnverifiedConversation,
     DeliveredUnsubmitted,
     Submitted,
 }
@@ -4290,7 +4287,7 @@ pub enum CliSendResult {
 impl CliSendResult {
     /// The text reached the pane (submitted or not).
     pub fn delivered(self) -> bool {
-        self != Self::NotDelivered
+        matches!(self, Self::DeliveredUnsubmitted | Self::Submitted)
     }
 }
 
@@ -4447,14 +4444,17 @@ async fn send_detached(
     let workspace_id = target.workspace_id;
     tokio::spawn(async move {
         let _guard = cli_send_lock(target.workspace_id).lock_owned().await;
-        let program = match programs {
+        let (pane, program) = match &programs {
             Some(programs) => {
                 let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
-                pane_owner_among(&target, &programs).await?.to_owned()
+                let (pane, pid) = selected_cli_pane(&target).await?;
+                let listing = process_listing().await?;
+                let program = owner_among(&listing, pid, &programs)?;
+                (pane, program)
             }
-            None => String::new(),
+            None => (target.session_name.clone(), ""),
         };
-        Some(send_cli_keys_locked(&target, &target.session_name, &program, &text).await)
+        Some(send_cli_keys_locked(&target, &pane, program, &text).await)
     })
     .await
     .unwrap_or_else(|error| {
@@ -4520,6 +4520,9 @@ async fn send_cli_keys_locked(
     program: &str,
     text: &str,
 ) -> CliSendResult {
+    if program == executors::executors::antigravity::PROGRAM {
+        return CliSendResult::UnverifiedConversation;
+    }
     if text.contains(BRACKETED_PASTE_END) {
         tracing::warn!(
             "CLI send to workspace {} refused: text holds the bracketed-paste end marker",
@@ -6560,6 +6563,43 @@ mod tests {
 
     /// A claude-shaped spec (flag resume, positional prompt, `--continue`
     /// fallback) — mirrors `ClaudeCode::interactive_cli_spec`.
+    #[test]
+    fn antigravity_bootstrap_uses_validated_executable_and_keeps_program_label() {
+        let mut spec = CliLaunchSpec::new("agy", vec!["--model".into(), "fixture-model".into()])
+            .with_resume(CliResume::Flag("--conversation".into()))
+            .with_prompt_arg(CliPromptArg::Flag("--prompt-interactive".into()));
+        let executable = "/synthetic path/owner's tools/agy";
+        spec.executable = Some(executable.into());
+        let quoted = shell_single_quote(executable);
+        let first = cli_bootstrap(
+            &spec,
+            None,
+            Some(Path::new("/synthetic/prompt")),
+            false,
+            None,
+        );
+        assert_eq!(spec.program, "agy");
+        assert!(first.contains(&format!("command -v {quoted}")));
+        assert!(first.contains(&format!(
+            r#"{quoted} '--model' 'fixture-model' '--prompt-interactive'="$bc_p""#
+        )));
+        assert!(first.contains("' 'agy'"));
+        let id = "11111111-1111-4111-8111-111111111111";
+        let resume = cli_restart_bootstrap(&spec, Some(id), None);
+        assert!(resume.contains(&format!(
+            "{quoted} '--model' 'fixture-model' --conversation {id}"
+        )));
+        assert!(!resume.contains("||"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_automated_paste_refuses_unverified_conversation() {
+        let target = owned_cli_tmux_target_on(Uuid::nil(), "unused-synthetic-socket");
+        let result = send_cli_keys_locked(&target, "%1", "agy", "synthetic prompt").await;
+        assert_eq!(result, CliSendResult::UnverifiedConversation);
+        assert!(!result.delivered());
+    }
+
     fn claude_spec(base_args: &[&str]) -> CliLaunchSpec {
         CliLaunchSpec::new("claude", base_args.iter().map(|s| s.to_string()).collect())
             .with_resume(CliResume::Flag("--resume".to_string()))

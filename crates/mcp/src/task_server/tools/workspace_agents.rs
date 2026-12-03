@@ -91,7 +91,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Start the workspace's CLI agent (Claude Code or Codex) in the background, resuming its conversation and delivering any queued prompt. Use after unarchiving a workspace, or when its agent is not running. `launched: false` means it was already running."
+        description = "Start the workspace's CLI agent (Claude Code, Codex, or Antigravity) in the background, resuming its conversation and delivering any queued prompt. Use after unarchiving a workspace, or when its agent is not running. `launched: false` means it was already running."
     )]
     async fn launch_workspace_agent(
         &self,

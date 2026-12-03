@@ -143,6 +143,20 @@ async fn trigger_pr_description_follow_up(
         return Ok(());
     };
 
+    if executor_profile_id.executor == executors::executors::BaseCodingAgent::Antigravity {
+        deployment
+            .cli_collab()
+            .dispatch_gate(
+                &session,
+                prompt,
+                executors::profile::ExecutorConfig::from(executor_profile_id),
+                db::models::session_queued_message::QueuedMessageSource::Ui,
+                false,
+            )
+            .await?;
+        return Ok(());
+    }
+
     // Get latest agent turn if one exists (for coding agent continuity)
     let latest_session_info =
         CodingAgentTurn::find_latest_session_info(&deployment.db().pool, session.id).await?;

@@ -16,7 +16,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use db::models::{
     claude_session_link::{ClaudeSessionBoundVia, ClaudeSessionLink},
     cli_pane_binding::{CliPaneBinding, CliPaneBoundVia},
-    execution_process::ExecutionProcess,
+    execution_process::{AntigravityContinuation, ExecutionProcess},
     session::Session,
     workspace::Workspace,
     workspace_cli_activity::{
@@ -217,6 +217,25 @@ pub(super) async fn prepare_cli_launch_spec(
     {
         spec.short_tmp =
             Some(workspace_manager::WorkspaceManager::ensure_short_tmp(pool, workspace_id).await?);
+    }
+    if spec.program == executors::executors::antigravity::PROGRAM {
+        let program = utils::shell::resolve_executable_path(&spec.program)
+            .await
+            .ok_or_else(|| {
+                ApiError::BadRequest("Install Antigravity CLI (agy) on this host.".into())
+            })?;
+        let model = spec
+            .base_args
+            .get(1)
+            .ok_or_else(|| ApiError::BadRequest("Select an Antigravity model.".into()))?;
+        let program = std::path::absolute(program)?;
+        let executable = program.to_str().ok_or_else(|| {
+            ApiError::BadRequest("The Antigravity executable path must be valid UTF-8.".into())
+        })?;
+        executors::executors::antigravity::validate_launch(&program, model)
+            .await
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        spec.executable = Some(executable.to_owned());
     }
     // Codex reports its state through the same hook endpoint, registered
     // inline with `-c` so neither ~/.codex nor the worktree is touched.
@@ -1143,12 +1162,40 @@ async fn prepare_cli_attach(
         }
         None => (false, None),
     };
-    let resume_session_id = (!executor_active)
+    let mut resume_session_id = (!executor_active)
         .then(|| known_claude_session_id.clone())
         .flatten();
     let tmux_available = cli_tmux_available();
     let attach_only = tmux_available
         && (reservation.is_none() || cli_tmux_session_exists_checked(workspace.id).await?);
+    let antigravity_session = session
+        .as_ref()
+        .filter(|session| session.executor.as_deref() == Some("ANTIGRAVITY"));
+    let mut verified_model = None;
+    if tmux_available
+        && !attach_only
+        && let Some(session) = antigravity_session
+    {
+        if executor_active {
+            return Err(ApiError::Conflict(
+                "Wait for the Antigravity run to finish before opening the CLI pane.".into(),
+            ));
+        }
+        match ExecutionProcess::antigravity_continuation(pool, session.id).await? {
+            AntigravityContinuation::Verified { id, model } => {
+                resume_session_id = Some(id);
+                verified_model = Some(model);
+            }
+            AntigravityContinuation::FirstTurn | AntigravityContinuation::PendingCliFirstTurn => {
+                resume_session_id = None;
+            }
+            AntigravityContinuation::Unverified => {
+                return Err(ApiError::Conflict(
+                    executors::executors::antigravity::UNVERIFIED_CONVERSATION.into(),
+                ));
+            }
+        }
+    }
     if tmux_available && !attach_only {
         let launch_session = session.as_ref().ok_or_else(|| {
             ApiError::BadRequest(
@@ -1161,8 +1208,14 @@ async fn prepare_cli_attach(
         cli_launch_registration = Some(CliLaunchRegistration {
             workspace_id: workspace.id,
             session_id: launch_session.id,
-            claude_session_id: known_claude_session_id.clone(),
-            bound_via: if known_claude_session_id.is_some() {
+            claude_session_id: if antigravity_session.is_some() {
+                None
+            } else {
+                known_claude_session_id.clone()
+            },
+            bound_via: if (antigravity_session.is_some() && resume_session_id.is_some())
+                || (antigravity_session.is_none() && known_claude_session_id.is_some())
+            {
                 CliPaneBoundVia::CliResume
             } else {
                 CliPaneBoundVia::CliFresh
@@ -1195,7 +1248,19 @@ async fn prepare_cli_attach(
             Some(claim) => {
                 match Session::peek_pending_cli_prompt_for_workspace(pool, workspace.id).await {
                     Ok(Some((owning_session_id, prompt))) => {
-                        Some((prompt, claim, owning_session_id))
+                        let selected_id = session.as_ref().map(|session| session.id);
+                        if selected_id != Some(owning_session_id)
+                            && (antigravity_session.is_some()
+                                || Session::find_by_id(pool, owning_session_id)
+                                    .await?
+                                    .is_some_and(|session| {
+                                        session.executor.as_deref() == Some("ANTIGRAVITY")
+                                    }))
+                        {
+                            None
+                        } else {
+                            Some((prompt, claim, owning_session_id))
+                        }
                     }
                     // Nothing parked: release the claim (drop).
                     Ok(None) => None,
@@ -1239,6 +1304,7 @@ async fn prepare_cli_attach(
         }
         Err(e) => return Err(e.into()),
     };
+    let model_id = verified_model.or(model_id);
     let spec = if attach_only || !tmux_available {
         resolve_cli_agent_spec(session.as_ref(), model_id, reasoning_id, &dir)
     } else {
@@ -1319,6 +1385,11 @@ async fn prepare_cli_attach(
                     program: spec.program.clone(),
                     claim,
                 });
+            }
+            CliPromptRouting::Deferred(_) if fresh_launch && antigravity_session.is_some() => {
+                return Err(ApiError::BadRequest(
+                    "The first Antigravity prompt is too large for CLI launch. The prompt remains saved.".into(),
+                ));
             }
             CliPromptRouting::Deferred(prompt) => {
                 // Request the bare-TUI bootstrap whenever a resume won't
@@ -2318,8 +2389,7 @@ pub(crate) async fn send_text_to_cli_agent(
 
     let no_agent = || {
         ApiError::Conflict(
-            "No live Claude Code or Codex agent is running in this workspace's CLI pane"
-                .to_string(),
+            "No live coding agent is running in this workspace's CLI pane".to_string(),
         )
     };
     let target = locate_cli_tmux_target(workspace_id)
@@ -2327,6 +2397,9 @@ pub(crate) async fn send_text_to_cli_agent(
         .ok_or_else(no_agent)?;
     match send_cli_keys_to_live_agent(&target, &programs, text).await {
         None => Err(no_agent()),
+        Some(CliSendResult::UnverifiedConversation) => Err(ApiError::Conflict(
+            executors::executors::antigravity::UNVERIFIED_CONVERSATION.into(),
+        )),
         Some(CliSendResult::NotDelivered) => Err(ApiError::BadGateway(
             "tmux did not confirm the paste; check the CLI pane before sending again".to_string(),
         )),
