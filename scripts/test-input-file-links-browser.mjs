@@ -11,6 +11,7 @@ assert.ok(
   'Set fixture dist and Playwright entry paths'
 );
 const { chromium, webkit } = await import(pathToFileURL(playwrightPath).href);
+const expiryOnly = process.argv.includes('--expiry-only');
 const runtime = readFileSync(
   new URL(
     '../crates/server/src/routes/workspaces/input-rich-content.js',
@@ -31,6 +32,9 @@ const contentPath = `${api}/${id}/versions/1/content`;
 const previewPath = `/api/workspaces/${workspace}/files/preview/a%20report.html`;
 const title = 'Synthetic Input card';
 const timestamp = '2026-11-01T00:00:00Z';
+const expiresAt = '2026-11-01T02:05:00Z';
+const expiredId = '00000000-0000-4000-8000-000000000002';
+const expiredTitle = 'Synthetic expired Input';
 const detail = {
   input: {
     id,
@@ -38,7 +42,7 @@ const detail = {
     external_key: 'fixture',
     creator: 'fixture',
     show_at: null,
-    expires_at: null,
+    expires_at: expiresAt,
     priority: 'P2',
     current_version: 1,
     status: 'open',
@@ -58,6 +62,17 @@ const detail = {
   awaiting_agent: false,
 };
 
+const expired = {
+  ...detail,
+  input: {
+    ...detail.input,
+    id: expiredId,
+    status: 'expired',
+    expires_at: timestamp,
+  },
+  version: { ...detail.version, title: expiredTitle },
+};
+
 const server = createServer((request, response) => {
   const send = (type, body) => {
     response.setHeader('Content-Type', type);
@@ -66,7 +81,7 @@ const server = createServer((request, response) => {
   const html = (body) => send('text/html; charset=utf-8', body);
   const json = (data) =>
     send('application/json', JSON.stringify({ success: true, data }));
-  const { pathname } = new URL(request.url, 'http://127.0.0.1');
+  const { pathname, searchParams } = new URL(request.url, 'http://127.0.0.1');
   if (request.method === 'GET') {
     if (pathname === '/') {
       response.setHeader(
@@ -83,7 +98,9 @@ const server = createServer((request, response) => {
     }
     if (pathname === api)
       return json({
-        inputs: [detail],
+        inputs: searchParams.get('status')?.split(',').includes('expired')
+          ? [expired]
+          : [detail],
         pending_count: 1,
         awaiting_agent_count: 0,
         next_cursor: null,
@@ -127,6 +144,41 @@ const cases = [
     { viewport: { width: 390, height: 665 }, isMobile: true, hasTouch: true },
   ],
 ];
+
+async function verifyExpiry(browser, viewport) {
+  const context = await browser.newContext(viewport);
+  context.setDefaultTimeout(5000);
+  try {
+    const page = await context.newPage();
+    await page.clock.install({ time: new Date(timestamp) });
+    await page.goto(origin);
+    const list = page.getByRole('region', { name: 'Inputs' });
+    const pending = list.getByRole('button', { name: new RegExp(title) });
+    await pending.waitFor();
+    const label = pending.getByText('expires in 2h', { exact: true });
+    await label.waitFor();
+    assert.equal(await label.getAttribute('datetime'), expiresAt);
+    assert.equal(await list.getByText('1 pending', { exact: true }).count(), 1);
+    assert.equal(await list.getByText(expiredTitle).count(), 0);
+    if (expiryOnly) {
+      await page.screenshot({
+        path: join(dist, '..', `expiry-${viewport.viewport.width}.png`),
+      });
+    }
+
+    await page.clock.fastForward(6 * 60_000);
+    await pending.getByText('expires in 1h', { exact: true }).waitFor();
+
+    await list.getByRole('button', { name: 'Done' }).click();
+    await list
+      .getByRole('button', { name: /Synthetic expired Input.*Expired/ })
+      .waitFor();
+    assert.equal(await list.getByText('1 pending', { exact: true }).count(), 1);
+    assert.equal(await list.getByText(/expires in/).count(), 0);
+  } finally {
+    await context.close();
+  }
+}
 
 async function verify(browser, viewport, forceBlock) {
   const context = await browser.newContext(viewport);
@@ -245,7 +297,7 @@ async function verify(browser, viewport, forceBlock) {
 }
 
 try {
-  for (const engine of [chromium, webkit]) {
+  for (const engine of expiryOnly ? [chromium] : [chromium, webkit]) {
     const browser = await engine.launch({
       // Keep each engine's native popup blocker active.
       ignoreDefaultArgs:
@@ -253,6 +305,11 @@ try {
     });
     try {
       for (const [name, viewport] of cases) {
+        await verifyExpiry(browser, viewport);
+        console.log(
+          `${engine.name()} ${name}: expiry label, Done and pending count`
+        );
+        if (expiryOnly) continue;
         const observed = await verify(browser, viewport, false);
         assert.equal(observed, 'direct');
         await verify(browser, viewport, true);

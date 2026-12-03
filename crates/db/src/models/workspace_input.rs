@@ -21,6 +21,11 @@ fn required_nullable<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<String>, D::Error> {
     Option::<String>::deserialize(deserializer)
 }
+fn deserialize_expiry_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    i64::deserialize(deserializer).map(Some)
+}
 fn serialize_allow_text<S: serde::Serializer>(
     allow_text: &Option<bool>,
     serializer: S,
@@ -81,7 +86,7 @@ pub struct InputContent {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateInput {
-    /// Omit or null for no deadline. Requires timezone-bearing RFC3339.
+    /// Absolute deadline in timezone-bearing RFC3339. Null sets no deadline.
     #[serde(
         default,
         with = "serde_with::rust::double_option",
@@ -90,6 +95,16 @@ pub struct CreateInput {
     #[schemars(with = "Option<String>")]
     #[ts(optional, type = "string | null")]
     pub expires_at: Option<Option<String>>,
+
+    /// Positive whole seconds after creation. Supply only one of expires_in and expires_at.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_expiry_seconds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "i64", range(min = 1))]
+    #[ts(optional, type = "number")]
+    pub expires_in: Option<i64>,
 
     /// Omit to preserve the schedule; null clears it. Timestamps require RFC3339 with a timezone.
     #[serde(
@@ -820,7 +835,8 @@ impl WorkspaceInput {
                 .to_string();
             return Ok(receipt(event, status));
         }
-        let now = utc_string(Utc::now());
+        let accepted_at = Utc::now();
+        let now = utc_string(accepted_at);
         let mut content = None;
         let mut new_generation = false;
         let (mut input, event_type, payload) = match &write {
@@ -848,11 +864,21 @@ impl WorkspaceInput {
                 if exists.is_some() {
                     return Err(InputError::Code("IDEMPOTENCY_CONFLICT"));
                 }
+                let expires_at = if let Some(seconds) = request.expires_in {
+                    if seconds <= 0 || request.expires_at.is_some() {
+                        return Err(InputError::Code("SCHEMA_INVALID"));
+                    }
+                    let deadline = chrono::TimeDelta::try_seconds(seconds)
+                        .and_then(|duration| accepted_at.checked_add_signed(duration))
+                        .filter(|deadline| deadline.year() <= 9999)
+                        .ok_or(InputError::Code("SCHEMA_INVALID"))?;
+                    Some(utc_string(deadline))
+                } else {
+                    normalize_show_at(request.expires_at.as_ref().and_then(|v| v.as_deref()))?
+                };
                 new_generation = true;
                 let input = Self {
-                    expires_at: normalize_show_at(
-                        request.expires_at.as_ref().and_then(|v| v.as_deref()),
-                    )?,
+                    expires_at,
                     show_at: normalize_show_at(
                         request.show_at.as_ref().and_then(|v| v.as_deref()),
                     )?,
@@ -1307,6 +1333,137 @@ mod tests {
             let parsed: CreateInput = serde_json::from_value(body.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), body);
         }
+    }
+
+    fn relative_expiry_request(seconds: Value) -> Value {
+        json!({
+            "external_key": "relative", "request_id": "relative", "expected_sequence": 0,
+            "content": content(), "expires_in": seconds,
+        })
+    }
+
+    async fn write_expiring_input(
+        pool: &SqlitePool,
+        workspace: Uuid,
+        body: Value,
+    ) -> Result<InputReceipt> {
+        WorkspaceInput::write(
+            pool,
+            workspace,
+            None,
+            InputActorKind::AgentMcp,
+            "requester",
+            InputWrite::Create(serde_json::from_value(body)?),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn relative_expiry_retries_keep_the_first_deadline() {
+        let (pool, workspace) = setup().await;
+        let body = relative_expiry_request(json!(7200));
+        let first = write_expiring_input(&pool, workspace, body.clone())
+            .await
+            .unwrap();
+        let retry = write_expiring_input(&pool, workspace, body).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::to_value(retry).unwrap()
+        );
+        let row = WorkspaceInput::get(&pool, workspace, &first.input_id)
+            .await
+            .unwrap();
+        let deadline = row.expires_at.unwrap();
+        assert_eq!(first.event.payload["expires_at"], deadline);
+        assert_eq!(row.created_at, first.event.created_at);
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&deadline).unwrap()
+                - DateTime::parse_from_rfc3339(&row.created_at).unwrap(),
+            chrono::TimeDelta::hours(2)
+        );
+        assert!(matches!(
+            write_expiring_input(&pool, workspace, relative_expiry_request(json!(7201))).await,
+            Err(InputError::Code("IDEMPOTENCY_CONFLICT"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn relative_expiry_rejects_invalid_seconds_and_absolute_conflicts() {
+        let (pool, workspace) = setup().await;
+        for seconds in [Value::Null, json!(1.5), json!("60"), json!(u64::MAX)] {
+            assert!(matches!(
+                write_expiring_input(&pool, workspace, relative_expiry_request(seconds)).await,
+                Err(InputError::Json(_))
+            ));
+        }
+        for seconds in [0, -1, i64::MAX, 1_000_000_000_000] {
+            assert!(matches!(
+                write_expiring_input(&pool, workspace, relative_expiry_request(json!(seconds)))
+                    .await,
+                Err(InputError::Code("SCHEMA_INVALID"))
+            ));
+        }
+        for absolute in [Value::Null, json!("2099-01-01T00:00:00Z")] {
+            let mut body = relative_expiry_request(json!(60));
+            body["expires_at"] = absolute;
+            assert!(matches!(
+                write_expiring_input(&pool, workspace, body).await,
+                Err(InputError::Code("SCHEMA_INVALID"))
+            ));
+        }
+        let page = WorkspaceInput::list(&pool, workspace, None, "", 10)
+            .await
+            .unwrap();
+        assert!(page.inputs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn relative_expiry_keeps_due_inputs_in_done_and_counts_only_available_pending() {
+        let (pool, workspace) = setup().await;
+        let expired = write_expiring_input(&pool, workspace, relative_expiry_request(json!(7200)))
+            .await
+            .unwrap();
+        let mut body = relative_expiry_request(json!(7200));
+        body["external_key"] = json!("live");
+        body["request_id"] = json!("live");
+        let live = write_expiring_input(&pool, workspace, body.clone())
+            .await
+            .unwrap();
+        body["external_key"] = json!("scheduled");
+        body["request_id"] = json!("scheduled");
+        body["show_at"] = json!("2099-01-01T00:00:00Z");
+        write_expiring_input(&pool, workspace, body).await.unwrap();
+
+        sqlx::query(
+            "UPDATE workspace_inputs SET expires_at='2000-01-01T00:00:00.000000000Z' WHERE id=?",
+        )
+        .bind(&expired.input_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let pending = WorkspaceInput::list(&pool, workspace, Some("open"), "", 10)
+            .await
+            .unwrap();
+        assert_eq!(pending.pending_count, 1);
+        assert_eq!(pending.inputs.len(), 1);
+        assert_eq!(pending.inputs[0].input.id, live.input_id);
+        let done = WorkspaceInput::list(
+            &pool,
+            workspace,
+            Some("answered,closed,cancelled,expired"),
+            "",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.pending_count, 1);
+        assert_eq!(done.inputs.len(), 1);
+        assert_eq!(done.inputs[0].input.id, expired.input_id);
+        assert_eq!(done.inputs[0].input.status, "expired");
+        let detail = WorkspaceInput::detail(&pool, workspace, &expired.input_id, None, true)
+            .await
+            .unwrap();
+        assert_eq!(detail.version.html, Some(content().html));
     }
 
     #[tokio::test]
@@ -2879,6 +3036,7 @@ mod tests {
             content.title = title.into();
             InputWrite::Create(CreateInput {
                 expires_at: None,
+                expires_in: None,
                 show_at: None,
                 priority: priority.map(Into::into),
                 external_key: key.into(),
@@ -3122,6 +3280,7 @@ mod tests {
     fn create() -> InputWrite {
         InputWrite::Create(CreateInput {
             expires_at: None,
+            expires_in: None,
             show_at: None,
             priority: None,
             external_key: "rollout".into(),

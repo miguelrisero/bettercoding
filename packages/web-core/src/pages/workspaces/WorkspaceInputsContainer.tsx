@@ -154,6 +154,29 @@ function Age({ date }: { date: string }) {
   );
 }
 
+function InputExpiry({ date, fetchedAt }: { date: string; fetchedAt: number }) {
+  const minutes = (Date.parse(date) - fetchedAt) / 60_000;
+  if (!(minutes > 0)) return null;
+
+  const remaining =
+    minutes >= 1440
+      ? `${Math.floor(minutes / 1440)}d`
+      : minutes >= 60
+        ? `${Math.floor(minutes / 60)}h`
+        : minutes >= 1
+          ? `${Math.floor(minutes)}m`
+          : '<1m';
+  return (
+    <time
+      className="whitespace-nowrap"
+      dateTime={date}
+      title={formatDateShortWithTime(date)}
+    >
+      expires in {remaining}
+    </time>
+  );
+}
+
 export function WorkspaceInputsContainer({
   workspaceId,
 }: {
@@ -235,7 +258,7 @@ export function WorkspaceInputsContainer({
               <span className="block text-sm text-high leading-snug line-clamp-2">
                 {detail.version.title}
               </span>
-              <span className="mt-1 flex items-center gap-half text-xs text-low [&>time]:ml-half">
+              <span className="mt-1 flex flex-wrap items-center gap-half text-xs text-low [&>time]:ml-half">
                 <PriorityBadge priority={detail.input.priority} />
                 <StatusDot status={detail.input.status} />
                 {inputStatusLabel[detail.input.status] ?? detail.input.status}
@@ -243,6 +266,12 @@ export function WorkspaceInputsContainer({
                   <span className="text-brand">Waiting for agent</span>
                 )}
                 <Age date={detail.input.created_at} />
+                {detail.input.status === 'open' && detail.input.expires_at && (
+                  <InputExpiry
+                    date={detail.input.expires_at}
+                    fetchedAt={list.dataUpdatedAt}
+                  />
+                )}
               </span>
             </button>
           </li>

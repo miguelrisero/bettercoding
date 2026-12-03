@@ -354,7 +354,7 @@ impl McpServer {
 impl McpServer {
     #[tool(
         input_schema = input_write_schema::<CreateRequest>(),
-        description = "Create one independently answerable workspace Input with self-contained HTML and a fixed answer contract. Supply exactly one of content.html (inline) or content.html_file (Unix only; path, sha256 and bytes). Files must be inside the caller's workspace. expected_sequence must be 0. Returns input_id, version, sequence, status, owner_url, event, html_sha256 and html_bytes. Answers come only from the owner's UI. Application-enforced history includes a per-event hash chain; same-user processes can edit SQLite directly. Use bc.input.init and bc.input.propose protocol version 1 for page proposals; the owner must submit in trusted chrome. Optional priority P0 through P4; when omitted, a leading \"P<n> · \" in the title sets it, else P2. Optional show_at is a timezone-bearing RFC3339 timestamp; null means immediate. Future open Inputs stay hidden until due. Optional expires_at requires timezone-bearing RFC3339 and normalizes to UTC; omit or null for no deadline. Open Inputs expire at the deadline and remain readable with their history. Past deadlines expire immediately without notification. Never collect secrets."
+        description = "Create one independently answerable workspace Input with self-contained HTML and a fixed answer contract. Supply exactly one of content.html (inline) or content.html_file (Unix only; path, sha256 and bytes). Files must be inside the caller's workspace. expected_sequence must be 0. Returns input_id, version, sequence, status, owner_url, event, html_sha256 and html_bytes. Answers come only from the owner's UI. Application-enforced history includes a per-event hash chain; same-user processes can edit SQLite directly. Use bc.input.init and bc.input.propose protocol version 1 for page proposals; the owner must submit in trusted chrome. Optional priority P0 through P4; when omitted, a leading \"P<n> · \" in the title sets it, else P2. Optional show_at is a timezone-bearing RFC3339 timestamp; null means immediate. Future open Inputs stay hidden until due. For a deadline, supply only one of expires_in (positive whole seconds from creation) and expires_at (timezone-bearing RFC3339). Omit both or supply expires_at=null for no deadline. Retry with the same duration and request_id to keep the first deadline. Open Inputs expire at the deadline and remain readable with their history. Past deadlines expire immediately without notification. Never collect secrets."
     )]
     async fn create_input(&self, args: JsonObject) -> ToolCallResult {
         let (mut request, file) = match parse_input_write::<CreateRequest>(args) {
@@ -1031,6 +1031,30 @@ mod tests {
                     .any(|v| v == "expires_at")
             );
         }
+    }
+
+    #[test]
+    fn input_create_tool_accepts_optional_positive_whole_expiry_seconds() {
+        let create = input_write_schema::<CreateRequest>();
+        let expiry = &create["properties"]["expires_in"];
+        assert_eq!(expiry["type"], "integer");
+        assert_eq!(expiry["minimum"], 1);
+        assert!(
+            !create["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("expires_in"))
+        );
+        let publish = input_write_schema::<UpdateRequest>();
+        assert!(publish["properties"].get("expires_in").is_none());
+
+        let args = json!({
+            "expected_sequence": 0, "request_id": "r", "external_key": "k", "expires_in": 7200,
+            "content": {"title": "t", "html": "<p>yes</p>", "contract": {"choices": [], "allow_no_answer_yet": false}},
+        });
+        let (parsed, _) =
+            parse_input_write::<CreateRequest>(args.as_object().unwrap().clone()).unwrap();
+        assert_eq!(json!(parsed.input)["expires_in"], 7200);
     }
 
     #[test]
