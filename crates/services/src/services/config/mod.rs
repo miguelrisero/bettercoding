@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use serde::Serialize;
 use thiserror::Error;
 
 pub mod editor;
@@ -58,7 +59,59 @@ pub async fn save_config_to_file(
     config: &Config,
     config_path: &PathBuf,
 ) -> Result<(), ConfigError> {
-    let raw_config = serde_json::to_string_pretty(config)?;
+    #[derive(Serialize)]
+    struct DiskConfig<'a> {
+        #[serde(flatten)]
+        config: &'a Config,
+        show_release_notes: bool,
+    }
+
+    // Older v8 readers require this key to load the rest of the config.
+    let raw_config = serde_json::to_string_pretty(&DiskConfig {
+        config,
+        show_release_notes: false,
+    })?;
     std::fs::write(config_path, raw_config)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn saved_config_preserves_settings_for_older_v8_reader() {
+        #[derive(Deserialize)]
+        struct OlderV8DiskConfig {
+            config_version: String,
+            show_release_notes: bool,
+            onboarding_acknowledged: bool,
+            remote_onboarding_acknowledged: bool,
+            analytics_enabled: bool,
+            git_branch_prefix: String,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = Config {
+            onboarding_acknowledged: true,
+            remote_onboarding_acknowledged: true,
+            analytics_enabled: false,
+            git_branch_prefix: "keep".to_string(),
+            ..Config::default()
+        };
+
+        save_config_to_file(&config, &path).await.unwrap();
+
+        let raw = std::fs::read_to_string(path).unwrap();
+        let saved: OlderV8DiskConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.config_version, "v8");
+        assert!(!saved.show_release_notes);
+        assert!(saved.onboarding_acknowledged);
+        assert!(saved.remote_onboarding_acknowledged);
+        assert!(!saved.analytics_enabled);
+        assert_eq!(saved.git_branch_prefix, "keep");
+    }
 }
