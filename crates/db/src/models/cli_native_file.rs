@@ -222,53 +222,61 @@ impl CliNativeFile {
     ///
     /// A file is prunable only once it is older than `retention_days` *and*
     /// unreachable: no [`claude_session_links`] row ties it to a workspace that
-    /// is neither archived nor has its worktree deleted, so no open workspace
+    /// is open or was archived inside the window, so no visible workspace
     /// renders it and the unassigned-CLI adoption list has had the whole window
     /// to claim it, and no outbox row belongs to a session of such a workspace,
-    /// so no live feed can be replaying it. Ingest skips archived and deleted
-    /// workspaces, and the Claude JSONL originals are never touched, so a
-    /// workspace that is restored later imports its transcripts again.
+    /// so no live feed can be replaying it. A deleted worktree does not make a
+    /// workspace unreachable: the idle sweep removes worktrees of workspaces
+    /// that stay in the sidebar. The DB copy can outlive the Claude JSONL, which
+    /// Claude Code removes after `cleanupPeriodDays`, so a pruned archived
+    /// workspace loses its history for good.
     ///
     /// Each file is deleted in its own transaction and `file_limit` bounds the
     /// sweep: holding the single write lock is the precise problem retention
-    /// exists to relieve, so a backlog is worked off across sweeps.
+    /// exists to relieve, so a backlog is worked off across sweeps. The delete
+    /// re-checks the predicate, so a workspace restored while the sweep waits
+    /// for the lock keeps its file.
     pub async fn prune_unreachable(
         pool: &SqlitePool,
         retention_days: u32,
         file_limit: i64,
     ) -> Result<PrunedTranscripts, sqlx::Error> {
+        // ?1 is the cutoff modifier, e.g. '-14 days'.
+        const UNREACHABLE: &str = "
+            COALESCE(f.last_import_at, f.updated_at, f.created_at) < datetime('now', ?1)
+            AND NOT EXISTS (
+                SELECT 1 FROM claude_session_links l
+                JOIN workspaces w ON w.id = l.workspace_id
+                WHERE l.claude_session_id = f.claude_session_id
+                  AND (w.archived = 0 OR w.archived_at IS NULL
+                       OR w.archived_at >= datetime('now', ?1))
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM cli_ingest_outbox o
+                JOIN sessions s ON s.id = o.session_id
+                JOIN workspaces w ON w.id = s.workspace_id
+                WHERE o.file_id = f.id
+                  AND (w.archived = 0 OR w.archived_at IS NULL
+                       OR w.archived_at >= datetime('now', ?1))
+            )";
         let cutoff = format!("-{retention_days} days");
-        let candidates = sqlx::query_scalar!(
-            r#"SELECT f.id AS "id!: Uuid"
-               FROM cli_native_files f
-               WHERE COALESCE(f.last_import_at, f.updated_at, f.created_at)
-                     < datetime('now', $1)
-                 AND NOT EXISTS (
-                     SELECT 1 FROM claude_session_links l
-                     JOIN workspaces w ON w.id = l.workspace_id
-                     WHERE l.claude_session_id = f.claude_session_id
-                       AND w.archived = 0 AND w.worktree_deleted = 0
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1 FROM cli_ingest_outbox o
-                     JOIN sessions s ON s.id = o.session_id
-                     JOIN workspaces w ON w.id = s.workspace_id
-                     WHERE o.file_id = f.id
-                       AND w.archived = 0 AND w.worktree_deleted = 0
-                 )
-               ORDER BY COALESCE(f.last_import_at, f.updated_at, f.created_at) ASC
-               LIMIT $2"#,
-            cutoff,
-            file_limit
-        )
+        let candidates: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT f.id FROM cli_native_files f WHERE {UNREACHABLE}
+             ORDER BY COALESCE(f.last_import_at, f.updated_at, f.created_at) ASC
+             LIMIT ?2"
+        ))
+        .bind(&cutoff)
+        .bind(file_limit)
         .fetch_all(pool)
         .await?;
 
+        let delete_file =
+            format!("DELETE FROM cli_native_files AS f WHERE f.id = ?2 AND {UNREACHABLE}");
         let mut pruned = PrunedTranscripts::default();
         for file_id in candidates {
             let mut tx = pool.begin().await?;
-            // Children first and explicitly, since ON DELETE CASCADE is inert
-            // while foreign keys are disabled.
+            // Children explicitly, since ON DELETE CASCADE is inert while
+            // foreign keys are disabled.
             sqlx::query!("DELETE FROM cli_ingest_outbox WHERE file_id = $1", file_id)
                 .execute(&mut *tx)
                 .await?;
@@ -277,10 +285,16 @@ impl CliNativeFile {
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
-            let files = sqlx::query!("DELETE FROM cli_native_files WHERE id = $1", file_id)
+            let files = sqlx::query(&delete_file)
+                .bind(&cutoff)
+                .bind(file_id)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
+            if files == 0 {
+                // Reachable again since the candidate scan: dropping `tx` rolls back.
+                continue;
+            }
             tx.commit().await?;
             pruned.records += records;
             pruned.files += files;
@@ -575,28 +589,26 @@ mod tests {
         assert_eq!(remaining_records(&pool).await, 3);
     }
 
-    #[tokio::test]
-    async fn prune_removes_transcripts_of_a_deleted_workspace() {
-        let pool = pool().await;
-        let file = CliNativeFile::register(&pool, &registration(120, Some(9)))
+    /// A backdated transcript linked, with an outbox row, to a fresh workspace.
+    async fn linked_file(pool: &SqlitePool) -> Uuid {
+        let file = CliNativeFile::register(pool, &registration(120, Some(9)))
             .await
             .unwrap();
-        add_records(&pool, file.id, 3).await;
-        backdate(&pool, file.id).await;
-
+        add_records(pool, file.id, 3).await;
+        backdate(pool, file.id).await;
         let workspace_id = Uuid::new_v4();
         Workspace::create(
-            &pool,
+            pool,
             &CreateWorkspace {
                 branch: "main".to_string(),
-                name: Some("deleted".to_string()),
+                name: Some("retired".to_string()),
             },
             workspace_id,
         )
         .await
         .unwrap();
         let session = Session::create(
-            &pool,
+            pool,
             &CreateSession {
                 executor: Some("CLAUDE_CODE".to_string()),
                 name: None,
@@ -614,7 +626,7 @@ mod tests {
         .bind(SID)
         .bind(session.id)
         .bind(workspace_id)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
         sqlx::query(
@@ -623,9 +635,16 @@ mod tests {
         )
         .bind(session.id)
         .bind(file.id)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
+        workspace_id
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_transcripts_of_an_open_workspace_without_a_worktree() {
+        let pool = pool().await;
+        let workspace_id = linked_file(&pool).await;
         Workspace::mark_worktree_deleted(&pool, workspace_id)
             .await
             .unwrap();
@@ -634,7 +653,37 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(pruned.files, 1, "no workspace can render this any more");
+        assert!(
+            pruned.is_empty(),
+            "the idle sweep's workspace is still listed"
+        );
+        assert_eq!(remaining_records(&pool).await, 3);
+    }
+
+    #[tokio::test]
+    async fn prune_removes_transcripts_once_archived_past_retention() {
+        let pool = pool().await;
+        let workspace_id = linked_file(&pool).await;
+        Workspace::set_archived(&pool, workspace_id, true)
+            .await
+            .unwrap();
+
+        let recent = CliNativeFile::prune_unreachable(&pool, 14, 25)
+            .await
+            .unwrap();
+        assert!(recent.is_empty(), "the window starts at archive time");
+
+        sqlx::query("UPDATE workspaces SET archived_at = ? WHERE id = ?")
+            .bind(SENTINEL)
+            .bind(workspace_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let pruned = CliNativeFile::prune_unreachable(&pool, 14, 25)
+            .await
+            .unwrap();
+
+        assert_eq!(pruned.files, 1);
         assert_eq!(remaining_records(&pool).await, 0);
     }
 
