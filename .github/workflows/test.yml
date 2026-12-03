@@ -52,6 +52,7 @@ jobs:
               - 'scripts/check-legacy-frontend-paths.sh'
               - 'scripts/legacy-frontend-paths-allowlist.txt'
               - 'scripts/test-input-file-links-browser.mjs'
+              - 'scripts/test-terminal-file-links-browser.mjs'
               - 'crates/server/src/routes/workspaces/input-rich-content.js'
               - 'crates/server/src/routes/workspaces/inputs.rs'
               - 'pnpm-lock.yaml'
@@ -181,8 +182,13 @@ jobs:
       - name: Test workspace sidebar widths
         run: pnpm exec vitest run packages/web-core/src/pages/workspaces/workspaceSidebarWidths.test.ts --no-file-parallelism --maxWorkers 1
 
-      - name: Test the workspace file viewer
-        run: pnpm exec vitest run packages/web-core/src/pages/workspaces/filePreview.test.ts packages/web-core/src/integrations/vscode/bridge.test.ts --no-file-parallelism --maxWorkers 1
+      - name: Test workspace file previews and terminal file links
+        run: >-
+          pnpm exec vitest run
+          packages/web-core/src/pages/workspaces/filePreview.test.ts
+          packages/web-core/src/shared/lib/terminalFileLinks.test.ts
+          packages/web-core/src/integrations/vscode/bridge.test.ts
+          --no-file-parallelism --maxWorkers 1
 
       - name: Test unread marking and the composer model label
         run: pnpm exec vitest run packages/web-core/src/shared/lib/workspaceSeen.test.ts packages/web-core/src/shared/hooks/useMarkWorkspaceSeen.test.ts packages/web-core/src/shared/components/ModelSelectorContainer.test.tsx packages/web-core/src/shared/lib/executor.test.ts --no-file-parallelism --maxWorkers 1
@@ -207,6 +213,12 @@ jobs:
           node "$tools/node_modules/playwright/cli.js" install --with-deps --only-shell chromium webkit
           pnpm --dir packages/local-web exec node test-fixtures/input-file-links/build.mjs
           node scripts/test-input-file-links-browser.mjs
+
+      - name: Test reopening a wrapped terminal file link in Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/input-file-link-playwright/browsers
+          INPUT_FILE_LINK_PLAYWRIGHT: ${{ runner.temp }}/input-file-link-playwright/node_modules/playwright/index.mjs
+        run: node scripts/test-terminal-file-links-browser.mjs
 
       - name: Run frontend checks
         env:
