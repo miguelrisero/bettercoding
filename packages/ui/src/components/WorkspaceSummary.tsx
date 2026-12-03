@@ -94,6 +94,7 @@ export function WorkspaceSummary({
   onOpenWorkspaceActions,
 }: WorkspaceSummaryProps) {
   const { t } = useTranslation('common');
+  const needsAttention = statusTag?.tone === 'attention';
   const isFailed =
     latestProcessStatus === 'failed' || latestProcessStatus === 'killed';
 
@@ -107,7 +108,10 @@ export function WorkspaceSummary({
     <div
       className={cn(
         'group relative rounded-sm transition-colors duration-100 overflow-hidden',
-        isActive ? 'is-active bg-brand/10 dark:bg-brand/20' : '',
+        isActive && 'is-active bg-brand/10 dark:bg-panel',
+        needsAttention &&
+          'dark:ring-1 dark:ring-inset dark:ring-on-attention/35',
+        needsAttention && !isActive && 'dark:bg-secondary',
         className
       )}
     >
@@ -115,7 +119,7 @@ export function WorkspaceSummary({
       <div
         className={cn(
           'absolute left-0 top-0 bottom-0 w-1 rounded-r-sm transition-colors duration-100',
-          isActive ? 'bg-brand' : 'bg-transparent'
+          isActive ? 'bg-brand dark:bg-normal' : 'bg-transparent'
         )}
       />
       <button
@@ -125,14 +129,14 @@ export function WorkspaceSummary({
         aria-current={isActive ? 'location' : undefined}
         title={actionLabel}
         className={cn(
-          'flex w-full cursor-pointer flex-col text-left px-base py-half transition-colors duration-150',
+          'flex w-full cursor-pointer flex-col text-left px-base py-half transition-colors duration-150 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand',
           isActive
             ? 'text-high font-medium'
-            : statusTag?.tone === 'attention'
+            : needsAttention
               ? 'text-normal'
               : mutedSummary
-                ? 'text-low opacity-50 hover:opacity-80'
-                : 'text-low sm:opacity-60 sm:hover:opacity-100 sm:hover:text-normal'
+                ? 'text-low'
+                : 'text-low sm:hover:text-normal'
         )}
       >
         {summary ? (
@@ -252,14 +256,14 @@ export function WorkspaceSummary({
 
       {/* Right-side hover action - more options only */}
       {workspaceId && onOpenWorkspaceActions && (
-        <div className="absolute right-0 top-0 bottom-0 flex items-center sm:opacity-0 sm:group-hover:opacity-100">
+        <div className="absolute right-0 top-0 bottom-0 flex items-center sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
           {/* Gradient fade from transparent to the row surface (dropped on active rows, which are brand-tinted) */}
           <div className="h-full w-6 pointer-events-none bg-gradient-to-r from-transparent to-secondary group-[.is-active]:bg-none" />
           {/* Single action button */}
           <div
             className={cn(
               'flex items-center pr-base h-full',
-              isActive ? 'bg-brand/10 dark:bg-brand/20' : 'bg-secondary'
+              isActive ? 'bg-brand/10 dark:bg-panel' : 'bg-secondary'
             )}
           >
             <button
