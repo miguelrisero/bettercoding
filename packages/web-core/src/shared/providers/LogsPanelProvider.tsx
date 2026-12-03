@@ -15,6 +15,7 @@ import { useWorkspaceContext } from '@/shared/hooks/useWorkspaceContext';
 import {
   LogsPanelActionsContext,
   LogsPanelContext,
+  TerminalExpandedContext,
 } from '@/shared/hooks/useLogsPanel';
 
 interface LogsPanelProviderProps {
@@ -155,9 +156,11 @@ export function LogsPanelProvider({ children }: LogsPanelProviderProps) {
 
   return (
     <LogsPanelActionsContext.Provider value={actionsValue}>
-      <LogsPanelContext.Provider value={value}>
-        {children}
-      </LogsPanelContext.Provider>
+      <TerminalExpandedContext.Provider value={isTerminalExpanded}>
+        <LogsPanelContext.Provider value={value}>
+          {children}
+        </LogsPanelContext.Provider>
+      </TerminalExpandedContext.Provider>
     </LogsPanelActionsContext.Provider>
   );
 }

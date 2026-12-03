@@ -371,7 +371,6 @@ type State = {
   layoutMode: LayoutMode;
   isLeftSidebarVisible: boolean;
   isRightSidebarVisible: boolean;
-  isTerminalVisible: boolean;
   previewRefreshKey: number;
   // Note: Kanban issue panel state (selectedKanbanIssueId, createMode, etc.)
   // is derived from URL via app navigation route state
@@ -426,8 +425,6 @@ type State = {
   toggleLeftSidebar: () => void;
   toggleLeftMainPanel: (workspaceId?: string) => void;
   toggleRightSidebar: () => void;
-  toggleTerminal: () => void;
-  setTerminalVisible: (value: boolean) => void;
   // Note: Kanban panel actions (openKanbanIssuePanel, closeKanbanIssuePanel, etc.)
   // are handled by app navigation
   toggleRightMainPanelMode: (
@@ -524,7 +521,6 @@ export const useUiPreferencesStore = create<State>()((set, get) => ({
   layoutMode: 'workspaces' as LayoutMode,
   isLeftSidebarVisible: true,
   isRightSidebarVisible: true,
-  isTerminalVisible: true,
   previewRefreshKey: 0,
 
   // Workspace-specific panel state
@@ -610,11 +606,6 @@ export const useUiPreferencesStore = create<State>()((set, get) => ({
 
   toggleRightSidebar: () =>
     set((s) => ({ isRightSidebarVisible: !s.isRightSidebarVisible })),
-
-  toggleTerminal: () =>
-    set((s) => ({ isTerminalVisible: !s.isTerminalVisible })),
-
-  setTerminalVisible: (value) => set({ isTerminalVisible: value }),
 
   toggleRightMainPanelMode: (mode, workspaceId) => {
     if (!workspaceId) return;
@@ -1050,7 +1041,6 @@ export function useWorkspacePanelState(workspaceId: string | undefined) {
   const isRightSidebarVisible = useUiPreferencesStore(
     (s) => s.isRightSidebarVisible
   );
-  const isTerminalVisible = useUiPreferencesStore((s) => s.isTerminalVisible);
 
   // Actions from store
   const toggleRightMainPanelMode = useUiPreferencesStore(
@@ -1102,10 +1092,9 @@ export function useWorkspacePanelState(workspaceId: string | undefined) {
     // existed; CLI is the default main pane.
     mainPaneMode: wsState.mainPaneMode ?? 'cli',
 
-    // Global state (sidebars and terminal)
+    // Global sidebar state
     isLeftSidebarVisible,
     isRightSidebarVisible,
-    isTerminalVisible,
 
     // Workspace-specific actions
     toggleRightMainPanelMode: toggleRightMainPanelModeForWorkspace,

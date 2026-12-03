@@ -472,7 +472,7 @@ export function WorkspacesLayout() {
               )}
             </div>
 
-            {/* Git tab */}
+            {/* Panels tab (the mobile navigation key is `git`). */}
             <div
               className={cn(
                 'flex-1 min-h-0 overflow-hidden',

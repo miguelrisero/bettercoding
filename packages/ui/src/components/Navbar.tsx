@@ -6,7 +6,7 @@ import {
   GitDiff as GitDiffIcon,
   Terminal as TerminalIcon,
   Desktop as DesktopIcon,
-  GitFork as GitForkIcon,
+  SidebarSimple as SidebarSimpleIcon,
   FolderSimple as FolderIcon,
   List as ListIcon,
   Gear as GearIcon,
@@ -110,7 +110,7 @@ export const MOBILE_TABS: { id: MobileTabId; icon: Icon; label: string }[] = [
   { id: 'changes', icon: GitDiffIcon, label: 'Diff' },
   { id: 'logs', icon: TerminalIcon, label: 'Logs' },
   { id: 'preview', icon: DesktopIcon, label: 'Preview' },
-  { id: 'git', icon: GitForkIcon, label: 'Git' },
+  { id: 'git', icon: SidebarSimpleIcon, label: 'Panels' },
   { id: 'files', icon: FolderIcon, label: 'Files' },
   { id: 'inputs', icon: ChatsTeardropIcon, label: 'Inputs' },
 ];

@@ -1,5 +1,10 @@
-import { memo, useMemo } from 'react';
+import { memo, useEffect, useId, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  ArrowsOutSimpleIcon,
+} from '@phosphor-icons/react';
 import { FileTreeContainer } from './FileTreeContainer';
 import { ProcessListContainer } from './ProcessListContainer';
 import { PreviewControlsContainer } from './PreviewControlsContainer';
@@ -11,29 +16,45 @@ import { WorkspaceInputsContainer } from './WorkspaceInputsContainer';
 import { WorkspaceReportsContainer } from './WorkspaceReportsContainer';
 import { useHostId } from '@/shared/providers/HostIdProvider';
 import { useDiffs } from '@/shared/stores/useWorkspaceDiffStore';
-import { ArrowsOutSimpleIcon } from '@phosphor-icons/react';
-import { useLogsPanel } from '@/shared/hooks/useLogsPanel';
+import {
+  useLogsPanelActions,
+  useTerminalExpanded,
+} from '@/shared/hooks/useLogsPanel';
+import { useAuth } from '@/shared/hooks/auth/useAuth';
+import { useAppRuntime } from '@/shared/hooks/useAppRuntime';
+import { useUserSystem } from '@/shared/hooks/useUserSystem';
 import type { RepoWithTargetBranch, Workspace } from 'shared/types';
 import {
   PERSIST_KEYS,
-  PersistKey,
+  type PersistKey,
   RIGHT_MAIN_PANEL_MODES,
   type RightMainPanelMode,
-  usePersistedExpanded,
   useUiPreferencesStore,
 } from '@/shared/stores/useUiPreferencesStore';
 import {
   CollapsibleSectionHeader,
   type SectionAction,
 } from '@bettercoding/ui/components/CollapsibleSectionHeader';
+import {
+  DEFAULT_SIDEBAR_PANELS,
+  moveSidebarPanel,
+  readSidebarPanels,
+  saveSidebarPanels,
+  setSidebarPanelVisibility,
+  sidebarPanelPreferenceKey,
+  subscribeSidebarPanels,
+  type SidebarPanel,
+  type SidebarPanelId,
+} from './workspaceSidebarPanels';
 
-type SectionDef = {
+type Section = {
   title: string;
   persistKey: PersistKey;
-  visible: boolean;
   expanded: boolean;
-  content: React.ReactNode;
-  actions: SectionAction[];
+  expansionFallbackKey?: PersistKey;
+  content: ReactNode;
+  unavailableReason?: string;
+  actions?: SectionAction[];
 };
 
 export interface RightSidebarProps {
@@ -42,236 +63,336 @@ export interface RightSidebarProps {
   repos: RepoWithTargetBranch[];
 }
 
-export const RightSidebar = memo(function RightSidebar({
-  rightMainPanelMode,
-  selectedWorkspace,
-  repos,
-}: RightSidebarProps) {
-  const { t } = useTranslation(['tasks', 'common']);
-  const diffs = useDiffs();
-  // The Files panel is local-only: hide it whenever a remote host is selected.
-  const hostId = useHostId();
-  const isTerminalVisible = useUiPreferencesStore((s) => s.isTerminalVisible);
-  const { expandTerminal, isTerminalExpanded } = useLogsPanel();
-
-  const [changesExpanded] = usePersistedExpanded(
-    PERSIST_KEYS.changesSection,
-    true
-  );
-  const [processesExpanded] = usePersistedExpanded(
-    PERSIST_KEYS.processesSection,
-    true
-  );
-  const [devServerExpanded] = usePersistedExpanded(
-    PERSIST_KEYS.devServerSection,
-    true
-  );
-  const [gitExpanded] = usePersistedExpanded(
-    PERSIST_KEYS.gitPanelRepositories,
-    true
-  );
-  const [terminalExpanded] = usePersistedExpanded(
-    PERSIST_KEYS.terminalSection,
-    false
-  );
-  const [notesExpanded] = usePersistedExpanded(
-    PERSIST_KEYS.notesSection,
-    false
-  );
-  const [reportsExpanded] = usePersistedExpanded(
-    PERSIST_KEYS.reportsSection,
-    true
-  );
-  const [inputsExpanded] = usePersistedExpanded(
-    PERSIST_KEYS.inputsSection,
-    true
-  );
-  const [filesExpanded] = usePersistedExpanded(
-    PERSIST_KEYS.filesSection,
-    false
-  );
-
-  const hasUpperContent =
-    rightMainPanelMode === RIGHT_MAIN_PANEL_MODES.CHANGES ||
-    rightMainPanelMode === RIGHT_MAIN_PANEL_MODES.LOGS ||
-    rightMainPanelMode === RIGHT_MAIN_PANEL_MODES.PREVIEW;
-
-  const upperExpanded = (() => {
-    if (rightMainPanelMode === RIGHT_MAIN_PANEL_MODES.CHANGES)
-      return changesExpanded;
-    if (rightMainPanelMode === RIGHT_MAIN_PANEL_MODES.LOGS)
-      return processesExpanded;
-    if (rightMainPanelMode === RIGHT_MAIN_PANEL_MODES.PREVIEW)
-      return devServerExpanded;
-    return false;
-  })();
-
-  const sections: SectionDef[] = useMemo(() => {
-    const result: SectionDef[] = [
-      {
-        title: 'Git',
-        persistKey: PERSIST_KEYS.gitPanelRepositories,
-        visible: true,
-        expanded: gitExpanded,
-        content: (
-          <GitPanelContainer
-            selectedWorkspace={selectedWorkspace}
-            repos={repos}
-          />
-        ),
-        actions: [],
-      },
-      {
-        title: t('common:sections.notes'),
-        persistKey: PERSIST_KEYS.notesSection,
-        visible: true,
-        expanded: notesExpanded,
-        content: <WorkspaceNotesContainer />,
-        actions: [],
-      },
-      {
-        title: 'Terminal',
-        persistKey: PERSIST_KEYS.terminalSection,
-        visible: isTerminalVisible && !isTerminalExpanded,
-        expanded: terminalExpanded,
-        content: <TerminalPanelContainer />,
-        actions: [{ icon: ArrowsOutSimpleIcon, onClick: expandTerminal }],
-      },
-      {
-        title: 'Reports',
-        persistKey: PERSIST_KEYS.reportsSection,
-        visible: !!selectedWorkspace,
-        expanded: reportsExpanded,
-        content: selectedWorkspace ? (
-          <WorkspaceReportsContainer
-            key={`${hostId ?? 'local'}:${selectedWorkspace.id}`}
-            workspaceId={selectedWorkspace.id}
-          />
-        ) : null,
-        actions: [],
-      },
-      {
-        title: 'Inputs',
-        persistKey: PERSIST_KEYS.inputsSection,
-        visible: !!selectedWorkspace,
-        expanded: inputsExpanded,
-        content: selectedWorkspace ? (
-          <WorkspaceInputsContainer
-            key={selectedWorkspace.id}
-            workspaceId={selectedWorkspace.id}
-          />
-        ) : null,
-        actions: [],
-      },
-      {
-        title: 'Files',
-        persistKey: PERSIST_KEYS.filesSection,
-        // Local-only feature: only show for a selected workspace when no
-        // remote host is selected (host-scoped browsing is not supported).
-        visible: !!selectedWorkspace && !hostId,
-        expanded: filesExpanded,
-        content: selectedWorkspace ? (
-          <WorkspaceFilesContainer workspaceId={selectedWorkspace.id} />
-        ) : null,
-        actions: [],
-      },
-    ];
-
-    switch (rightMainPanelMode) {
-      case RIGHT_MAIN_PANEL_MODES.CHANGES:
-        if (selectedWorkspace) {
-          result.unshift({
-            title: 'Changes',
-            persistKey: PERSIST_KEYS.changesSection,
-            visible: hasUpperContent,
-            expanded: upperExpanded,
-            content: (
-              <FileTreeContainer
-                key={selectedWorkspace.id}
-                workspaceId={selectedWorkspace.id}
-                diffs={diffs}
-                className=""
-              />
-            ),
-            actions: [],
-          });
-        }
-        break;
-      case RIGHT_MAIN_PANEL_MODES.LOGS:
-        result.unshift({
-          title: 'Logs',
-          persistKey: PERSIST_KEYS.rightPanelprocesses,
-          visible: hasUpperContent,
-          expanded: upperExpanded,
-          content: <ProcessListContainer />,
-          actions: [],
-        });
-        break;
-      case RIGHT_MAIN_PANEL_MODES.PREVIEW:
-        if (selectedWorkspace) {
-          result.unshift({
-            title: 'Preview',
-            persistKey: PERSIST_KEYS.rightPanelPreview,
-            visible: hasUpperContent,
-            expanded: upperExpanded,
-            content: (
-              <PreviewControlsContainer
-                workspaceId={selectedWorkspace.id}
-                className=""
-              />
-            ),
-            actions: [],
-          });
-        }
-        break;
-      case null:
-        break;
-    }
-
-    return result;
-  }, [
-    rightMainPanelMode,
-    selectedWorkspace,
-    repos,
-    diffs,
-    gitExpanded,
-    terminalExpanded,
-    notesExpanded,
-    filesExpanded,
-    inputsExpanded,
-    reportsExpanded,
-    hostId,
-    isTerminalVisible,
-    isTerminalExpanded,
-    hasUpperContent,
-    upperExpanded,
-    expandTerminal,
-    t,
-  ]);
-
+export const RightSidebar = memo(function RightSidebar(
+  props: RightSidebarProps
+) {
+  const runtime = useAppRuntime();
+  const auth = useAuth();
+  const { machineId, loading: userSystemLoading } = useUserSystem();
+  const preferenceKey = sidebarPanelPreferenceKey(runtime, auth, machineId);
+  // Local auth has no login status when the user-system request fails.
+  const identityLoading =
+    !auth.isLoaded && (runtime === 'remote' || userSystemLoading);
   return (
     <div className="h-full border-l bg-secondary overflow-y-auto">
-      <div className="divide-y border-b">
-        {sections
-          .filter((section) => section.visible)
-          .map((section) => (
-            <div
-              key={section.persistKey}
-              className="max-h-[max(50vh,400px)] flex flex-col overflow-hidden"
-            >
-              <CollapsibleSectionHeader
-                title={section.title}
-                persistKey={section.persistKey}
-                defaultExpanded={section.expanded}
-                actions={section.actions}
-              >
-                <div className="flex flex-1 border-t min-h-[200px] w-full overflow-auto">
-                  {section.content}
-                </div>
-              </CollapsibleSectionHeader>
-            </div>
-          ))}
-      </div>
+      <TaskSection
+        mode={props.rightMainPanelMode}
+        workspaceId={props.selectedWorkspace?.id}
+      />
+      <Sidebar
+        key={preferenceKey}
+        preferenceKey={preferenceKey}
+        identityLoading={identityLoading}
+        {...props}
+      />
     </div>
   );
 });
+
+function Sidebar({
+  selectedWorkspace,
+  repos,
+  preferenceKey,
+  identityLoading,
+}: RightSidebarProps & {
+  preferenceKey: string | null;
+  identityLoading: boolean;
+}) {
+  const { t } = useTranslation('common');
+  const hostId = useHostId();
+  const { expandTerminal } = useLogsPanelActions();
+  const isTerminalExpanded = useTerminalExpanded();
+  const [panels, setPanels] = useState(() => readSidebarPanels(preferenceKey));
+  const [saveFailed, setSaveFailed] = useState(false);
+  const editorReasonId = useId();
+  const editorReason = identityLoading
+    ? 'Loading your panel preferences.'
+    : !preferenceKey
+      ? 'Panel preferences need an active profile.'
+      : null;
+
+  useEffect(() => {
+    if (!preferenceKey) return;
+    return subscribeSidebarPanels(preferenceKey, (next) => {
+      setPanels(next);
+      setSaveFailed(false);
+    });
+  }, [preferenceKey]);
+
+  function updatePanels(next: SidebarPanel[] | null) {
+    if (!preferenceKey) return;
+    setPanels(next ?? DEFAULT_SIDEBAR_PANELS);
+    setSaveFailed(!saveSidebarPanels(preferenceKey, next));
+  }
+
+  const sections: Record<SidebarPanelId, Section> = {
+    notes: {
+      title: t('sections.notes'),
+      persistKey: PERSIST_KEYS.notesSection,
+      expanded: false,
+      content: <WorkspaceNotesContainer />,
+    },
+    inputs: {
+      title: 'Inputs',
+      persistKey: PERSIST_KEYS.inputsSection,
+      expanded: true,
+      unavailableReason: selectedWorkspace
+        ? undefined
+        : 'Select a workspace to show Inputs.',
+      content: selectedWorkspace ? (
+        <WorkspaceInputsContainer
+          key={selectedWorkspace.id}
+          workspaceId={selectedWorkspace.id}
+        />
+      ) : null,
+    },
+    files: {
+      title: 'Files',
+      persistKey: PERSIST_KEYS.filesSection,
+      expanded: false,
+      unavailableReason: hostId
+        ? 'Files are available on the local host only.'
+        : selectedWorkspace
+          ? undefined
+          : 'Select a workspace to show Files.',
+      content:
+        selectedWorkspace && !hostId ? (
+          <WorkspaceFilesContainer workspaceId={selectedWorkspace.id} />
+        ) : null,
+    },
+    reports: {
+      title: 'Reports',
+      persistKey: PERSIST_KEYS.reportsSection,
+      expanded: true,
+      unavailableReason: selectedWorkspace
+        ? undefined
+        : 'Select a workspace to show Reports.',
+      content: selectedWorkspace ? (
+        <WorkspaceReportsContainer
+          key={`${hostId ?? 'local'}:${selectedWorkspace.id}`}
+          workspaceId={selectedWorkspace.id}
+        />
+      ) : null,
+    },
+    git: {
+      title: 'Git',
+      persistKey: PERSIST_KEYS.gitPanelRepositories,
+      expanded: true,
+      content: (
+        <GitPanelContainer
+          selectedWorkspace={selectedWorkspace}
+          repos={repos}
+        />
+      ),
+    },
+    terminal: {
+      title: 'Terminal',
+      persistKey: PERSIST_KEYS.terminalSection,
+      expanded: false,
+      unavailableReason: isTerminalExpanded
+        ? 'Terminal is open in Logs.'
+        : undefined,
+      content: isTerminalExpanded ? null : <TerminalPanelContainer />,
+      actions: [
+        {
+          icon: ArrowsOutSimpleIcon,
+          onClick: expandTerminal,
+          ariaLabel: 'Expand terminal',
+        },
+      ],
+    },
+  };
+
+  const visibleSections = identityLoading
+    ? []
+    : panels.flatMap(({ id, visible }) =>
+        visible && !sections[id].unavailableReason ? [sections[id]] : []
+      );
+
+  return (
+    <>
+      <details className="border-b">
+        <summary className="cursor-pointer px-base py-2 text-low hover:text-normal focus-visible:outline focus-visible:outline-1 focus-visible:-outline-offset-2 focus-visible:outline-brand">
+          Customize panels
+        </summary>
+        {editorReason && (
+          <p id={editorReasonId} className="px-base pb-half text-low">
+            {editorReason}
+          </p>
+        )}
+        <fieldset
+          className="px-base pb-base"
+          disabled={!preferenceKey}
+          aria-describedby={editorReason ? editorReasonId : undefined}
+        >
+          <legend className="sr-only">
+            Sidebar panel visibility and order
+          </legend>
+          <ol className="divide-y">
+            {panels.map(({ id, visible }, index) => {
+              const { title, unavailableReason } = sections[id];
+              const reasonId = `${editorReasonId}-${id}`;
+              return (
+                <li
+                  key={id}
+                  className="flex flex-wrap items-center justify-between gap-x-half"
+                >
+                  <label className="flex min-h-9 flex-1 items-center gap-half">
+                    <input
+                      className="accent-brand"
+                      type="checkbox"
+                      checked={visible}
+                      aria-describedby={
+                        unavailableReason ? reasonId : undefined
+                      }
+                      onChange={(event) =>
+                        updatePanels(
+                          setSidebarPanelVisibility(
+                            panels,
+                            id,
+                            event.target.checked
+                          )
+                        )
+                      }
+                    />
+                    {title}
+                  </label>
+                  {(
+                    [
+                      [-1, 'up', ArrowUpIcon],
+                      [1, 'down', ArrowDownIcon],
+                    ] as const
+                  ).map(([offset, direction, Icon]) => {
+                    const destination = index + offset;
+                    const atBoundary =
+                      destination < 0 || destination >= panels.length;
+                    return (
+                      <button
+                        key={direction}
+                        type="button"
+                        aria-label={`Move ${title} ${direction}`}
+                        aria-disabled={atBoundary}
+                        className="flex size-9 items-center justify-center rounded text-low hover:text-normal aria-disabled:opacity-40 focus-visible:outline focus-visible:outline-1 focus-visible:outline-brand"
+                        onClick={(event) => {
+                          const next = moveSidebarPanel(panels, index, offset);
+                          if (next === panels) return;
+                          const button = event.currentTarget;
+                          updatePanels(next);
+                          requestAnimationFrame(() => button.focus());
+                        }}
+                      >
+                        <Icon className="size-icon-sm" aria-hidden="true" />
+                      </button>
+                    );
+                  })}
+                  {unavailableReason && (
+                    <p id={reasonId} className="w-full pb-half text-low">
+                      {unavailableReason}
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+          <button
+            type="button"
+            className="min-h-9 text-low underline hover:text-normal focus-visible:outline focus-visible:outline-1 focus-visible:outline-brand"
+            onClick={() => updatePanels(null)}
+          >
+            Restore defaults
+          </button>
+          <p role="status" className={saveFailed ? 'text-low' : 'sr-only'}>
+            {saveFailed
+              ? 'Browser storage is unavailable. These panel preferences apply to this tab only.'
+              : `Panel order: ${panels.map(({ id }) => sections[id].title).join(', ')}`}
+          </p>
+        </fieldset>
+      </details>
+      <div className="divide-y border-b">
+        {visibleSections.map((section) => (
+          <SidebarSection key={section.persistKey} {...section} />
+        ))}
+      </div>
+    </>
+  );
+}
+
+const TaskSection = memo(function TaskSection({
+  mode,
+  workspaceId,
+}: {
+  mode: RightMainPanelMode | null;
+  workspaceId?: string;
+}) {
+  let section: Section;
+  if (mode === RIGHT_MAIN_PANEL_MODES.LOGS) {
+    section = {
+      title: 'Logs',
+      persistKey: PERSIST_KEYS.rightPanelprocesses,
+      expansionFallbackKey: PERSIST_KEYS.processesSection,
+      expanded: true,
+      content: <ProcessListContainer />,
+    };
+  } else if (mode === RIGHT_MAIN_PANEL_MODES.CHANGES && workspaceId) {
+    section = {
+      title: 'Changes',
+      persistKey: PERSIST_KEYS.changesSection,
+      expanded: true,
+      content: <SidebarChanges key={workspaceId} workspaceId={workspaceId} />,
+    };
+  } else if (mode === RIGHT_MAIN_PANEL_MODES.PREVIEW && workspaceId) {
+    section = {
+      title: 'Preview',
+      persistKey: PERSIST_KEYS.rightPanelPreview,
+      expansionFallbackKey: PERSIST_KEYS.devServerSection,
+      expanded: true,
+      content: (
+        <PreviewControlsContainer workspaceId={workspaceId} className="" />
+      ),
+    };
+  } else {
+    return null;
+  }
+  return (
+    <div className="border-b">
+      <SidebarSection {...section} />
+    </div>
+  );
+});
+
+function SidebarChanges({ workspaceId }: { workspaceId: string }) {
+  const diffs = useDiffs();
+  return (
+    <FileTreeContainer workspaceId={workspaceId} diffs={diffs} className="" />
+  );
+}
+
+function SidebarSection({
+  title,
+  persistKey,
+  expansionFallbackKey = persistKey,
+  expanded,
+  content,
+  actions,
+}: Section) {
+  const defaultExpanded = useUiPreferencesStore(
+    (state) =>
+      state.expanded[persistKey] ??
+      state.expanded[expansionFallbackKey] ??
+      expanded
+  );
+  return (
+    <div className="max-h-[max(50vh,400px)] flex flex-col overflow-hidden">
+      <CollapsibleSectionHeader
+        title={title}
+        persistKey={persistKey}
+        defaultExpanded={defaultExpanded}
+        actions={actions}
+      >
+        <div className="flex flex-1 border-t min-h-[200px] w-full overflow-auto">
+          {content}
+        </div>
+      </CollapsibleSectionHeader>
+    </div>
+  );
+}

@@ -67,6 +67,15 @@ export const LogsPanelActionsContext =
     defaultActionsValue
   );
 
+export const TerminalExpandedContext = createHmrContext(
+  'TerminalExpandedContext',
+  false
+);
+
+export function useTerminalExpanded(): boolean {
+  return useContext(TerminalExpandedContext);
+}
+
 export function useLogsPanel(): LogsPanelContextValue {
   return useContext(LogsPanelContext);
 }
