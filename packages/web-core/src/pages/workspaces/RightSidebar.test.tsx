@@ -59,13 +59,14 @@ const account = (userId: string): AuthContextValue => ({
   userId,
 });
 const machineId = 'synthetic-profile';
-const system = { machineId } as UserSystemContextType;
+const system = { machineId, loading: true } as UserSystemContextType;
 
 type SidebarProps = ComponentProps<typeof RightSidebar>;
 
 function renderSidebar(
   auth = local as AuthContextValue,
-  props: Partial<SidebarProps> = {}
+  props: Partial<SidebarProps> = {},
+  userSystem = system
 ) {
   return renderToStaticMarkup(
     createElement(AppRuntimeProvider, {
@@ -75,7 +76,7 @@ function renderSidebar(
         { value: auth },
         createElement(
           UserSystemContext.Provider,
-          { value: system },
+          { value: userSystem },
           createElement(RightSidebar, {
             rightMainPanelMode: null,
             selectedWorkspace: {
@@ -168,6 +169,24 @@ it('explains when a resolved identity has no preference profile', () => {
   expect(headings(html)).toEqual(['Notes', 'Inputs', 'Files']);
   expect(html).toContain('Panel preferences need an active profile.');
   expect(html).toMatch(/<fieldset\b[^>]*\bdisabled=""/);
+});
+
+it('shows defaults without a storage profile after local identity fails to load', () => {
+  const getItem = vi.fn(() => JSON.stringify([{ id: 'git', visible: true }]));
+  vi.stubGlobal('localStorage', { getItem });
+  try {
+    const html = renderSidebar(
+      { isLoaded: false, isSignedIn: false, userId: null },
+      {},
+      { ...system, machineId: null, loginStatus: null, loading: false }
+    );
+    expect(headings(html)).toEqual(['Notes', 'Inputs', 'Files']);
+    expect(html).toContain('Panel preferences need an active profile.');
+    expect(html).toMatch(/<fieldset\b[^>]*\bdisabled=""/);
+    expect(getItem).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 it('keeps task sections above the available configurable panels', () => {

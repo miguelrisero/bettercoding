@@ -68,8 +68,11 @@ export const RightSidebar = memo(function RightSidebar(
 ) {
   const runtime = useAppRuntime();
   const auth = useAuth();
-  const { machineId } = useUserSystem();
+  const { machineId, loading: userSystemLoading } = useUserSystem();
   const preferenceKey = sidebarPanelPreferenceKey(runtime, auth, machineId);
+  // Local auth has no login status when the user-system request fails.
+  const identityLoading =
+    !auth.isLoaded && (runtime === 'remote' || userSystemLoading);
   return (
     <div className="h-full border-l bg-secondary overflow-y-auto">
       <TaskSection
@@ -79,7 +82,7 @@ export const RightSidebar = memo(function RightSidebar(
       <Sidebar
         key={preferenceKey}
         preferenceKey={preferenceKey}
-        identityLoading={!auth.isLoaded}
+        identityLoading={identityLoading}
         {...props}
       />
     </div>
@@ -321,39 +324,40 @@ const TaskSection = memo(function TaskSection({
   mode: RightMainPanelMode | null;
   workspaceId?: string;
 }) {
-  if (mode === RIGHT_MAIN_PANEL_MODES.LOGS)
-    return (
-      <SidebarSection
-        title="Logs"
-        persistKey={PERSIST_KEYS.rightPanelprocesses}
-        expansionFallbackKey={PERSIST_KEYS.processesSection}
-        expanded
-        content={<ProcessListContainer />}
-      />
-    );
-  if (!workspaceId) return null;
-  if (mode === RIGHT_MAIN_PANEL_MODES.CHANGES)
-    return (
-      <SidebarSection
-        title="Changes"
-        persistKey={PERSIST_KEYS.changesSection}
-        expanded
-        content={<SidebarChanges key={workspaceId} workspaceId={workspaceId} />}
-      />
-    );
-  if (mode === RIGHT_MAIN_PANEL_MODES.PREVIEW)
-    return (
-      <SidebarSection
-        title="Preview"
-        persistKey={PERSIST_KEYS.rightPanelPreview}
-        expansionFallbackKey={PERSIST_KEYS.devServerSection}
-        expanded
-        content={
-          <PreviewControlsContainer workspaceId={workspaceId} className="" />
-        }
-      />
-    );
-  return null;
+  let section: Section;
+  if (mode === RIGHT_MAIN_PANEL_MODES.LOGS) {
+    section = {
+      title: 'Logs',
+      persistKey: PERSIST_KEYS.rightPanelprocesses,
+      expansionFallbackKey: PERSIST_KEYS.processesSection,
+      expanded: true,
+      content: <ProcessListContainer />,
+    };
+  } else if (mode === RIGHT_MAIN_PANEL_MODES.CHANGES && workspaceId) {
+    section = {
+      title: 'Changes',
+      persistKey: PERSIST_KEYS.changesSection,
+      expanded: true,
+      content: <SidebarChanges key={workspaceId} workspaceId={workspaceId} />,
+    };
+  } else if (mode === RIGHT_MAIN_PANEL_MODES.PREVIEW && workspaceId) {
+    section = {
+      title: 'Preview',
+      persistKey: PERSIST_KEYS.rightPanelPreview,
+      expansionFallbackKey: PERSIST_KEYS.devServerSection,
+      expanded: true,
+      content: (
+        <PreviewControlsContainer workspaceId={workspaceId} className="" />
+      ),
+    };
+  } else {
+    return null;
+  }
+  return (
+    <div className="border-b">
+      <SidebarSection {...section} />
+    </div>
+  );
 });
 
 function SidebarChanges({ workspaceId }: { workspaceId: string }) {
