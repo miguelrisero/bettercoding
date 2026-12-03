@@ -1,6 +1,6 @@
-use api_types::SendCliTextResponse;
+use api_types::{INPUT_OWNER_URL_HEADER, SendCliTextResponse};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
@@ -68,59 +68,87 @@ fn agent(headers: &HeaderMap) -> Result<&str, RouteError> {
         .ok_or_else(|| InputError::Code("FORBIDDEN").into())
 }
 
+#[derive(Clone)]
+struct InputBrowserOrigin(Option<String>);
+
+async fn write_agent_receipt(
+    pool: &SqlitePool,
+    workspace: Uuid,
+    id: Option<&str>,
+    headers: &HeaderMap,
+    origin: InputBrowserOrigin,
+    write: InputWrite,
+) -> RouteResult<InputReceipt> {
+    let mut receipt = WorkspaceInput::write(
+        pool,
+        workspace,
+        id,
+        InputActorKind::AgentMcp,
+        agent(headers)?,
+        write,
+    )
+    .await?;
+    // Older MCP clients prefix every receipt with their API base.
+    if let Some(origin) = origin.0
+        && headers
+            .get(INPUT_OWNER_URL_HEADER)
+            .is_some_and(|value| value == "absolute")
+    {
+        receipt.owner_url.insert_str(0, &origin);
+    }
+    Ok(Json(ApiResponse::success(receipt)))
+}
+
 async fn create(
     State(pool): State<SqlitePool>,
+    Extension(origin): Extension<InputBrowserOrigin>,
     Path(workspace): Path<Uuid>,
     headers: HeaderMap,
     Json(body): Json<CreateInput>,
 ) -> RouteResult<InputReceipt> {
-    Ok(Json(ApiResponse::success(
-        WorkspaceInput::write(
-            &pool,
-            workspace,
-            None,
-            InputActorKind::AgentMcp,
-            agent(&headers)?,
-            InputWrite::Create(body),
-        )
-        .await?,
-    )))
+    write_agent_receipt(
+        &pool,
+        workspace,
+        None,
+        &headers,
+        origin,
+        InputWrite::Create(body),
+    )
+    .await
 }
 async fn publish(
     State(pool): State<SqlitePool>,
+    Extension(origin): Extension<InputBrowserOrigin>,
     Path((workspace, id)): Path<(Uuid, String)>,
     headers: HeaderMap,
     Json(body): Json<PublishInput>,
 ) -> RouteResult<InputReceipt> {
-    Ok(Json(ApiResponse::success(
-        WorkspaceInput::write(
-            &pool,
-            workspace,
-            Some(&id),
-            InputActorKind::AgentMcp,
-            agent(&headers)?,
-            InputWrite::Publish(body),
-        )
-        .await?,
-    )))
+    write_agent_receipt(
+        &pool,
+        workspace,
+        Some(&id),
+        &headers,
+        origin,
+        InputWrite::Publish(body),
+    )
+    .await
 }
 async fn agent_status(
     State(pool): State<SqlitePool>,
+    Extension(origin): Extension<InputBrowserOrigin>,
     Path((workspace, id)): Path<(Uuid, String)>,
     headers: HeaderMap,
     Json(body): Json<InputStatusWrite>,
 ) -> RouteResult<InputReceipt> {
-    Ok(Json(ApiResponse::success(
-        WorkspaceInput::write(
-            &pool,
-            workspace,
-            Some(&id),
-            InputActorKind::AgentMcp,
-            agent(&headers)?,
-            InputWrite::Status(body),
-        )
-        .await?,
-    )))
+    write_agent_receipt(
+        &pool,
+        workspace,
+        Some(&id),
+        &headers,
+        origin,
+        InputWrite::Status(body),
+    )
+    .await
 }
 async fn answer(
     State(pool): State<SqlitePool>,
@@ -449,7 +477,8 @@ async fn require_live_workspace(
 
 pub fn router(deployment: &DeploymentImpl) -> Router<DeploymentImpl> {
     let pool = deployment.db().pool.clone();
-    input_routes()
+    let allowed_origins = std::env::var("BC_ALLOWED_ORIGINS").ok();
+    input_routes(allowed_origins.as_deref())
         .layer(axum::middleware::from_fn_with_state(
             pool.clone(),
             require_live_workspace,
@@ -457,7 +486,8 @@ pub fn router(deployment: &DeploymentImpl) -> Router<DeploymentImpl> {
         .with_state(pool)
 }
 
-fn input_routes() -> Router<SqlitePool> {
+fn input_routes(allowed_origins: Option<&str>) -> Router<SqlitePool> {
+    let origin = super::file_policy::configured_browser_origin(allowed_origins);
     Router::new()
         .route("/", get(list))
         .route("/events", get(events))
@@ -479,12 +509,88 @@ fn input_routes() -> Router<SqlitePool> {
         .route("/{input_id}/undo-close", post(undo))
         .route("/{input_id}/verify", get(verify))
         .route("/{input_id}/versions/{version}/content", get(content))
+        .layer(Extension(InputBrowserOrigin(origin)))
         .layer(DefaultBodyLimit::max(MAX_HTML_BYTES + 64 * 1024))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn agent_write_receipts_use_the_configured_browser_origin() {
+        use serde_json::json;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (configured, expected_origin) in [
+            (
+                Some("*, https://inputs.example.test/path, https://inputs.example.test"),
+                "https://inputs.example.test",
+            ),
+            (None, ""),
+        ] {
+            let (app, workspace, _) = test_app_with_origins(configured).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let root = format!(
+                "http://{}/api/workspaces/{workspace}/inputs",
+                listener.local_addr().unwrap()
+            );
+            let backend = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let post = |path: String, body: serde_json::Value, absolute: bool| {
+                let request = client
+                    .post(format!("{root}{path}"))
+                    .header("x-bc-input-requester", "test-requester")
+                    .header("origin", "https://request.example.test")
+                    .header("forwarded", "host=proxy.example.test;proto=https")
+                    .header("x-forwarded-host", "proxy.example.test")
+                    .header("x-forwarded-proto", "https")
+                    .json(&body);
+                let request = if absolute {
+                    request.header("x-bc-input-owner-url", "absolute")
+                } else {
+                    request
+                };
+                async move {
+                    request
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json::<serde_json::Value>()
+                        .await
+                        .unwrap()
+                }
+            };
+            let content = json!({"title":"Decision","html":"<p>Choose</p>","contract":{"choices":[],"allow_text":true,"allow_no_answer_yet":false}});
+            let create = json!({"request_id":"create", "expected_sequence":0,"external_key":"decision","content":content});
+            let created = post("/agent".into(), create.clone(), true).await;
+            let id = created["data"]["input_id"].as_str().unwrap();
+            let relative = format!("/workspaces/{workspace}#input={id}");
+            let expected = format!("{expected_origin}{relative}");
+            assert_eq!(created["data"]["owner_url"], expected, "create");
+
+            let legacy = post("/agent".into(), create, false).await;
+            assert_eq!(legacy["data"]["owner_url"], relative, "legacy client");
+
+            let published = post(
+                format!("/{id}/agent/versions"),
+                json!({"request_id":"publish", "expected_sequence":1,"request_answer":false,"content":content}),
+                true,
+            ).await;
+            assert_eq!(published["data"]["owner_url"], expected, "publish");
+
+            let closed = post(
+                format!("/{id}/agent/status"),
+                json!({"request_id":"close", "expected_sequence":2,"status":"closed"}),
+                true,
+            )
+            .await;
+            assert_eq!(closed["data"]["owner_url"], expected, "status");
+            backend.abort();
+        }
+    }
 
     #[tokio::test]
     async fn owner_snooze_requires_presence_and_preserves_content_and_retry() {
@@ -650,6 +756,12 @@ mod tests {
     }
 
     async fn test_app() -> (axum::Router, Uuid, SqlitePool) {
+        test_app_with_origins(None).await
+    }
+
+    async fn test_app_with_origins(
+        allowed_origins: Option<&str>,
+    ) -> (axum::Router, Uuid, SqlitePool) {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -699,7 +811,7 @@ mod tests {
             axum::Router::new()
                 .nest(
                     "/api/workspaces/{workspace_id}/inputs",
-                    input_routes().layer(axum::middleware::from_fn_with_state(
+                    input_routes(allowed_origins).layer(axum::middleware::from_fn_with_state(
                         pool.clone(),
                         require_live_workspace,
                     )),
