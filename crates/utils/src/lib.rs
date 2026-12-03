@@ -23,7 +23,6 @@ pub mod shell;
 pub mod stream_lines;
 pub mod text;
 pub mod tokio;
-pub mod version;
 pub mod workspace_tmp;
 
 /// Cache for WSL2 detection result

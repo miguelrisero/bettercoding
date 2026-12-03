@@ -47,8 +47,6 @@ pub struct Config {
     pub github: GitHubConfig,
     pub analytics_enabled: bool,
     pub workspace_dir: Option<String>,
-    pub last_app_version: Option<String>,
-    pub show_release_notes: bool,
     #[serde(default)]
     pub language: UiLanguage,
     #[serde(default = "default_git_branch_prefix")]
@@ -93,8 +91,6 @@ impl Config {
             github: old_config.github,
             analytics_enabled,
             workspace_dir: old_config.workspace_dir,
-            last_app_version: old_config.last_app_version,
-            show_release_notes: old_config.show_release_notes,
             language: old_config.language,
             git_branch_prefix: old_config.git_branch_prefix,
             showcases: old_config.showcases,
@@ -150,8 +146,6 @@ impl Default for Config {
             github: GitHubConfig::default(),
             analytics_enabled: true,
             workspace_dir: None,
-            last_app_version: None,
-            show_release_notes: false,
             language: UiLanguage::default(),
             git_branch_prefix: default_git_branch_prefix(),
             showcases: ShowcaseState::default(),
@@ -192,6 +186,44 @@ mod tests {
 
         assert_eq!(config.config_version, "v8");
         assert!(!config.auto_archive_on_merge);
+    }
+
+    #[test]
+    fn legacy_release_notes_fields_do_not_survive_config_load() {
+        let v7 = serde_json::to_value(v7::Config {
+            git_branch_prefix: "keep-v7".to_string(),
+            ..v7::Config::default()
+        })
+        .unwrap();
+        let v8 = serde_json::to_value(Config {
+            git_branch_prefix: "keep-v8".to_string(),
+            remote_onboarding_acknowledged: true,
+            ..Config::default()
+        })
+        .unwrap();
+
+        for (mut value, prefix, remote_onboarding) in
+            [(v7, "keep-v7", false), (v8, "keep-v8", true)]
+        {
+            value["last_app_version"] = serde_json::json!("0.1.43");
+            value["show_release_notes"] = serde_json::json!(true);
+            value["disclaimer_acknowledged"] = serde_json::json!(true);
+            value["onboarding_acknowledged"] = serde_json::json!(true);
+            value["analytics_enabled"] = serde_json::json!(false);
+
+            let config = Config::from(value.to_string());
+
+            assert_eq!(config.config_version, "v8");
+            assert_eq!(config.git_branch_prefix, prefix);
+            assert!(config.disclaimer_acknowledged);
+            assert!(config.onboarding_acknowledged);
+            assert_eq!(config.remote_onboarding_acknowledged, remote_onboarding);
+            assert!(!config.analytics_enabled);
+
+            let saved = serde_json::to_value(config).unwrap();
+            assert_eq!(saved.get("show_release_notes"), None);
+            assert_eq!(saved.get("last_app_version"), None);
+        }
     }
 
     #[test]
