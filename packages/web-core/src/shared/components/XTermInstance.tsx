@@ -36,7 +36,7 @@ import { isTouchDevice } from '@/shared/hooks/useIsMobile';
 import { useTerminal } from '@/shared/hooks/useTerminal';
 import { useWorkspaceFileViewer } from '@/shared/hooks/useWorkspaceFileViewer';
 import {
-  createTerminalFileLinkProvider,
+  registerTerminalFileLinks,
   type TerminalFileLinkScope,
 } from '@/shared/lib/terminalFileLinks';
 
@@ -298,11 +298,7 @@ export function XTermInstance({
       terminal.loadAddon(fitAddon);
       terminal.loadAddon(webLinksAddon);
       terminal.open(container);
-      terminal.registerLinkProvider(
-        createTerminalFileLinkProvider(terminal, () =>
-          fileLinkScopes.get(terminal)
-        )
-      );
+      registerTerminalFileLinks(terminal, () => fileLinkScopes.get(terminal));
 
       // OSC 52 → system clipboard. This is how tmux-side selections (CLI
       // mode: drag in the pane, tmux copies on release with

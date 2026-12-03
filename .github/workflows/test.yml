@@ -52,6 +52,7 @@ jobs:
               - 'scripts/check-legacy-frontend-paths.sh'
               - 'scripts/legacy-frontend-paths-allowlist.txt'
               - 'scripts/test-input-file-links-browser.mjs'
+              - 'scripts/test-terminal-file-links-browser.mjs'
               - 'crates/server/src/routes/workspaces/input-rich-content.js'
               - 'crates/server/src/routes/workspaces/inputs.rs'
               - 'pnpm-lock.yaml'
@@ -212,6 +213,12 @@ jobs:
           node "$tools/node_modules/playwright/cli.js" install --with-deps --only-shell chromium webkit
           pnpm --dir packages/local-web exec node test-fixtures/input-file-links/build.mjs
           node scripts/test-input-file-links-browser.mjs
+
+      - name: Test reopening a wrapped terminal file link in Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/input-file-link-playwright/browsers
+          INPUT_FILE_LINK_PLAYWRIGHT: ${{ runner.temp }}/input-file-link-playwright/node_modules/playwright/index.mjs
+        run: node scripts/test-terminal-file-links-browser.mjs
 
       - name: Run frontend checks
         env:

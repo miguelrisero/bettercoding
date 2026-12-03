@@ -10,6 +10,31 @@ export interface TerminalFileLinkScope extends WorkspaceFileScope {
   openFile: (path: string) => void;
 }
 
+export function registerTerminalFileLinks(
+  terminal: Terminal,
+  getScope: () => TerminalFileLinkScope | undefined
+) {
+  // shortcut: xterm 5.5 retains the hover cell on leave; remove this when xterm resets it.
+  const { linkifier } =
+    (
+      terminal as unknown as {
+        _core?: {
+          linkifier?: { _lastBufferCell?: unknown; _activeLine: number };
+        };
+      }
+    )._core ?? {};
+  terminal.element
+    ?.querySelector('.xterm-screen')
+    ?.addEventListener('mouseleave', () => {
+      if (!linkifier || !('_lastBufferCell' in linkifier)) return;
+      linkifier._lastBufferCell = undefined;
+      linkifier._activeLine = -1;
+    });
+  terminal.registerLinkProvider(
+    createTerminalFileLinkProvider(terminal, getScope)
+  );
+}
+
 function relativeFilePath(text: string, root: string): string | undefined {
   // shortcut: recognize unescaped path tokens; add quoting rules if paths with spaces are needed.
   if (!/^[\p{L}\p{M}\p{N}_.@%+~/-]+$/u.test(text)) return;
