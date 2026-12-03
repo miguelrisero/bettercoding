@@ -1,6 +1,6 @@
 {
   "name": "bettercoding",
-  "version": "0.1.44",
+  "version": "0.1.45-devpod.1",
   "private": true,
   "bin": {
     "bettercoding": "npx-cli/bin/cli.js"
