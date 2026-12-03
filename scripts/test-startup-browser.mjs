@@ -19,6 +19,7 @@ const info = {
     onboarding_acknowledged: true,
     remote_onboarding_acknowledged: true,
     analytics_enabled: false,
+    showcases: { seen_features: ['workspaces-guide'] },
     show_release_notes: true, // An older server may still send this field.
   },
   machine_id: '00000000-0000-4000-8000-000000000001',
@@ -51,6 +52,23 @@ try {
     });
     context.setDefaultTimeout(5000);
     try {
+      const releaseRequests = [];
+      await context.routeWebSocket('**/*', (socket) => {
+        const { origin: socketOrigin, pathname } = new URL(socket.url());
+        if (
+          socketOrigin === 'ws://startup.test' &&
+          pathname.startsWith('/api/scratch/')
+        ) {
+          socket.send(
+            JSON.stringify({
+              JsonPatch: [{ op: 'add', path: '/scratch', value: null }],
+            })
+          );
+          socket.send(JSON.stringify({ Ready: true }));
+        } else {
+          socket.close();
+        }
+      });
       await context.route('**/*', async (route) => {
         const url = new URL(route.request().url());
         if (url.origin !== origin || route.request().method() !== 'GET') {
@@ -67,6 +85,7 @@ try {
           return route.fulfill({ json: { success: true, data: [] } });
         }
         if (url.pathname === '/api/releases') {
+          releaseRequests.push(url.pathname);
           return route.fulfill({ json: { success: true, data: [] } });
         }
         if (url.pathname === workspacePath) {
@@ -101,26 +120,28 @@ try {
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
-      const workspace = phone
-        ? page.getByRole('navigation', { name: 'App bar' })
-        : page.getByRole('button', { name: 'BetterCoding — home' });
+      const recent = page.getByRole('button', { name: 'Recent', exact: true });
       for (const step of ['load', 'reload']) {
         if (step === 'load') await page.goto(origin + workspacePath);
         else await page.reload();
-        await workspace.waitFor();
-        // The dark theme confirms that the app applied the fixture config.
+        // The theme and picker confirm that config and the draft stream are ready.
         await page.locator('html.dark').waitFor({ state: 'attached' });
-        await page.evaluate(
-          () =>
-            new Promise((resolve) => {
-              requestAnimationFrame(() => requestAnimationFrame(resolve));
-            })
-        );
+        await recent.waitFor();
         assert.equal(
           await page.evaluate(() => window.releaseNoticeSeen),
           false,
           `${mode} ${step}: release dialog opened`
         );
+        if (phone) await recent.tap();
+        else await recent.click();
+        await page
+          .getByText('No recently used repositories found', { exact: false })
+          .waitFor();
+        assert.equal(
+          await page.evaluate(() => window.releaseNoticeSeen),
+          false
+        );
+        assert.deepEqual(releaseRequests, []);
         assert.deepEqual(errors, []);
         console.log(
           `Chromium ${mode} ${step}: workspace ready without a startup notice`
