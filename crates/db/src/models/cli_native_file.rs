@@ -234,8 +234,8 @@ impl CliNativeFile {
     /// Each file is deleted in its own transaction and `file_limit` bounds the
     /// sweep: holding the single write lock is the precise problem retention
     /// exists to relieve, so a backlog is worked off across sweeps. The delete
-    /// re-checks the predicate, so a workspace restored while the sweep waits
-    /// for the lock keeps its file.
+    /// re-checks the link condition, so a workspace unarchived while the sweep
+    /// waits for the lock keeps its file.
     pub async fn prune_unreachable(
         pool: &SqlitePool,
         retention_days: u32,
