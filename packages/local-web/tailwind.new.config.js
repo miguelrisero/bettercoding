@@ -116,6 +116,8 @@ module.exports = {
         error: "hsl(var(--error))",
         success: "hsl(var(--success))",
         merged: "hsl(var(--merged))",
+        attention: "hsl(var(--attention))",
+        "on-attention": "hsl(var(--text-on-attention))",
         // Text on accent
         'on-brand': "hsl(var(--text-on-brand))",
         // shadcn-style colors (used by @apply in CSS base layer)
@@ -137,8 +139,8 @@ module.exports = {
         half: getSize('base', 0.5),
       },
       fontFamily: {
-        'ibm-plex-sans': ['"IBM Plex Sans"', '"Noto Emoji"', 'sans-serif'],
-        'ibm-plex-mono': ['"IBM Plex Mono"', 'monospace'],
+        'app-sans': ['var(--app-sans)'],
+        'app-mono': ['var(--app-mono)'],
       },
       keyframes: {
         "accordion-down": {

@@ -40,7 +40,7 @@ export function Tooltip({
                 className={cn(
                   'ml-2 inline-flex items-center gap-0.5 px-2 py-0.5',
                   'rounded-sm border border-border bg-secondary',
-                  'font-ibm-plex-mono text-xs text-high'
+                  'font-app-mono text-xs text-high'
                 )}
               >
                 {formattedShortcut}

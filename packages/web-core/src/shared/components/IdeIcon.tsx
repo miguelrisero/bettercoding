@@ -1,6 +1,7 @@
 import { Code2 } from 'lucide-react';
 import { EditorType } from 'shared/types';
 import { useTheme, getResolvedTheme } from '@/shared/hooks/useTheme';
+import { cn } from '@/shared/lib/utils';
 import { getIdeName } from '@/shared/lib/ideName';
 
 type IdeIconProps = {
@@ -46,10 +47,13 @@ export function IdeIcon({ editorType, className = 'h-4 w-4' }: IdeIconProps) {
       ideIconPath = '/ide/xcode.svg';
       break;
     case EditorType.GOOGLE_ANTIGRAVITY:
-      ideIconPath = isDark
-        ? '/ide/antigravity-dark.svg'
-        : '/ide/antigravity-light.svg';
-      break;
+      return (
+        <img
+          src="/ide/antigravity-dark.svg"
+          alt={ideName}
+          className={cn('agent-mark', className)}
+        />
+      );
   }
 
   return <img src={ideIconPath} alt={ideName} className={className} />;

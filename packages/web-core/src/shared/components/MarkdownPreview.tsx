@@ -72,7 +72,7 @@ export function MarkdownPreview({
       a: ({ children, ...props }: ComponentPropsWithoutRef<'a'>) => (
         <a
           {...props}
-          className="text-brand hover:text-brand-hover hover:underline"
+          className="text-brand hover:text-brand-hover underline underline-offset-2"
           target="_blank"
           rel="noopener noreferrer"
         >
@@ -159,7 +159,7 @@ export function MarkdownPreview({
         }
         return (
           <pre
-            className="text-xs p-base rounded-sm bg-panel overflow-auto mb-3 font-ibm-plex-mono"
+            className="text-xs p-base rounded-sm bg-panel overflow-auto mb-3 font-app-mono"
             {...props}
           >
             {children}
@@ -183,7 +183,7 @@ export function MarkdownPreview({
         // All code elements: fenced blocks get styling from the <pre> wrapper,
         // inline code gets styling via the wrapper div's CSS selector.
         return (
-          <code className={cn(codeClassName, 'font-ibm-plex-mono')} {...props}>
+          <code className={cn(codeClassName, 'font-app-mono')} {...props}>
             {children}
           </code>
         );

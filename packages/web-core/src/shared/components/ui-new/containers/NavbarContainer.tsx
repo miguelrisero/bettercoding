@@ -224,7 +224,7 @@ export function NavbarContainer({
       <button
         type="button"
         onClick={() => appNavigation.goToWorkspaces()}
-        className="font-ibm-plex-mono text-sm font-semibold tracking-tight text-high hover:opacity-80 transition-opacity cursor-pointer select-none whitespace-nowrap"
+        className="font-app-mono text-sm font-semibold tracking-tight text-high hover:opacity-80 transition-opacity cursor-pointer select-none whitespace-nowrap"
         aria-label="BetterCoding — home"
       >
         Better<span className="text-brand">Coding</span>
@@ -241,7 +241,7 @@ export function NavbarContainer({
           <button
             type="button"
             onClick={restartForUpdate ?? undefined}
-            className="px-1.5 py-0.5 rounded-sm text-[10px] font-ibm-plex-mono font-medium leading-none bg-brand text-on-brand hover:bg-brand-hover transition-colors cursor-pointer"
+            className="px-1.5 py-0.5 rounded-sm text-[10px] font-app-mono font-medium leading-none bg-brand text-on-brand hover:bg-brand-hover transition-colors cursor-pointer"
           >
             Update
           </button>
@@ -253,7 +253,7 @@ export function NavbarContainer({
     }
     return (
       <span
-        className="text-[10px] font-ibm-plex-mono text-low leading-none select-none"
+        className="text-[10px] font-app-mono text-low leading-none select-none"
         title={`v${appVersion}`}
       >
         v{appVersion}

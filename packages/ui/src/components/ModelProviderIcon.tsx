@@ -7,23 +7,18 @@ import { cn } from '../lib/cn';
 
 interface ModelProviderIconProps {
   providerId: string;
-  theme?: 'light' | 'dark';
 }
 
-export function ModelProviderIcon({
-  providerId,
-  theme = 'light',
-}: ModelProviderIconProps) {
-  const suffix = theme === 'dark' ? '-dark' : '-light';
+export function ModelProviderIcon({ providerId }: ModelProviderIconProps) {
   const id = providerId.toLowerCase();
   const className = cn('size-icon-sm', 'flex-shrink-0');
 
   if (id.includes('anthropic') || id.includes('claude')) {
     return (
       <img
-        src={`/agents/claude${suffix}.svg`}
+        src="/agents/claude-dark.svg"
         alt="Anthropic"
-        className={className}
+        className={cn(className, 'agent-mark')}
       />
     );
   }
@@ -31,9 +26,9 @@ export function ModelProviderIcon({
   if (id.includes('openai') || id.includes('gpt')) {
     return (
       <img
-        src={`/agents/codex${suffix}.svg`}
+        src="/agents/codex-dark.svg"
         alt="OpenAI"
-        className={className}
+        className={cn(className, 'agent-mark')}
       />
     );
   }

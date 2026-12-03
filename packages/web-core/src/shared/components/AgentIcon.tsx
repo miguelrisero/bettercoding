@@ -1,5 +1,5 @@
 import { BaseCodingAgent } from 'shared/types';
-import { useTheme, getResolvedTheme } from '@/shared/hooks/useTheme';
+import { cn } from '@/shared/lib/utils';
 
 type AgentIconProps = {
   agent: BaseCodingAgent | null | undefined;
@@ -23,11 +23,6 @@ export function getAgentName(
 }
 
 export function AgentIcon({ agent, className = 'h-4 w-4' }: AgentIconProps) {
-  const { theme } = useTheme();
-  const resolvedTheme = getResolvedTheme(theme);
-  const isDark = resolvedTheme === 'dark';
-  const suffix = isDark ? '-dark' : '-light';
-
   if (!agent) {
     return null;
   }
@@ -37,14 +32,20 @@ export function AgentIcon({ agent, className = 'h-4 w-4' }: AgentIconProps) {
 
   switch (agent) {
     case BaseCodingAgent.CLAUDE_CODE:
-      iconPath = `/agents/claude${suffix}.svg`;
+      iconPath = '/agents/claude-dark.svg';
       break;
     case BaseCodingAgent.CODEX:
-      iconPath = `/agents/codex${suffix}.svg`;
+      iconPath = '/agents/codex-dark.svg';
       break;
     default:
       return null;
   }
 
-  return <img src={iconPath} alt={agentName} className={className} />;
+  return (
+    <img
+      src={iconPath}
+      alt={agentName}
+      className={cn('agent-mark', className)}
+    />
+  );
 }

@@ -283,7 +283,7 @@ export function LandingPage() {
         {/* Header */}
         <header className="shrink-0 space-y-base p-double pb-base">
           <div className="flex items-center justify-between">
-            <span className="font-ibm-plex-mono text-xl font-semibold tracking-tight text-high select-none">
+            <span className="font-app-mono text-xl font-semibold tracking-tight text-high select-none">
               Better<span className="text-brand">Coding</span>
             </span>
             <div className="flex flex-wrap items-center gap-2">

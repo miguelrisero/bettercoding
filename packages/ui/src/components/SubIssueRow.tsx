@@ -131,7 +131,7 @@ export function SubIssueRow({
             ) : (
               <PriorityIcon priority={priority} />
             )}
-            <span className="font-ibm-plex-mono text-sm text-normal shrink-0">
+            <span className="font-app-mono text-sm text-normal shrink-0">
               {simpleId}
             </span>
             <StatusDot color={statusColor} />

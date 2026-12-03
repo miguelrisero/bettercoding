@@ -232,7 +232,7 @@ export function OnboardingSignInPage() {
         <div className="rounded-sm border border-border bg-secondary p-double space-y-double">
           <header className="space-y-double text-center">
             <div className="flex justify-center">
-              <span className="font-ibm-plex-mono text-xl font-semibold tracking-tight text-high select-none">
+              <span className="font-app-mono text-xl font-semibold tracking-tight text-high select-none">
                 Better<span className="text-brand">Coding</span>
               </span>
             </div>
