@@ -44,6 +44,14 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: () => 'Notes' }),
 }));
 
+const availability = vi.hoisted(() => ({ hostId: null as string | null }));
+vi.mock('@/shared/providers/HostIdProvider', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('@/shared/providers/HostIdProvider')
+  >()),
+  useHostId: () => availability.hostId,
+}));
+
 const local = { isLoaded: true, isSignedIn: false, userId: null };
 const account = (userId: string): AuthContextValue => ({
   isLoaded: true,
@@ -125,15 +133,41 @@ it('restores a saved panel order and visibility only for its profile', () => {
       'Inputs',
       'Files',
     ]);
-    expect(headings(renderSidebar({ ...userA, isLoaded: false }))).toEqual([
-      'Notes',
-      'Inputs',
-      'Files',
-    ]);
+    const loading = renderSidebar(
+      { ...userA, isLoaded: false },
+      {
+        rightMainPanelMode: RIGHT_MAIN_PANEL_MODES.LOGS,
+      }
+    );
+    expect(headings(loading)).toEqual(['Logs']);
+    expect(loading).toContain('Loading your panel preferences');
+    expect(loading).toMatch(/<fieldset\b[^>]*\bdisabled=""/);
     expect(headings(renderSidebar(userA))).toEqual(['Git', 'Files', 'Notes']);
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it('explains why Files are unavailable on a remote host', () => {
+  availability.hostId = 'synthetic-remote-host';
+  try {
+    const html = renderSidebar();
+    expect(headings(html)).toEqual(['Notes', 'Inputs']);
+    expect(html).toContain('Files are available on the local host only.');
+  } finally {
+    availability.hostId = null;
+  }
+});
+
+it('explains when a resolved identity has no preference profile', () => {
+  const html = renderSidebar({
+    isLoaded: true,
+    isSignedIn: true,
+    userId: null,
+  });
+  expect(headings(html)).toEqual(['Notes', 'Inputs', 'Files']);
+  expect(html).toContain('Panel preferences need an active profile.');
+  expect(html).toMatch(/<fieldset\b[^>]*\bdisabled=""/);
 });
 
 it('keeps task sections above the available configurable panels', () => {

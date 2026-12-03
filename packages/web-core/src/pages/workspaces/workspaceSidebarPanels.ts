@@ -53,10 +53,58 @@ export function readSidebarPanels(key: string | null): SidebarPanel[] {
   }
 }
 
-export function saveSidebarPanels(key: string, panels: SidebarPanel[]) {
+export function saveSidebarPanels(
+  key: string,
+  panels: SidebarPanel[] | null
+): boolean {
   try {
-    localStorage.setItem(key, JSON.stringify(panels));
+    if (panels === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(panels));
+    return true;
   } catch {
-    // Keep the current sidebar usable when storage is unavailable.
+    return false;
   }
+}
+
+export function subscribeSidebarPanels(
+  key: string,
+  onChange: (panels: SidebarPanel[]) => void
+) {
+  function handleStorage(event: StorageEvent) {
+    if (event.key !== key && event.key !== null) return;
+    try {
+      if (event.storageArea !== localStorage) return;
+    } catch {
+      return;
+    }
+    onChange(readSidebarPanels(key));
+  }
+  window.addEventListener('storage', handleStorage);
+  return () => window.removeEventListener('storage', handleStorage);
+}
+
+export function setSidebarPanelVisibility(
+  panels: SidebarPanel[],
+  id: SidebarPanelId,
+  visible: boolean
+): SidebarPanel[] {
+  return panels.map((panel) => (panel.id === id ? { id, visible } : panel));
+}
+
+export function moveSidebarPanel(
+  panels: SidebarPanel[],
+  index: number,
+  offset: -1 | 1
+): SidebarPanel[] {
+  const destination = index + offset;
+  if (
+    index < 0 ||
+    index >= panels.length ||
+    destination < 0 ||
+    destination >= panels.length
+  )
+    return panels;
+  const next = panels.slice();
+  [next[index], next[destination]] = [next[destination], next[index]];
+  return next;
 }
