@@ -9,12 +9,15 @@ import {
 import { MarkdownPreview } from '@/shared/components/MarkdownPreview';
 import { useTheme } from '@/shared/hooks/useTheme';
 import { workspaceFilesApi } from '@/shared/lib/api';
-import { makeLocalApiRequest } from '@/shared/lib/localApiTransport';
+import {
+  requestWorkspaceFilePreview,
+  type WorkspaceFileScope,
+} from '@/shared/lib/workspaceFilePreviewRequest';
 import { getActualTheme } from '@/shared/lib/theme';
 import { PREVIEW_SANDBOX, readPreview } from './filePreview';
 
 interface WorkspaceFileViewerProps {
-  workspaceId: string;
+  scope: WorkspaceFileScope;
   path: string;
   onClose: () => void;
 }
@@ -24,20 +27,26 @@ const focusRing =
 const action = `inline-flex items-center justify-center gap-half min-h-11 min-w-11 shrink-0 rounded-md px-half text-low hover:text-high hover:bg-secondary ${focusRing}`;
 
 export function WorkspaceFileViewer({
-  workspaceId,
+  scope,
   path,
   onClose,
 }: WorkspaceFileViewerProps) {
+  const { workspaceId, hostId, runtime } = scope;
   const theme = getActualTheme(useTheme().theme);
-  const previewUrl = workspaceFilesApi.previewUrl(workspaceId, path);
-  const downloadUrl = workspaceFilesApi.downloadUrl(workspaceId, path);
+  const localDocument = runtime === 'local' && !hostId;
+  const previewUrl = localDocument
+    ? workspaceFilesApi.previewUrl(workspaceId, path)
+    : undefined;
+  const downloadUrl = localDocument
+    ? workspaceFilesApi.downloadUrl(workspaceId, path)
+    : undefined;
   const name = path.split('/').pop() || path;
   const preview = useQuery({
-    queryKey: ['workspace-file-preview', workspaceId, path],
+    queryKey: ['workspace-file-preview', runtime, hostId, workspaceId, path],
     queryFn: async ({ signal }) =>
       readPreview(
         path,
-        await makeLocalApiRequest(previewUrl, {
+        await requestWorkspaceFilePreview(scope, path, {
           headers: { Range: 'bytes=0-1048575' },
           signal,
         })
@@ -46,7 +55,7 @@ export function WorkspaceFileViewer({
     staleTime: 0,
     retry: false,
   });
-  const download = (
+  const download = downloadUrl && (
     <a
       href={downloadUrl}
       download
@@ -99,6 +108,12 @@ export function WorkspaceFileViewer({
         )}
       </>
     );
+  } else if (!previewUrl) {
+    body = (
+      <p className="p-double">
+        This preview type is unavailable on remote hosts.
+      </p>
+    );
   } else if (data.kind === 'image') {
     body = (
       <img
@@ -139,7 +154,7 @@ export function WorkspaceFileViewer({
           className="new-design fixed inset-0 md:inset-6 z-50 bg-primary text-normal flex flex-col min-h-0 md:rounded-lg md:border shadow-xl overflow-hidden focus:outline-none"
         >
           <header className="flex items-center gap-half px-half md:px-base py-half border-b shrink-0">
-            <Dialog.Close aria-label="Back to files" className={action}>
+            <Dialog.Close aria-label="Close file preview" className={action}>
               <ArrowLeftIcon className="size-5" weight="bold" />
             </Dialog.Close>
             <Dialog.Title
@@ -148,19 +163,23 @@ export function WorkspaceFileViewer({
             >
               {name}
             </Dialog.Title>
-            <a
-              href={previewUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={action}
-            >
-              <ArrowSquareOutIcon className="size-5" weight="bold" />
-              <span className="sr-only md:not-sr-only">Open in new tab</span>
-            </a>
-            <a href={downloadUrl} download className={action}>
-              <DownloadSimpleIcon className="size-5" weight="bold" />
-              <span className="sr-only md:not-sr-only">Download</span>
-            </a>
+            {previewUrl && (
+              <a
+                href={previewUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={action}
+              >
+                <ArrowSquareOutIcon className="size-5" weight="bold" />
+                <span className="sr-only md:not-sr-only">Open in new tab</span>
+              </a>
+            )}
+            {downloadUrl && (
+              <a href={downloadUrl} download className={action}>
+                <DownloadSimpleIcon className="size-5" weight="bold" />
+                <span className="sr-only md:not-sr-only">Download</span>
+              </a>
+            )}
           </header>
           <div className="flex-1 min-h-0 overflow-auto pb-[env(safe-area-inset-bottom)]">
             {body}

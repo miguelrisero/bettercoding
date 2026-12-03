@@ -34,8 +34,17 @@ import {
 } from '@/shared/lib/terminalFontSize';
 import { isTouchDevice } from '@/shared/hooks/useIsMobile';
 import { useTerminal } from '@/shared/hooks/useTerminal';
+import { useWorkspaceFileViewer } from '@/shared/hooks/useWorkspaceFileViewer';
+import {
+  createTerminalFileLinkProvider,
+  type TerminalFileLinkScope,
+} from '@/shared/lib/terminalFileLinks';
+
 import { TerminalMobileControls } from './TerminalMobileControls';
 import { TerminalKeyBar } from './TerminalKeyBar';
+
+// A preserved terminal can outlive the React component that created it.
+const fileLinkScopes = new WeakMap<Terminal, TerminalFileLinkScope>();
 
 interface XTermInstanceProps {
   tabId: string;
@@ -90,6 +99,17 @@ export function XTermInstance({
   // State mirror of terminalRef for children that must re-render/subscribe
   // when the live terminal (re)attaches (key bar latch highlight, controls).
   const [liveTerminal, setLiveTerminal] = useState<Terminal | null>(null);
+  const fileViewer = useWorkspaceFileViewer();
+  useLayoutEffect(() => {
+    if (!liveTerminal || fileViewer?.workspaceId !== workspaceId) return;
+    fileLinkScopes.set(liveTerminal, fileViewer);
+    return () => {
+      if (fileLinkScopes.get(liveTerminal) === fileViewer) {
+        fileLinkScopes.delete(liveTerminal);
+      }
+    };
+  }, [liveTerminal, fileViewer, workspaceId]);
+
   const {
     registerTerminalInstance,
     getTerminalInstance,
@@ -278,6 +298,11 @@ export function XTermInstance({
       terminal.loadAddon(fitAddon);
       terminal.loadAddon(webLinksAddon);
       terminal.open(container);
+      terminal.registerLinkProvider(
+        createTerminalFileLinkProvider(terminal, () =>
+          fileLinkScopes.get(terminal)
+        )
+      );
 
       // OSC 52 → system clipboard. This is how tmux-side selections (CLI
       // mode: drag in the pane, tmux copies on release with
