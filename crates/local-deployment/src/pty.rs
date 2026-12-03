@@ -119,6 +119,13 @@ fn cli_bootstrap_with_exit(
     on_exit: &str,
     claude_resume: Option<&ClaudeResumeAttempt>,
 ) -> String {
+    if let CliContinue::Shell { notice } = &spec.continue_fallback {
+        return format!(
+            r#"{}printf '\n%s\n\n' {}; exec "${{SHELL:-/bin/sh}}""#,
+            cli_bootstrap_environment(spec),
+            shell_single_quote(notice)
+        );
+    }
     let prog = shell_single_quote(spec.executable.as_deref().unwrap_or(&spec.program));
     let label = shell_single_quote(&spec.program);
     // The program plus the flags every launch form carries (resume included).
@@ -146,6 +153,7 @@ fn cli_bootstrap_with_exit(
             format!("{head} {subcommand} --last || {head}")
         }
         CliContinue::Fresh => base.clone(),
+        CliContinue::Shell { .. } => unreachable!("shell recovery bypasses agent launch"),
     };
 
     let queued_claude = busy_resume.is_some_and(|(_, helper, _)| helper.is_some());
@@ -229,7 +237,11 @@ fn cli_bootstrap_with_exit(
             }
             CliPromptArg::Flag(flag) => {
                 let flag = shell_single_quote(flag);
-                format!(r#"{read_rm} {base} {flag}="$bc_p""#)
+                if spec.program == executors::executors::antigravity::PROGRAM {
+                    format!(r#"bc_p="$(cat {qfile})" && rm -f -- {qfile} && {base} {flag}="$bc_p""#)
+                } else {
+                    format!(r#"{read_rm} {base} {flag}="$bc_p""#)
+                }
             }
             // No CLI way to seed the prompt — start the TUI and rely on a
             // post-launch keystroke delivery (loop automation / send-keys).
@@ -267,8 +279,21 @@ fn cli_bootstrap_with_exit(
     } else {
         format!(" {on_exit}")
     };
+    let checked_launch = if spec.program == executors::executors::antigravity::PROGRAM {
+        let check = std::env::current_exe().ok().and_then(|path| {
+            let helper = shell_single_quote(path.to_str()?);
+            let model = shell_single_quote(spec.base_args.get(1)?);
+            Some(format!("{helper} {AGY_VALIDATE_COMMAND} {prog} {model}"))
+        });
+        match check {
+            Some(check) => format!("if {check}; then {launch}; fi"),
+            None => "printf '%s\\n' 'Cannot validate Antigravity in this pane.' >&2".into(),
+        }
+    } else {
+        launch
+    };
     format!(
-        r#"{env}if command -v {prog} >/dev/null 2>&1; then {launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
+        r#"{env}if command -v {prog} >/dev/null 2>&1; then {checked_launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
     )
 }
 
@@ -291,6 +316,7 @@ fn cli_bootstrap_environment(spec: &CliLaunchSpec) -> String {
 }
 
 const CLAUDE_RESUME_COMMAND: &str = "claude-resume";
+const AGY_VALIDATE_COMMAND: &str = "validate-agy-launch";
 const CLAUDE_RESUME_BLOCKED: i32 = 125;
 #[cfg(target_os = "linux")]
 const CLAUDE_CONFIRMATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -958,6 +984,43 @@ fn read_claude_pane(
 }
 
 impl crate::LocalDeployment {
+    /// Run the probes inside the pane, after applying the launch environment.
+    pub fn dispatch_agy_launch_validation() {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() != Some(std::ffi::OsStr::new(AGY_VALIDATE_COMMAND)) {
+            return;
+        }
+        let result = (|| -> anyhow::Result<()> {
+            let (Some(program), Some(model), None) = (args.next(), args.next(), args.next()) else {
+                anyhow::bail!("Missing Antigravity launch parameters");
+            };
+            let program = PathBuf::from(program);
+            let model = model
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("Invalid Antigravity model"))?;
+            anyhow::ensure!(
+                program.is_absolute(),
+                "Antigravity executable must be an absolute path"
+            );
+            let cwd = std::env::current_dir()?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(executors::executors::antigravity::validate_launch(
+                    &program,
+                    model,
+                    &cwd,
+                    |_| {},
+                ))?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("Antigravity launch blocked: {error}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+
     /// Dispatch before initializing the server, Tauri, or a multithreaded runtime.
     pub fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
         dispatch_claude_resume(init_warnings);
@@ -4263,13 +4326,13 @@ pub async fn capture_cli_pane(workspace_id: Uuid) -> Option<String> {
 /// multi-line text typed as keys would submit at its first newline. A paste
 /// has no argv size limit either. Sends only when a CLI agent owns the pane,
 /// so text never reaches the fallback shell. Best-effort.
-pub async fn send_cli_keys(workspace_id: Uuid, text: &str) -> bool {
+pub async fn send_cli_keys(workspace_id: Uuid, text: &str) -> CliSendResult {
     let Some(target) = locate_cli_tmux_target(workspace_id).await else {
-        return false;
+        return CliSendResult::NotDelivered;
     };
     send_cli_keys_to_live_agent(&target, CLI_AGENT_PROGRAMS, text)
         .await
-        .is_some_and(CliSendResult::delivered)
+        .unwrap_or(CliSendResult::NotDelivered)
 }
 
 /// How far a CLI send got. Text that reached the pane but whose Enter failed
@@ -6580,6 +6643,10 @@ mod tests {
         );
         assert_eq!(spec.program, "agy");
         assert!(first.contains(&format!("command -v {quoted}")));
+        let probe = first
+            .find(&format!("{AGY_VALIDATE_COMMAND} {quoted} 'fixture-model'"))
+            .unwrap();
+        assert!(probe < first.find("cat '/synthetic/prompt'").unwrap());
         assert!(first.contains(&format!(
             r#"{quoted} '--model' 'fixture-model' '--prompt-interactive'="$bc_p""#
         )));
@@ -6590,6 +6657,27 @@ mod tests {
             "{quoted} '--model' 'fixture-model' --conversation {id}"
         )));
         assert!(!resume.contains("||"));
+    }
+
+    #[test]
+    fn antigravity_manual_recovery_starts_only_the_shell() {
+        let spec = CliLaunchSpec::new("agy", vec!["fixture-model".into()]).with_continue(
+            CliContinue::Shell {
+                notice: "Resume manually".into(),
+            },
+        );
+        let bootstrap = cli_bootstrap(
+            &spec,
+            Some("11111111-1111-4111-8111-111111111111"),
+            Some(Path::new("/fixture/prompt")),
+            true,
+            None,
+        );
+        assert!(bootstrap.contains("Resume manually"));
+        assert!(bootstrap.contains("exec \"${SHELL:-/bin/sh}\""));
+        assert!(!bootstrap.contains("fixture-model"));
+        assert!(!bootstrap.contains("/fixture/prompt"));
+        assert!(!bootstrap.contains(AGY_VALIDATE_COMMAND));
     }
 
     #[tokio::test]

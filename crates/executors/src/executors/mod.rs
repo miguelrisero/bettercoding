@@ -58,6 +58,10 @@ pub enum BaseAgentCapability {
 pub enum ExecutorError {
     #[error("Follow-up is not supported: {0}")]
     FollowUpNotSupported(String),
+    #[error("{0}")]
+    InvalidPrompt(String),
+    #[error("{0}")]
+    FailedBeforeLaunch(#[source] Box<ExecutorError>),
     #[error(transparent)]
     SpawnError(#[from] FuturesIoError),
     #[error("Unknown executor type: {0}")]
@@ -118,6 +122,19 @@ pub enum CodingAgent {
     Codex,
     #[cfg(feature = "qa-mode")]
     QaMock(QaMockExecutor),
+}
+
+impl BaseCodingAgent {
+    pub fn requires_verified_cli_identity(self) -> bool {
+        self == Self::Antigravity
+    }
+
+    pub fn validate_prompt(self, prompt: &str) -> Result<(), ExecutorError> {
+        match self {
+            Self::Antigravity => antigravity::validate_prompt(prompt),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl CodingAgent {

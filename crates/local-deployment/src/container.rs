@@ -1878,7 +1878,7 @@ impl LocalContainerService {
         }
 
         let mut queued_data = queued_data.clone();
-        let latest_session_info = if executor == BaseCodingAgent::Antigravity {
+        let latest_session_info = if executor.requires_verified_cli_identity() {
             match ExecutionProcess::antigravity_continuation(&self.db.pool, session.id).await? {
                 AntigravityContinuation::FirstTurn => None,
                 AntigravityContinuation::Verified { id, model } => {

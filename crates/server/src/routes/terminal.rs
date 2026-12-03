@@ -29,7 +29,10 @@ use deployment::Deployment;
 use executors::{
     actions::ExecutorActionType,
     bettercoding_skill::claude_plugin_args,
-    executors::{BaseCodingAgent, StandardCodingAgentExecutor, cli::CliLaunchSpec},
+    executors::{
+        BaseCodingAgent, StandardCodingAgentExecutor,
+        cli::{CliContinue, CliLaunchSpec},
+    },
     profile::{ExecutorConfig, ExecutorConfigs},
 };
 use local_deployment::pty::{
@@ -224,17 +227,11 @@ pub(super) async fn prepare_cli_launch_spec(
             .ok_or_else(|| {
                 ApiError::BadRequest("Install Antigravity CLI (agy) on this host.".into())
             })?;
-        let model = spec
-            .base_args
-            .get(1)
-            .ok_or_else(|| ApiError::BadRequest("Select an Antigravity model.".into()))?;
         let program = std::path::absolute(program)?;
         let executable = program.to_str().ok_or_else(|| {
             ApiError::BadRequest("The Antigravity executable path must be valid UTF-8.".into())
         })?;
-        executors::executors::antigravity::validate_launch(&program, model)
-            .await
-            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        // Validate this executable in the pane before the bootstrap reads the prompt.
         spec.executable = Some(executable.to_owned());
     }
     // Codex reports its state through the same hook endpoint, registered
@@ -1006,6 +1003,12 @@ async fn spawn_cli_terminal(
             reservation.as_ref(),
         )
         .await?;
+        if background
+            && let PtyCommand::TmuxCli { spec, .. } = &attach.command
+            && let CliContinue::Shell { notice } = &spec.continue_fallback
+        {
+            return Err(ApiError::Conflict(notice.clone()));
+        }
         let resume_attempt = match &attach.command {
             PtyCommand::TmuxCli { claude_resume, .. } => claude_resume.clone(),
             PtyCommand::Shell => None,
@@ -1107,6 +1110,34 @@ async fn spawn_cli_terminal(
     result
 }
 
+fn manual_cli_recovery(
+    workspace_id: Uuid,
+    working_dir: PathBuf,
+    connect_hidden: bool,
+    notice: &str,
+) -> CliAttach {
+    let mut spec = CliLaunchSpec::new(executors::executors::antigravity::PROGRAM, vec![]);
+    spec.continue_fallback = CliContinue::Shell {
+        notice: notice.into(),
+    };
+    CliAttach {
+        working_dir,
+        command: PtyCommand::TmuxCli {
+            workspace_id,
+            attach_only: false,
+            resume_session_id: None,
+            claude_resume: None,
+            busy_wait_for_resume: false,
+            initial_prompt: None,
+            deferred_prompt_pending: false,
+            connect_hidden,
+            spec,
+        },
+        prompt_delivery: None,
+        registration: None,
+    }
+}
+
 async fn prepare_cli_attach(
     deployment: &DeploymentImpl,
     workspace: &Workspace,
@@ -1190,8 +1221,11 @@ async fn prepare_cli_attach(
                 resume_session_id = None;
             }
             AntigravityContinuation::Unverified => {
-                return Err(ApiError::Conflict(
-                    executors::executors::antigravity::UNVERIFIED_CONVERSATION.into(),
+                return Ok(manual_cli_recovery(
+                    workspace.id,
+                    dir,
+                    connect_hidden,
+                    executors::executors::antigravity::UNVERIFIED_CONVERSATION,
                 ));
             }
         }
@@ -1290,6 +1324,19 @@ async fn prepare_cli_attach(
     } else {
         None
     };
+    if let Some((prompt, _, _)) = &carried
+        && antigravity_session.is_some()
+        && !attach_only
+        && executors::executors::antigravity::validate_prompt(prompt.trim()).is_err()
+    {
+        return Ok(manual_cli_recovery(
+            workspace.id,
+            dir,
+            connect_hidden,
+            "The Antigravity prompt remains saved. Use a shorter prompt without NUL characters in a new BetterCoding session, or enter it in agy manually.",
+        ));
+    }
+
     // Honor the workspace's selected agent + model/effort at launch
     // (defaults to claude at Opus/max when nothing was selected).
     let (model_id, reasoning_id) = match resolve_cli_model_effort(pool, session.as_ref()).await {
@@ -1386,11 +1433,7 @@ async fn prepare_cli_attach(
                     claim,
                 });
             }
-            CliPromptRouting::Deferred(_) if fresh_launch && antigravity_session.is_some() => {
-                return Err(ApiError::BadRequest(
-                    "The first Antigravity prompt is too large for CLI launch. The prompt remains saved.".into(),
-                ));
-            }
+            CliPromptRouting::Deferred(_) if antigravity_session.is_some() => {}
             CliPromptRouting::Deferred(prompt) => {
                 // Request the bare-TUI bootstrap whenever a resume won't
                 // apply — not just when the session is currently absent.
@@ -2101,7 +2144,13 @@ async fn confirm_baked_prompt_consumed(workspace_id: Uuid, program: &str) -> boo
         remove_cli_prompt_file(workspace_id);
         return false;
     };
-    for _ in 0..30 {
+    // Antigravity runs two bounded probes in the pane before reading this file.
+    let polls = if program == executors::executors::antigravity::PROGRAM {
+        100
+    } else {
+        30
+    };
+    for _ in 0..polls {
         if !cli_prompt_file_exists(workspace_id)
             && cli_pane_agent_running_at(&target, program).await == Some(true)
         {

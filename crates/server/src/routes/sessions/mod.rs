@@ -220,8 +220,16 @@ pub async fn follow_up(
     Json(payload): Json<CreateFollowUpAttempt>,
 ) -> Result<DispatchResponse, ApiError> {
     let pool = &deployment.db().pool;
+    payload
+        .executor_config
+        .executor
+        .validate_prompt(&payload.prompt)
+        .map_err(ApiError::Executor)?;
 
-    if payload.executor_config.executor == BaseCodingAgent::Antigravity
+    if payload
+        .executor_config
+        .executor
+        .requires_verified_cli_identity()
         && payload.retry_process_id.is_some()
     {
         return Err(ApiError::BadRequest(

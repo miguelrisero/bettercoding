@@ -52,6 +52,8 @@ pub enum CliContinue {
     ResumeLast { subcommand: String },
     /// Always start a fresh TUI.
     Fresh,
+    /// Leave an interactive shell for manual recovery.
+    Shell { notice: String },
 }
 
 /// A fully-resolved recipe for launching one agent's interactive CLI in a tmux

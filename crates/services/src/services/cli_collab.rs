@@ -29,7 +29,6 @@ use db::{
 };
 use executors::{
     executors::{
-        BaseCodingAgent,
         antigravity::UNVERIFIED_CONVERSATION,
         claude::{RETRY_RESERVATION_TTL, RETRY_RESTORE_TIMEOUT},
     },
@@ -320,6 +319,8 @@ pub enum CliCollabError {
     RetryPreflight(String),
     #[error("{0}")]
     FollowUpNotSupported(String),
+    #[error(transparent)]
+    InvalidPrompt(#[from] executors::executors::ExecutorError),
     #[error("queued message {0} lost its executor dispatch claim")]
     ExecutorClaimLost(Uuid),
     #[error("executor dispatch task failed: {0}")]
@@ -686,6 +687,7 @@ impl CliCollabService {
         replace: bool,
         dispatch_context: Option<RetryDispatchContext>,
     ) -> Result<DispatchOutcome, CliCollabError> {
+        executor_config.executor.validate_prompt(&prompt)?;
         let guard = self.session_lock(session.id).await.lock_owned().await;
         if dispatch_context.is_some() && needs_retry_preflight(&executor_config) {
             let existing = SessionQueuedMessage::find_active(&self.db.pool, session.id).await?;
@@ -952,6 +954,7 @@ impl CliCollabService {
         source: QueuedMessageSource,
         replace: bool,
     ) -> Result<StoreQueuedMessageResult, CliCollabError> {
+        executor_config.executor.validate_prompt(prompt)?;
         let config = serde_json::to_string(executor_config)?;
         let dispatch_context = dispatch_context.map(serde_json::to_string).transpose()?;
         Ok(SessionQueuedMessage::store_with_context(
@@ -1126,7 +1129,7 @@ impl CliCollabService {
         }
 
         let claim = async {
-            if executor_config.executor == BaseCodingAgent::Antigravity
+            if executor_config.executor.requires_verified_cli_identity()
                 && matches!(
                     ExecutionProcess::antigravity_continuation(&self.db.pool, session.id).await?,
                     AntigravityContinuation::Unverified
@@ -3999,6 +4002,34 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_oversized_prompt_creates_no_queue_row() {
+        let (db, _, session) = fixture().await;
+        let (service, _) = service(db.clone(), report(false, Some(false), SidEvidence::Unknown));
+        let config = ExecutorConfig::new(BaseCodingAgent::Antigravity);
+        let prompt = "x".repeat(100_001);
+        let result = service
+            .queue_message(
+                &session,
+                prompt.clone(),
+                config.clone(),
+                QueuedMessageSource::Ui,
+                false,
+            )
+            .await;
+        assert!(matches!(result, Err(CliCollabError::InvalidPrompt(_))));
+        let result = service
+            .dispatch_gate(&session, prompt, config, QueuedMessageSource::Ui, false)
+            .await;
+        assert!(matches!(result, Err(CliCollabError::InvalidPrompt(_))));
+        assert!(
+            SessionQueuedMessage::find_active(&db.pool, session.id)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

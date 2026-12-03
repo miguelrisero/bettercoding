@@ -1118,6 +1118,7 @@ pub trait ContainerService {
         executor_config: ExecutorConfig,
         prompt: String,
     ) -> Result<Option<ExecutionProcess>, ContainerError> {
+        executor_config.executor.validate_prompt(prompt.trim())?;
         self.create(workspace).await?;
 
         let repos = WorkspaceRepo::find_repos_for_workspace(&self.db().pool, workspace.id).await?;
@@ -1224,6 +1225,7 @@ pub trait ContainerService {
         executor_config: ExecutorConfig,
         prompt: String,
     ) -> Result<ExecutionProcess, ContainerError> {
+        executor_config.executor.validate_prompt(&prompt)?;
         // Create container
         self.create(workspace).await?;
 
@@ -1329,6 +1331,18 @@ pub trait ContainerService {
         run_reason: &ExecutionProcessRunReason,
         execution_id: Uuid,
     ) -> Result<ExecutionProcess, ContainerError> {
+        // Validate the prompt before creating an execution or a turn.
+        executor_action.validate_prompt()?;
+        let prepared_action;
+        let executor_action = if executor_action
+            .base_executor()
+            .is_some_and(executors::executors::BaseCodingAgent::requires_verified_cli_identity)
+        {
+            prepared_action = executor_action.clone().with_resolved_model();
+            &prepared_action
+        } else {
+            executor_action
+        };
         // Create new execution process record
         // Capture current HEAD per repository as the "before" commit for this execution
         let repositories =
@@ -1441,7 +1455,11 @@ pub trait ContainerService {
                 &self.db().pool,
                 execution_process.id,
                 status,
-                None,
+                matches!(
+                    start_error,
+                    ContainerError::ExecutorError(ExecutorError::FailedBeforeLaunch(_))
+                )
+                .then_some(ExecutionProcess::FAILED_BEFORE_LAUNCH),
             )
             .await
             {
@@ -1536,7 +1554,18 @@ pub trait ContainerService {
             }
             #[cfg(not(feature = "qa-mode"))]
             {
-                if let Some(executor) =
+                if executor_profile_id.executor
+                    == executors::executors::BaseCodingAgent::Antigravity
+                {
+                    let expected = match executor_action.typ() {
+                        ExecutorActionType::CodingAgentFollowUpRequest(request) => {
+                            Some(request.session_id.clone())
+                        }
+                        ExecutorActionType::ReviewRequest(request) => request.session_id.clone(),
+                        _ => None,
+                    };
+                    executors::executors::antigravity::normalize_managed_logs(msg_store, expected);
+                } else if let Some(executor) =
                     ExecutorConfigs::get_cached().get_coding_agent(&executor_profile_id)
                 {
                     let _ = executor.normalize_logs(msg_store, &working_dir);

@@ -30,6 +30,7 @@ pub enum BetterCodingError {
 }
 
 fn main() -> Result<(), BetterCodingError> {
+    DeploymentImpl::dispatch_agy_launch_validation();
     DeploymentImpl::dispatch_claude_resume(|| {
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)

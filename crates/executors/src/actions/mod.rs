@@ -101,6 +101,37 @@ impl ExecutorAction {
             .map_err(|_| ExecutorError::LaunchTimeout)?
     }
 
+    pub fn validate_prompt(&self) -> Result<(), ExecutorError> {
+        match self.typ() {
+            ExecutorActionType::CodingAgentInitialRequest(request) => {
+                request.base_executor().validate_prompt(&request.prompt)
+            }
+            ExecutorActionType::CodingAgentFollowUpRequest(request) => {
+                request.base_executor().validate_prompt(&request.prompt)
+            }
+            ExecutorActionType::ReviewRequest(request) => {
+                request.base_executor().validate_prompt(&request.prompt)
+            }
+            ExecutorActionType::ScriptRequest(_) => Ok(()),
+        }
+    }
+
+    pub fn with_resolved_model(mut self) -> Self {
+        let config = match &mut self.typ {
+            ExecutorActionType::CodingAgentInitialRequest(request) => &mut request.executor_config,
+            ExecutorActionType::CodingAgentFollowUpRequest(request) => &mut request.executor_config,
+            _ => return self,
+        };
+        if config.model_id.is_none()
+            && let Some(agent) =
+                crate::profile::ExecutorConfigs::get_cached().get_coding_agent(&config.profile_id())
+        {
+            use crate::executors::StandardCodingAgentExecutor;
+            config.model_id = agent.get_preset_options().model_id;
+        }
+        self
+    }
+
     pub fn base_executor(&self) -> Option<BaseCodingAgent> {
         match self.typ() {
             ExecutorActionType::CodingAgentInitialRequest(request) => Some(request.base_executor()),

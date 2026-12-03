@@ -26,11 +26,31 @@ use db::{
         session::Session,
     },
 };
+use executors::executors::BaseCodingAgent;
 use uuid::Uuid;
 
 use crate::pty::{
-    CliPromptDelivery, capture_cli_pane, cli_tmux_available, cli_tmux_session_exists, send_cli_keys,
+    CliPromptDelivery, CliSendResult, capture_cli_pane, cli_tmux_available,
+    cli_tmux_session_exists, send_cli_keys,
 };
+
+fn requires_verified_identity(session: &Session) -> bool {
+    session
+        .executor
+        .as_deref()
+        .and_then(|executor| executor.parse::<BaseCodingAgent>().ok())
+        .is_some_and(BaseCodingAgent::requires_verified_cli_identity)
+}
+
+async fn loop_requires_verified_identity(
+    pool: &sqlx::SqlitePool,
+    workspace_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    Ok(Session::find_for_cli(pool, workspace_id, None)
+        .await?
+        .as_ref()
+        .is_some_and(requires_verified_identity))
+}
 
 /// How often to poll panes for limit banners and check for due wake-ups.
 const POLL_INTERVAL: Duration = Duration::from_secs(20);
@@ -407,6 +427,13 @@ async fn deliver_due_wakeups(db: &DBService, _now: DateTime<Utc>) -> Result<(), 
             continue;
         }
 
+        if loop_requires_verified_identity(pool, wid).await? {
+            if is_limit {
+                ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
+            }
+            continue;
+        }
+
         let prompt = wakeup
             .prompt
             .clone()
@@ -488,7 +515,14 @@ async fn deliver_due_wakeups(db: &DBService, _now: DateTime<Utc>) -> Result<(), 
             }
         }
 
-        if send_cli_keys(wid, &prompt).await {
+        let sent = send_cli_keys(wid, &prompt).await;
+        if sent == CliSendResult::UnverifiedConversation {
+            if is_limit {
+                ScheduledWakeup::mark_fired(pool, wakeup.id).await?;
+            }
+            continue;
+        }
+        if sent.delivered() {
             if is_limit {
                 let _ = LoopAutomation::increment_attempts(pool, wid).await;
             }
@@ -531,6 +565,8 @@ enum ReparkOutcome {
     AlreadyParked,
     /// No session row exists to park on — nothing more the loop can do.
     NoSession,
+    /// The agent needs verified identity for automatic input.
+    Unsupported,
     /// A transient DB error — leave the wake-up pending so the next tick retries
     /// rather than silently dropping it.
     Failed,
@@ -566,6 +602,7 @@ async fn repark_prompt(pool: &sqlx::SqlitePool, wid: Uuid, prompt: &str) -> Repa
         }
     }
     match Session::find_latest_by_workspace_id(pool, wid).await {
+        Ok(Some(session)) if requires_verified_identity(&session) => ReparkOutcome::Unsupported,
         Ok(Some(session)) => {
             match Session::set_pending_cli_prompt_if_empty(pool, session.id, prompt).await {
                 Ok(true) => ReparkOutcome::Parked,
@@ -600,7 +637,7 @@ async fn repark_prompt(pool: &sqlx::SqlitePool, wid: Uuid, prompt: &str) -> Repa
 fn wakeup_stays_pending(outcome: &ReparkOutcome, is_limit: bool) -> bool {
     match outcome {
         ReparkOutcome::Failed => true,
-        ReparkOutcome::AlreadyParked => !is_limit,
+        ReparkOutcome::AlreadyParked | ReparkOutcome::Unsupported => !is_limit,
         ReparkOutcome::Parked | ReparkOutcome::NoSession => false,
     }
 }
@@ -613,7 +650,8 @@ async fn detect_and_schedule(db: &DBService, now: DateTime<Utc>) -> Result<(), s
             continue;
         }
         let wid = policy.workspace_id;
-        if !cli_tmux_session_exists(wid).await {
+        if loop_requires_verified_identity(pool, wid).await? || !cli_tmux_session_exists(wid).await
+        {
             continue;
         }
         let Some(pane) = capture_cli_pane(wid).await else {
@@ -686,6 +724,53 @@ mod tests {
         assert!(!wakeup_stays_pending(&ReparkOutcome::Parked, false));
         assert!(!wakeup_stays_pending(&ReparkOutcome::NoSession, true));
         assert!(!wakeup_stays_pending(&ReparkOutcome::NoSession, false));
+    }
+
+    #[tokio::test]
+    async fn antigravity_wakeup_keeps_manual_intent_without_parking_a_prompt() {
+        use db::models::{
+            session::CreateSession,
+            workspace::{CreateWorkspace, Workspace},
+        };
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::run_migrations_for_tests(&pool).await.unwrap();
+        let wid = Uuid::new_v4();
+        Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "fixture".into(),
+                name: None,
+            },
+            wid,
+        )
+        .await
+        .unwrap();
+        Session::create(
+            &pool,
+            &CreateSession {
+                executor: Some(BaseCodingAgent::Antigravity.to_string()),
+                name: None,
+            },
+            Uuid::new_v4(),
+            wid,
+        )
+        .await
+        .unwrap();
+        assert!(loop_requires_verified_identity(&pool, wid).await.unwrap());
+        let outcome = repark_prompt(&pool, wid, "Continue.").await;
+        assert_eq!(outcome, ReparkOutcome::Unsupported);
+        assert!(wakeup_stays_pending(&outcome, false));
+        assert!(!wakeup_stays_pending(&outcome, true));
+        assert!(
+            Session::peek_pending_cli_prompt_for_workspace(&pool, wid)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

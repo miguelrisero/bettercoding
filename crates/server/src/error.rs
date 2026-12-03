@@ -541,6 +541,15 @@ impl IntoResponse for ApiError {
             | ApiError::Container(ContainerError::ExecutorError(
                 ExecutorError::ClaudeTranscriptBusy(_),
             )) => ErrorInfo::conflict("ClaudeTranscriptBusy", self.to_string()),
+            ApiError::CliCollab(CliCollabError::InvalidPrompt(ExecutorError::InvalidPrompt(
+                message,
+            )))
+            | ApiError::Container(ContainerError::ExecutorError(ExecutorError::InvalidPrompt(
+                message,
+            )))
+            | ApiError::Executor(ExecutorError::InvalidPrompt(message)) => {
+                ErrorInfo::bad_request("InvalidPrompt", message.clone())
+            }
             ApiError::CliCollab(_) => ErrorInfo::internal("CliCollabError"),
 
             ApiError::EditorOpen(EditorOpenError::LaunchFailed { .. }) => {

@@ -333,14 +333,22 @@ async fn restart_agent(
     };
     let mut helper_owns_reservation = false;
     let result = async {
-        if needs_fence
-            && cli_context_from_pool(pool, workspace_id)
-                .await?
-                .executor_active
-        {
-            return Err(ApiError::Conflict(
-                "A headless run still owns this conversation".into(),
-            ));
+        if needs_fence {
+            let current = cli_context_from_pool(pool, workspace_id).await?;
+            if current.executor_active {
+                return Err(ApiError::Conflict(
+                    "A headless run still owns this conversation".into(),
+                ));
+            }
+            if context.program == executors::executors::antigravity::PROGRAM
+                && (current.resume_session_id != context.resume_session_id
+                    || current.spec != context.spec
+                    || current.working_dir != context.working_dir)
+            {
+                return Err(ApiError::Conflict(
+                    "The Antigravity conversation changed. Check the terminal and retry.".into(),
+                ));
+            }
         }
         #[cfg(target_os = "linux")]
         let checked_pane = if let Some(native_id) =
