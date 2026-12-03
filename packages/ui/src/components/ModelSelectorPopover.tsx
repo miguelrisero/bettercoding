@@ -47,7 +47,6 @@ export interface ModelSelectorPopoverProps {
   scrollRef?: Ref<HTMLDivElement>;
   expandedProviderId?: string;
   onExpandedProviderIdChange?: (id: string) => void;
-  resolvedTheme?: 'light' | 'dark';
   /**
    * Enables the free-text "Use \"<query>\"" custom-model row (and forces the
    * search box on) for the flat picker. Off by default: only executors whose
@@ -132,7 +131,6 @@ interface ProviderAccordionProps {
   scrollRef?: Ref<HTMLDivElement>;
   expandedProviderId: string;
   onExpandedProviderIdChange: (id: string) => void;
-  resolvedTheme: 'light' | 'dark';
 }
 
 function ProviderAccordion({
@@ -148,7 +146,6 @@ function ProviderAccordion({
   scrollRef,
   expandedProviderId,
   onExpandedProviderIdChange,
-  resolvedTheme,
 }: ProviderAccordionProps) {
   const { t } = useTranslation('common');
   const normalizedSearch = searchQuery.trim().toLowerCase();
@@ -210,10 +207,7 @@ function ProviderAccordion({
                     'focus:outline-none focus-visible:ring-1 focus-visible:ring-brand'
                   )}
                 >
-                  <ModelProviderIcon
-                    providerId={provider.id}
-                    theme={resolvedTheme}
-                  />
+                  <ModelProviderIcon providerId={provider.id} />
                   <span className="flex-1 text-left truncate">
                     {provider.name}
                   </span>
@@ -304,7 +298,6 @@ export function ModelSelectorPopover({
   scrollRef,
   expandedProviderId = '',
   onExpandedProviderIdChange,
-  resolvedTheme = 'light',
   allowCustomModel = false,
 }: ModelSelectorPopoverProps) {
   const { t } = useTranslation('common');
@@ -337,7 +330,6 @@ export function ModelSelectorPopover({
         scrollRef={scrollRef}
         expandedProviderId={expandedProviderId}
         onExpandedProviderIdChange={onExpandedProviderIdChange ?? (() => {})}
-        resolvedTheme={resolvedTheme}
       />
     );
   } else {

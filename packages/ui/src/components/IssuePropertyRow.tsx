@@ -121,7 +121,7 @@ export function IssuePropertyRow({
             <span className="text-low">
               {t('kanban.parentIssue', 'Parent')}:
             </span>
-            <span className="font-ibm-plex-mono text-normal">
+            <span className="font-app-mono text-normal">
               {parentIssue.simpleId}
             </span>
           </PrimaryButton>

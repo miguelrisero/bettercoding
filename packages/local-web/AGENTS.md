@@ -17,15 +17,16 @@ The new design uses custom CSS variables defined in `../web-core/src/app/styles/
 - `bg-panel` - Panel/elevated surfaces
 
 **Accent colors**:
-- `brand` - Orange accent (`hsl(25 82% 54%)`)
+- `brand` - Primary action color
+- `attention` - Work that needs an answer
 - `error` - Error states
 - `success` - Success states
 
 ### Typography
 
 **Font families**:
-- `font-ibm-plex-sans` - Default sans-serif
-- `font-ibm-plex-mono` - Monospace/code
+- `font-app-sans` - Default sans-serif
+- `font-app-mono` - Monospace/code
 
 **Font sizes** (smaller than typical Tailwind defaults):
 - `text-xs` - 8px
@@ -49,7 +50,7 @@ Uses a small radius by default (`--radius: 0.125rem`):
 
 ### Focus States
 
-Focus rings use `ring-brand` (orange) and are inset by default.
+Focus rings use `ring-brand` and are inset by default.
 
 ### Example Component Styling
 

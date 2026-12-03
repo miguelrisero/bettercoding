@@ -32,7 +32,6 @@ import {
 } from '@/shared/lib/modelSelector';
 import { profilesApi } from '@/shared/lib/api';
 import { useUserSystem } from '@/shared/hooks/useUserSystem';
-import { getResolvedTheme, useTheme } from '@/shared/hooks/useTheme';
 import { useModelSelectorConfig } from '@/shared/hooks/useExecutorDiscovery';
 import { ModelSelectorPopover } from '@bettercoding/ui/components/ModelSelectorPopover';
 import {
@@ -70,8 +69,6 @@ export function ModelSelectorContainer({
   presetOptions,
 }: ModelSelectorContainerProps) {
   const { t } = useTranslation('common');
-  const { theme } = useTheme();
-  const resolvedTheme = getResolvedTheme(theme);
   const [isOpen, setIsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedProviderId, setExpandedProviderId] = useState('');
@@ -518,7 +515,6 @@ export function ModelSelectorContainer({
           scrollRef={scrollRef}
           expandedProviderId={expandedProviderId}
           onExpandedProviderIdChange={setExpandedProviderId}
-          resolvedTheme={resolvedTheme}
           allowCustomModel={isClaude}
         />
       )}

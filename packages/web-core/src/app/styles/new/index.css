@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,100..700;1,100..700&family=IBM+Plex+Mono:ital,wght@0,100..700;1,100..700&family=Noto+Emoji:wght@300..700&family=Roboto:wght@500&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,100..700;1,100..700&family=IBM+Plex+Mono:ital,wght@0,100..700;1,100..700&family=JetBrains+Mono:wght@400..700&family=Noto+Emoji:wght@300..700&family=Roboto:wght@500&family=Schibsted+Grotesk:wght@400..700&display=swap');
 
 @tailwind base;
 @tailwind components;
@@ -11,24 +11,24 @@ html {
 
 /* 1) THEME TOKENS */
 @layer base {
-  /* Light defaults */
+  /* Daylight */
   :root {
     color-scheme: light;
-    --_background: 0 0% 95%;
-    --_foreground: 0 0% 5%;
-    --_primary: 0 0% 5%;
+    --_background: 220 15.8% 96.3%;
+    --_foreground: 220 16.7% 7.1%;
+    --_primary: 220 16.7% 7.1%;
     --_primary-foreground: 0 0% 100%;
-    --_secondary: 0 0% 95%;
-    --_secondary-foreground: 0 0% 16%;
-    --_muted: 0 0% 89%;
-    --_muted-foreground: 0 0% 56%;
-    --_accent: 0 0% 92%;
-    --_accent-foreground: 0 0% 5%;
+    --_secondary: 220 15.8% 96.3%;
+    --_secondary-foreground: 218.8 10.3% 32.4%;
+    --_muted: 210 20% 94.1%;
+    --_muted-foreground: 218.8 8.1% 41.4%;
+    --_accent: 210 20% 94.1%;
+    --_accent-foreground: 220 16.7% 7.1%;
     --_destructive: 0 59% 57%;
     --_destructive-foreground: 0 0% 100%;
-    --_border: 0 0% 85%;
-    --_input: 0 0% 96%;
-    --_ring: 0 0% 5%;
+    --_border: 218.2 16.9% 87.3%;
+    --_input: 220 15.8% 96.3%;
+    --_ring: 220 16.7% 7.1%;
     --_radius: 0.125rem;
 
     /* Status (light) */
@@ -59,14 +59,14 @@ html {
     --_syntax-deleted: #b31d28;
 
     /* Text (light) */
-    --text-high: 0 0% 5%;
-    --text-normal: 0 0% 20%;
-    --text-low: 0 0% 39%;
+    --text-high: 220 16.7% 7.1%;
+    --text-normal: 218.8 10.3% 32.4%;
+    --text-low: 218.8 8.1% 41.4%;
 
     /* Background (light) - with VS Code overrides */
     --_bg-primary-default: 0 0% 100%;
-    --_bg-secondary-default: 0 0% 95%;
-    --_bg-panel-default: 0 0% 89%;
+    --_bg-secondary-default: 220 15.8% 96.3%;
+    --_bg-panel-default: 210 20% 94.1%;
     --bg-primary: var(--vscode-editor-background, var(--_bg-primary-default));
     --bg-secondary: var(
       --vscode-editorWidget-background,
@@ -75,20 +75,28 @@ html {
     --bg-panel: var(--vscode-input-background, var(--_bg-panel-default));
 
     /* Accent (light) */
-    --brand: 25 82% 54%;
-    --brand-hover: 25 75% 62%;
-    --brand-secondary: 25 82% 37%;
+    --brand: 220 16.7% 7.1%;
+    --brand-hover: 217.1 18.9% 21.8%;
+    --brand-secondary: 218.8 21% 15.9%;
     --error: 0 59% 57%;
     --success: 117 38% 50%;
     --merged: 271 81% 46%;
 
     /* Text on accent */
+    --app-sans: 'Schibsted Grotesk', 'IBM Plex Sans', 'Noto Emoji', sans-serif;
+    --app-mono: 'JetBrains Mono', 'IBM Plex Mono', monospace;
+    --attention: 67.1 87.6% 62.2%;
+    --text-on-attention: var(--text-high);
     --text-on-brand: 0 0% 100%;
   }
 
   /* Dark mode */
   .dark {
     color-scheme: dark;
+    --app-sans: 'IBM Plex Sans', 'Noto Emoji', sans-serif;
+    --app-mono: 'IBM Plex Mono', monospace;
+    --attention: var(--brand);
+    --text-on-attention: 0 0% 5%;
 
     /* Internal variables (dark) - needed for public tokens */
     --_background: 0 0% 13%;
@@ -255,6 +263,7 @@ html {
     /* Allotment */
     --separator-border: hsl(var(--border));
     --focus-border: hsl(var(--brand));
+    --agent-mark-plate: hsl(220 16.7% 7.1%);
   }
 }
 
@@ -271,11 +280,16 @@ html {
   #root {
     @apply min-h-screen;
     @apply font-normal;
-    @apply bg-background text-foreground font-ibm-plex-sans;
+    @apply bg-background text-foreground font-app-sans;
   }
 
   *:focus {
     @apply ring-inset;
+  }
+
+  .agent-mark {
+    @apply rounded-sm p-px;
+    background: var(--agent-mark-plate);
   }
 
   .logo {
@@ -436,6 +450,7 @@ html {
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .chat-box-running::before,
     .create-issue-attention::before {
       animation: none;
     }

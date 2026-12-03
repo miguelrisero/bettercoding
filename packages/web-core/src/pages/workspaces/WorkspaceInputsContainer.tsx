@@ -77,7 +77,7 @@ import { fromUtcControl, toUtcControl } from './inputSchedule';
 const focusRing =
   'focus:outline-none focus-visible:ring-2 focus-visible:ring-brand';
 const iconButton = `inline-flex items-center justify-center size-9 shrink-0 rounded-md text-low hover:text-high hover:bg-secondary disabled:opacity-40 disabled:pointer-events-none touch-target ${focusRing}`;
-const selectControl = `min-h-9 rounded border bg-primary px-half text-high ${focusRing}`;
+const selectControl = `min-h-9 rounded border px-half ${focusRing}`;
 const quietButton = `text-sm text-low hover:text-high underline-offset-2 hover:underline disabled:opacity-50 touch-target ${focusRing}`;
 // Transient browser activation can last about five seconds.
 const PARENT_ACTIVATION_WINDOW_MS = 5000;
@@ -109,16 +109,18 @@ function StatusDot({ status }: { status: string }) {
   );
 }
 
+function priorityTone(priority: string, neutral: string) {
+  if (priority === 'P0') return 'text-high bg-error/10 font-semibold';
+  if (priority === 'P1') return 'bg-attention text-on-attention font-semibold';
+  return neutral;
+}
+
 function PriorityBadge({ priority }: { priority: string }) {
   return (
     <span
       className={cn(
-        'rounded border px-1.5 py-0.5 text-xs font-semibold',
-        priority === 'P0'
-          ? 'text-error bg-error/10'
-          : priority === 'P1'
-            ? 'text-brand bg-brand/10'
-            : 'text-low'
+        'rounded border px-1.5 py-0.5 text-xs',
+        priorityTone(priority, 'text-low')
       )}
     >
       {priority}
@@ -133,7 +135,7 @@ function InputSortControl() {
     <label className="flex items-center gap-half text-sm text-low">
       Sort
       <select
-        className={selectControl}
+        className={cn(selectControl, 'bg-primary text-high')}
         value={sort}
         onChange={(e) =>
           setSort(e.target.value === 'newest' ? 'newest' : 'priority')
@@ -607,10 +609,7 @@ function InputViewer({
                   <select
                     className={cn(
                       selectControl,
-                      input.priority === 'P0'
-                        ? 'text-error bg-error/10 font-semibold'
-                        : input.priority === 'P1' &&
-                            'text-brand bg-brand/10 font-semibold'
+                      priorityTone(input.priority, 'bg-primary text-high')
                     )}
                     value={input.priority}
                     disabled={priorityBusy}

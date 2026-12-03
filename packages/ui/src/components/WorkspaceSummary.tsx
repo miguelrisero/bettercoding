@@ -40,7 +40,7 @@ export interface WorkspaceStatusTag {
 }
 
 const STATUS_TAG_TONE: Record<WorkspaceStatusTag['tone'], string> = {
-  attention: 'text-brand',
+  attention: 'rounded-sm bg-attention px-1 text-on-attention',
   working: 'text-normal',
   done: 'text-success',
   error: 'text-error',
@@ -126,11 +126,13 @@ export function WorkspaceSummary({
         title={actionLabel}
         className={cn(
           'flex w-full cursor-pointer flex-col text-left px-base py-half transition-colors duration-150',
-          mutedSummary
-            ? 'text-low opacity-50 hover:opacity-80'
-            : isActive
-              ? 'text-high font-medium'
-              : 'text-low sm:opacity-60 sm:hover:opacity-100 sm:hover:text-normal'
+          isActive
+            ? 'text-high font-medium'
+            : statusTag?.tone === 'attention'
+              ? 'text-normal'
+              : mutedSummary
+                ? 'text-low opacity-50 hover:opacity-80'
+                : 'text-low sm:opacity-60 sm:hover:opacity-100 sm:hover:text-normal'
         )}
       >
         {summary ? (

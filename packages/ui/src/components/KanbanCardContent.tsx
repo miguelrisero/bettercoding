@@ -209,7 +209,7 @@ export function KanbanCardContent<TTag extends KanbanTag = KanbanTag>({
               {t('kanban.subIssueIndicator')}
             </span>
           )}
-          <span className="font-ibm-plex-mono text-sm text-low truncate">
+          <span className="font-app-mono text-sm text-low truncate">
             {displayId}
           </span>
           {isLoading && <RunningDots />}

@@ -102,7 +102,7 @@ export function WorkspaceFileViewer({
             />
           </div>
         ) : (
-          <pre className="p-base md:p-double whitespace-pre-wrap break-words [overflow-wrap:anywhere] font-ibm-plex-mono text-sm text-normal">
+          <pre className="p-base md:p-double whitespace-pre-wrap break-words [overflow-wrap:anywhere] font-app-mono text-sm text-normal">
             {data.text}
           </pre>
         )}

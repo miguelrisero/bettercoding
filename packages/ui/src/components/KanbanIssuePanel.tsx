@@ -260,7 +260,7 @@ export function KanbanIssuePanel({
     >
       {/* Header */}
       <div className="flex items-center justify-between px-base py-half border-b shrink-0">
-        <div className="flex items-center gap-half min-w-0 font-ibm-plex-mono">
+        <div className="flex items-center gap-half min-w-0 font-app-mono">
           <span className={`${breadcrumbTextClass} shrink-0`}>{displayId}</span>
           {!isCreateMode && onCopyLink && (
             <button

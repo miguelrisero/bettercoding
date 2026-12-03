@@ -149,7 +149,7 @@ export function IssueListRow({
               </div>
             </div>
             <PriorityIcon priority={issue.priority} />
-            <span className="font-ibm-plex-mono text-sm text-normal shrink-0">
+            <span className="font-app-mono text-sm text-normal shrink-0">
               {issue.simple_id}
             </span>
             <StatusDot color={statusColor} />
