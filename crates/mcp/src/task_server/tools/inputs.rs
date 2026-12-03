@@ -1,5 +1,6 @@
 use std::{path::Path, sync::Arc};
 
+use api_types::INPUT_OWNER_URL_HEADER;
 use db::models::workspace_input::{
     CreateInput, InputContent, InputReceipt, InputStatusWrite, MAX_HTML_BYTES, PublishInput,
 };
@@ -337,12 +338,16 @@ impl McpServer {
     ) -> ToolCallResult {
         let response = self
             .send_json::<InputReceipt>(
-                request.header("x-bc-input-requester", self.input_requester()),
+                request
+                    .header("x-bc-input-requester", self.input_requester())
+                    .header(INPUT_OWNER_URL_HEADER, "absolute"),
             )
             .await;
         match response {
             Ok(mut receipt) => {
-                receipt.owner_url = self.url(&receipt.owner_url);
+                if receipt.owner_url.starts_with('/') {
+                    receipt.owner_url = self.url(&receipt.owner_url);
+                }
                 Self::success(&HtmlReceipt { receipt, integrity })
             }
             Err(e) => Ok(Self::tool_error(e)),
@@ -566,6 +571,14 @@ mod tests {
             }
 
             async fn with_context(cwd: &str, container_ref: impl FnOnce(&Path) -> Value) -> Self {
+                Self::with_backend(cwd, container_ref, None).await
+            }
+
+            async fn with_backend(
+                cwd: &str,
+                container_ref: impl FnOnce(&Path) -> Value,
+                browser_origin: Option<&'static str>,
+            ) -> Self {
                 super::super::super::tests::install_rustls_provider();
                 let dir = tempfile::tempdir().unwrap();
                 let root = dir.path().canonicalize().unwrap();
@@ -584,6 +597,9 @@ mod tests {
                     let container_ref = container_ref.clone();
                     async move {
                         let path = request.uri().path().to_string();
+                        let origin = browser_origin
+                            .filter(|_| request.headers().get("x-bc-input-owner-url").is_some_and(|value| value == "absolute"))
+                            .unwrap_or_default();
                         let Ok(bytes) = axum::body::to_bytes(request.into_body(), 4096).await else {
                             observed.lock().unwrap().push((path, Value::Null));
                             return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"success": false})));
@@ -606,9 +622,9 @@ mod tests {
                                 },
                                 "workspace_repos": [], "orchestrator_session_id": null
                             }),
-                            _ if path.ends_with("/agent") || path.ends_with("/agent/versions") => json!({
+                            _ if path.ends_with("/agent") || path.ends_with("/agent/versions") || path.ends_with("/agent/status") => json!({
                                 "input_id": input_id, "version": 1, "sequence": 1, "status": "open",
-                                "owner_url": "/owner/input",
+                                "owner_url": format!("{origin}/workspaces/{workspace_id}#input={input_id}"),
                                 "event": {
                                     "cursor": 1, "id": "event", "workspace_id": workspace_id,
                                     "input_id": input_id, "sequence": 1, "actor_kind": "agent",
@@ -701,7 +717,13 @@ mod tests {
                     assert_eq!(receipt["html_sha256"], HTML_SHA256);
                     assert_eq!(receipt["html_bytes"], HTML_BYTES);
                     assert_eq!(receipt["input_id"], self.input_id.to_string());
-                    assert_eq!(receipt["owner_url"], self.server.url("/owner/input"));
+                    assert_eq!(
+                        receipt["owner_url"],
+                        self.server.url(&format!(
+                            "/workspaces/{}#input={}",
+                            self.workspace_id, self.input_id
+                        ))
+                    );
                     assert!(receipt.get("success").is_none());
                     let suffix = if update {
                         format!("/{}/agent/versions", self.input_id)
@@ -750,6 +772,73 @@ mod tests {
             let mut content = content();
             content["html"] = json!(HTML);
             f.assert_success(content).await;
+        }
+
+        #[tokio::test]
+        async fn input_write_receipts_preserve_the_configured_browser_origin() {
+            let f = Fixture::with_backend(
+                "workspace/reports",
+                |path| json!(path),
+                Some("https://inputs.example.test"),
+            )
+            .await;
+            let mut content = content();
+            content["html"] = json!(HTML);
+            let status = json!({
+                "workspace_id": f.workspace_id, "input_id": f.input_id,
+                "request_id": "close", "expected_sequence": 2, "status": "closed"
+            });
+            let expected = format!(
+                "https://inputs.example.test/workspaces/{}#input={}",
+                f.workspace_id, f.input_id
+            );
+            for (tool, args, suffix) in [
+                (
+                    "create_input",
+                    f.args(content.clone(), false),
+                    "/agent".into(),
+                ),
+                (
+                    "update_input",
+                    f.args(content, true),
+                    format!("/{}/agent/versions", f.input_id),
+                ),
+                (
+                    "set_input_status",
+                    status,
+                    format!("/{}/agent/status", f.input_id),
+                ),
+            ] {
+                let result = f.call(tool, args).await;
+                assert_eq!(result.is_error, Some(false), "{tool}: {result:?}");
+                assert_eq!(text_receipt(result)["owner_url"], expected, "{tool}");
+                let calls = std::mem::take(&mut *f.calls.lock().unwrap());
+                assert_eq!(calls.len(), 1);
+                assert_eq!(
+                    calls[0].0,
+                    format!("/api/workspaces/{}/inputs{suffix}", f.workspace_id)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn relative_input_receipt_keeps_an_https_api_base() {
+            let f = Fixture::new().await;
+            let request = f.server.client.post(f.server.url(&format!(
+                "/api/workspaces/{}/inputs/{}/agent/status",
+                f.workspace_id, f.input_id
+            )));
+            let mut server = f.server.clone();
+            server.base_url = "https://api.example.test/".into();
+            let result = server.input_write_response(request, None).await.unwrap();
+            assert_eq!(result.is_error, Some(false), "{result:?}");
+            assert_eq!(
+                text_receipt(result)["owner_url"],
+                format!(
+                    "https://api.example.test/workspaces/{}#input={}",
+                    f.workspace_id, f.input_id
+                )
+            );
         }
 
         #[tokio::test]

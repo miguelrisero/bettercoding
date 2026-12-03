@@ -412,27 +412,31 @@ pub fn valid_preview_host(host: &str) -> bool {
         && host.parse::<http::uri::Authority>().is_ok()
 }
 
-/// Select a public HTTP origin without trusting forwarded headers.
-pub fn preview_base(allowed_origins: Option<&str>, host: Option<&str>) -> Option<String> {
-    if let Some(origins) = allowed_origins {
-        for origin in origins.split(',').map(str::trim) {
-            let Ok(url) = url::Url::parse(origin) else {
-                continue;
-            };
-            if matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.path() == "/"
-                && url.query().is_none()
-                && url.fragment().is_none()
-            {
-                return Some(url.origin().ascii_serialization());
-            }
+pub(super) fn configured_browser_origin(allowed_origins: Option<&str>) -> Option<String> {
+    for origin in allowed_origins?.split(',').map(str::trim) {
+        let Ok(url) = url::Url::parse(origin) else {
+            continue;
+        };
+        if matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+        {
+            return Some(url.origin().ascii_serialization());
         }
     }
-    host.filter(|host| valid_preview_host(host))
-        .map(|host| format!("http://{host}"))
+    None
+}
+
+/// Select a public HTTP origin without trusting forwarded headers.
+pub fn preview_base(allowed_origins: Option<&str>, host: Option<&str>) -> Option<String> {
+    configured_browser_origin(allowed_origins).or_else(|| {
+        host.filter(|host| valid_preview_host(host))
+            .map(|host| format!("http://{host}"))
+    })
 }
 
 #[cfg(test)]

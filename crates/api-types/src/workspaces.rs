@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+/// Agent Input writes can send `absolute` to request a configured browser URL.
+pub const INPUT_OWNER_URL_HEADER: &str = "x-bc-input-owner-url";
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DeleteWorkspaceRequest {
     pub local_workspace_id: Uuid,
