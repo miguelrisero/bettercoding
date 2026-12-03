@@ -59,7 +59,6 @@ function storeToScratchData(state: {
   fileSearchRepoId: string | null;
   isLeftSidebarVisible: boolean;
   isRightSidebarVisible: boolean;
-  isTerminalVisible: boolean;
   workspacePanelStates: Record<string, WorkspacePanelState>;
   workspaceFilters: WorkspaceFilterState;
   workspaceSort: WorkspaceSortState;
@@ -90,7 +89,7 @@ function storeToScratchData(state: {
     file_search_repo_id: state.fileSearchRepoId,
     is_left_sidebar_visible: state.isLeftSidebarVisible,
     is_right_sidebar_visible: state.isRightSidebarVisible,
-    is_terminal_visible: state.isTerminalVisible,
+    is_terminal_visible: null,
     workspace_panel_states: workspacePanelStates,
     workspace_filters: {
       project_ids: state.workspaceFilters.projectIds,
@@ -126,7 +125,6 @@ function scratchDataToStore(data: UiPreferencesData): {
   fileSearchRepoId: string | null;
   isLeftSidebarVisible: boolean;
   isRightSidebarVisible: boolean;
-  isTerminalVisible: boolean;
   workspacePanelStates: Record<string, WorkspacePanelState>;
   workspaceFilters: WorkspaceFilterState;
   workspaceSort: WorkspaceSortState;
@@ -180,7 +178,6 @@ function scratchDataToStore(data: UiPreferencesData): {
     fileSearchRepoId: data.file_search_repo_id ?? legacyFileSearchRepoId,
     isLeftSidebarVisible: data.is_left_sidebar_visible ?? true,
     isRightSidebarVisible: data.is_right_sidebar_visible ?? true,
-    isTerminalVisible: data.is_terminal_visible ?? true,
     workspacePanelStates,
     workspaceFilters: {
       projectIds: data.workspace_filters?.project_ids ?? [],
@@ -229,7 +226,6 @@ export function useUiPreferencesScratch() {
     fileSearchRepoId: state.fileSearchRepoId,
     isLeftSidebarVisible: state.isLeftSidebarVisible,
     isRightSidebarVisible: state.isRightSidebarVisible,
-    isTerminalVisible: state.isTerminalVisible,
     workspacePanelStates: state.workspacePanelStates,
     workspaceFilters: state.workspaceFilters,
     workspaceSort: state.workspaceSort,
@@ -261,7 +257,6 @@ export function useUiPreferencesScratch() {
       fileSearchRepoId: currentState.fileSearchRepoId,
       isLeftSidebarVisible: currentState.isLeftSidebarVisible,
       isRightSidebarVisible: currentState.isRightSidebarVisible,
-      isTerminalVisible: currentState.isTerminalVisible,
       workspacePanelStates: currentState.workspacePanelStates,
       workspaceFilters: currentState.workspaceFilters,
       workspaceSort: currentState.workspaceSort,
@@ -309,7 +304,6 @@ export function useUiPreferencesScratch() {
         fileSearchRepoId: serverState.fileSearchRepoId,
         isLeftSidebarVisible: serverState.isLeftSidebarVisible,
         isRightSidebarVisible: serverState.isRightSidebarVisible,
-        isTerminalVisible: serverState.isTerminalVisible,
         workspacePanelStates: serverState.workspacePanelStates,
         workspaceFilters: serverState.workspaceFilters,
         workspaceSort: serverState.workspaceSort,
