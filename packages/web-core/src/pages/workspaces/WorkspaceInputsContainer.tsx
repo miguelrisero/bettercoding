@@ -220,7 +220,7 @@ export function WorkspaceInputsContainer({
           Your decision pages will appear here.
         </p>
       )}
-      <ul className="-mx-half">
+      <ul className="-mx-half dark:space-y-half">
         {(list.data
           ? showDone
             ? list.data.inputs
@@ -229,7 +229,7 @@ export function WorkspaceInputsContainer({
         ).map((detail) => (
           <li key={detail.input.id}>
             <button
-              className={`w-full text-left rounded-md px-half py-base hover:bg-secondary ${focusRing}`}
+              className={`w-full text-left rounded-md px-half py-base hover:bg-secondary dark:border dark:bg-secondary dark:px-base dark:hover:bg-panel ${focusRing}`}
               onClick={() => {
                 window.location.hash = `input=${detail.input.id}`;
               }}
@@ -468,7 +468,7 @@ function InputsDone() {
               )}
             />
           ))}
-          <div className="input-done-check absolute inset-0 grid place-items-center rounded-full bg-success text-white">
+          <div className="input-done-check absolute inset-0 grid place-items-center rounded-full bg-success text-white dark:bg-green-700">
             <CheckIcon className="size-9" weight="bold" />
           </div>
         </div>
@@ -1357,8 +1357,8 @@ function InputBody({
                         className={cn(
                           'flex items-start gap-base rounded-md border p-base cursor-pointer transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-brand',
                           checked
-                            ? 'border-brand bg-secondary'
-                            : 'hover:bg-secondary'
+                            ? 'border-brand bg-secondary dark:bg-panel'
+                            : 'hover:bg-secondary dark:bg-secondary dark:hover:bg-panel'
                         )}
                       >
                         <input
@@ -1376,7 +1376,7 @@ function InputBody({
                         <span className="min-w-0 flex-1 text-high leading-snug">
                           {label}
                           {recommended && (
-                            <span className="mt-1 flex w-fit items-center gap-1 rounded-full bg-brand px-2 py-px text-xs font-medium text-on-brand">
+                            <span className="mt-1 flex w-fit items-center gap-1 rounded-full bg-brand px-2 py-px text-xs font-medium text-on-brand dark:bg-attention dark:text-on-attention">
                               Recommended
                             </span>
                           )}
@@ -1403,7 +1403,7 @@ function InputBody({
                   Reply
                 </span>
                 <textarea
-                  className={`block w-full min-h-28 rounded-md border bg-secondary p-base text-base text-high resize-y ${focusRing}`}
+                  className={`block w-full min-h-28 rounded-md border bg-secondary p-base text-base text-high resize-y dark:border-low ${focusRing}`}
                   disabled={busy}
                   value={draft.text ?? ''}
                   onChange={(e) => {
@@ -1540,14 +1540,14 @@ function InputBody({
                   <p className="text-sm text-low">No answer yet</p>
                 )}
               <button
-                className={`w-full min-h-11 rounded-md bg-brand hover:bg-brand-hover text-on-brand font-medium disabled:opacity-50 ${focusRing} focus-visible:ring-offset-2`}
+                className={`w-full min-h-11 rounded-md bg-brand hover:bg-brand-hover text-on-brand font-medium disabled:opacity-50 dark:rounded-full ${focusRing} focus-visible:ring-offset-2`}
                 disabled={!canSubmit}
                 onClick={() => void submit('close')}
               >
                 Submit and close
               </button>
               <button
-                className={`w-full min-h-11 rounded-md border text-high hover:bg-secondary disabled:opacity-50 ${focusRing}`}
+                className={`w-full min-h-11 rounded-md border text-high hover:bg-secondary disabled:opacity-50 dark:rounded-full dark:bg-secondary dark:hover:bg-panel ${focusRing}`}
                 disabled={!canSubmit}
                 onClick={() => void submit('keep_open')}
               >

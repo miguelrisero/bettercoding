@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,100..700;1,100..700&family=IBM+Plex+Mono:ital,wght@0,100..700;1,100..700&family=JetBrains+Mono:wght@400..700&family=Noto+Emoji:wght@300..700&family=Roboto:wght@500&family=Schibsted+Grotesk:wght@400..700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..700&family=IBM+Plex+Sans:ital,wght@0,100..700;1,100..700&family=IBM+Plex+Mono:ital,wght@0,100..700;1,100..700&family=JetBrains+Mono:wght@400..700&family=Noto+Emoji:wght@300..700&family=Roboto:wght@500&family=Schibsted+Grotesk:wght@400..700&display=swap');
 
 @tailwind base;
 @tailwind components;
@@ -90,30 +90,30 @@ html {
     --text-on-brand: 0 0% 100%;
   }
 
-  /* Dark mode */
+  /* Graphite */
   .dark {
     color-scheme: dark;
-    --app-sans: 'IBM Plex Sans', 'Noto Emoji', sans-serif;
-    --app-mono: 'IBM Plex Mono', monospace;
-    --attention: var(--brand);
-    --text-on-attention: 0 0% 5%;
+    --app-sans: 'Geist', 'IBM Plex Sans', 'Noto Emoji', sans-serif;
+    --app-mono: 'Geist Mono', 'IBM Plex Mono', monospace;
+    --attention: 214 38% 20%;
+    --text-on-attention: 215 100% 75%;
 
     /* Internal variables (dark) - needed for public tokens */
-    --_background: 0 0% 13%;
-    --_foreground: 0 0% 96%;
-    --_primary: 240 4.8% 95.9%;
-    --_primary-foreground: 240 5.9% 10%;
-    --_secondary: 0 0% 12%;
+    --_background: 0 0% 7.1%;
+    --_foreground: 0 0% 92.9%;
+    --_primary: 215 100% 75%;
+    --_primary-foreground: 215 58% 10%;
+    --_secondary: 0 0% 9.4%;
     --_secondary-foreground: 0 0% 77%;
-    --_muted: 0 0% 16%;
+    --_muted: 0 0% 12.2%;
     --_muted-foreground: 0 0% 64%;
-    --_accent: 0 0% 20%;
-    --_accent-foreground: 0 0% 96%;
+    --_accent: 0 0% 16%;
+    --_accent-foreground: 0 0% 92.9%;
     --_destructive: 0 59% 57%;
     --_destructive-foreground: 0 0% 96%;
-    --_border: 0 0% 20%;
-    --_input: 0 0% 20%;
-    --_ring: 0 0% 77%;
+    --_border: 0 0% 22%;
+    --_input: 0 0% 12.2%;
+    --_ring: 215 100% 75%;
 
     /* Status (dark) */
     --_success: 117 38% 50%;
@@ -126,14 +126,14 @@ html {
     --_neutral-foreground: 0 0% 90%;
 
     /* Text (dark) */
-    --text-high: 0 0% 96%;
-    --text-normal: 0 0% 77%;
-    --text-low: 0 0% 56%;
+    --text-high: var(--_foreground);
+    --text-normal: var(--_secondary-foreground);
+    --text-low: var(--_muted-foreground);
 
     /* Background (dark) - with VS Code overrides */
-    --_bg-primary-default: 0 0% 13%;
-    --_bg-secondary-default: 0 0% 11%;
-    --_bg-panel-default: 0 0% 16%;
+    --_bg-primary-default: var(--_background);
+    --_bg-secondary-default: var(--_secondary);
+    --_bg-panel-default: var(--_muted);
     --bg-primary: var(--vscode-editor-background, var(--_bg-primary-default));
     --bg-secondary: var(
       --vscode-editorWidget-background,
@@ -142,17 +142,17 @@ html {
     --bg-panel: var(--vscode-input-background, var(--_bg-panel-default));
 
     /* Accent (dark) */
-    --brand: 25 82% 54%;
-    --brand-hover: 25 75% 62%;
-    --brand-secondary: 25 82% 37%;
-    --error: 0 59% 57%;
-    --success: 117 38% 50%;
-    --merged: 271 81% 66%;
+    --brand: var(--_primary);
+    --brand-hover: 215 100% 83%;
+    --brand-secondary: 215 76% 65%;
+    --error: 0 76% 69%;
+    --success: 117 38% 62%;
+    --merged: 271 81% 76%;
 
     /* Text on accent */
-    --text-on-brand: 0 0% 100%;
+    --text-on-brand: var(--_primary-foreground);
     /* Console (dark) */
-    --_console-background: 0 0% 0%;
+    --_console-background: 0 0% 5.1%;
     --_console-foreground: 210 40% 98%;
     --_console-success: 138.5 76.5% 47.7%;
     --_console-error: 0 84.2% 60.2%;
@@ -447,6 +447,16 @@ html {
       linear-gradient(#fff 0 0);
     -webkit-mask-composite: xor;
     mask-composite: exclude;
+  }
+
+  .dark .chat-box-running::before {
+    animation: none;
+    background: hsl(var(--border));
+  }
+
+  .dark .create-issue-attention::before {
+    animation-iteration-count: 1;
+    background-color: hsl(var(--attention));
   }
 
   @media (prefers-reduced-motion: reduce) {
