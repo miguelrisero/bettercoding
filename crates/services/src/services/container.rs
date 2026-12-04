@@ -1409,17 +1409,16 @@ pub trait ContainerService {
             Ok(process) => process,
             Err(error) => {
                 // The row can exist even when creating its repo state fails.
-                if identity_required {
-                    if let Err(update_error) = ExecutionProcess::update_completion(
+                if identity_required
+                    && let Err(update_error) = ExecutionProcess::update_completion(
                         &self.db().pool,
                         execution_id,
                         ExecutionProcessStatus::Failed,
                         Some(ExecutionProcess::FAILED_BEFORE_LAUNCH),
                     )
                     .await
-                    {
-                        tracing::error!(%execution_id, %update_error, "Failed to record a pre-launch setup error");
-                    }
+                {
+                    tracing::error!(%execution_id, %update_error, "Failed to record a pre-launch setup error");
                 }
                 return Err(error.into());
             }
