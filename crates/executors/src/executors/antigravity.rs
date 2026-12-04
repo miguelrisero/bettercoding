@@ -16,7 +16,7 @@ use workspace_utils::{log_msg::LogMsg, msg_store::MsgStore};
 
 use super::{
     AvailabilityInfo, BaseCodingAgent, ExecutorError, SpawnedChild, StandardCodingAgentExecutor,
-    cli::{CliLaunchSpec, CliPromptArg, CliResume},
+    cli::{CliLaunchSpec, CliPromptArg, CliResume, MAX_PROMPT_ARG_BYTES, prompt_flag_fits},
 };
 use crate::{
     command::CommandParts,
@@ -35,15 +35,25 @@ pub const PROGRAM: &str = "agy";
 pub const UNVERIFIED_CONVERSATION: &str = "BetterCoding cannot verify the Antigravity conversation and model. Resume in agy or start a new BetterCoding session.";
 const DEFAULT_MODEL: &str = "gemini-4-neon-xhigh";
 const SESSION_FLAG: &str = "--conversation";
-const MAX_PROMPT_BYTES: usize = 100_000;
+const MANAGED_PROMPT_FLAG: &str = "--print";
+pub const CLI_PROMPT_FLAG: &str = "--prompt-interactive";
 
-pub fn validate_prompt(prompt: &str) -> Result<(), ExecutorError> {
-    if prompt.len() > MAX_PROMPT_BYTES || prompt.contains('\0') {
-        return Err(ExecutorError::InvalidPrompt(
-            "Antigravity prompts must fit in 100,000 bytes and contain no NUL characters.".into(),
-        ));
+fn validate_flag_prompt(flag: &str, prompt: &str) -> Result<(), ExecutorError> {
+    if !prompt_flag_fits(flag, prompt.len()) || prompt.contains('\0') {
+        return Err(ExecutorError::InvalidPrompt(format!(
+            "Shorten the Antigravity prompt to {} bytes or fewer. Remove any NUL characters.",
+            MAX_PROMPT_ARG_BYTES - flag.len() - 2,
+        )));
     }
     Ok(())
+}
+
+pub fn validate_prompt(prompt: &str) -> Result<(), ExecutorError> {
+    validate_flag_prompt(MANAGED_PROMPT_FLAG, prompt)
+}
+
+pub fn validate_cli_prompt(prompt: &str) -> Result<(), ExecutorError> {
+    validate_flag_prompt(CLI_PROMPT_FLAG, prompt.trim())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
@@ -69,7 +79,7 @@ impl Antigravity {
         args.extend([
             "--output-format".into(),
             "stream-json".into(),
-            format!("--print={prompt}"),
+            format!("{MANAGED_PROMPT_FLAG}={prompt}"),
         ]);
         args
     }
@@ -81,20 +91,15 @@ impl Antigravity {
         session: Option<Uuid>,
         env: &ExecutionEnv,
     ) -> Result<SpawnedChild, ExecutorError> {
-        let child = async {
-            validate_prompt(prompt)?;
-            let (program, args) =
-                CommandParts::new(PROGRAM.into(), self.managed_args(prompt, session))
-                    .into_resolved()
-                    .await?;
-            let configure = |cmd: &mut Command| env.apply_to_command(cmd);
-            validate_launch(&program, self.model(), cwd, configure).await?;
-            let mut cmd = agent_command(&program, cwd, configure);
-            cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-            env.spawn_group(&mut cmd).map(Into::into)
-        }
-        .await;
-        child.map_err(|error| ExecutorError::FailedBeforeLaunch(Box::new(error)))
+        validate_prompt(prompt)?;
+        let (program, args) = CommandParts::new(PROGRAM.into(), self.managed_args(prompt, session))
+            .into_resolved()
+            .await?;
+        let configure = |cmd: &mut Command| env.apply_to_command(cmd);
+        validate_launch(&program, self.model(), cwd, configure).await?;
+        let mut cmd = agent_command(&program, cwd, configure);
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        env.spawn_group(&mut cmd).map(Into::into)
     }
 }
 
@@ -224,7 +229,7 @@ impl StandardCodingAgentExecutor for Antigravity {
         Some(
             CliLaunchSpec::new(PROGRAM, self.args())
                 .with_resume(CliResume::Flag(SESSION_FLAG.into()))
-                .with_prompt_arg(CliPromptArg::Flag("--prompt-interactive".into())),
+                .with_prompt_arg(CliPromptArg::Flag(CLI_PROMPT_FLAG.into())),
         )
     }
 
@@ -417,16 +422,23 @@ mod tests {
 
     #[test]
     fn antigravity_prompt_checks_bytes_and_nul() {
-        let prompt = "é".repeat(MAX_PROMPT_BYTES / 2);
-        assert!(validate_prompt(&prompt).is_ok());
-        assert!(matches!(
-            validate_prompt(&(prompt + "x")),
-            Err(ExecutorError::InvalidPrompt(_))
-        ));
-        assert!(matches!(
-            validate_prompt("a\0b"),
-            Err(ExecutorError::InvalidPrompt(_))
-        ));
+        for (flag, validate) in [
+            (
+                MANAGED_PROMPT_FLAG,
+                validate_prompt as fn(&str) -> Result<(), ExecutorError>,
+            ),
+            (CLI_PROMPT_FLAG, validate_cli_prompt),
+        ] {
+            let limit = MAX_PROMPT_ARG_BYTES - flag.len() - 2;
+            let prompt = "é".repeat(limit / 2) + &"x".repeat(limit % 2);
+            let prompt_arg = format!("{flag}={prompt}");
+            assert_eq!(prompt_arg.len() + 1, MAX_PROMPT_ARG_BYTES);
+            assert!(validate(&prompt).is_ok());
+            assert!(validate(&format!("{prompt}x")).is_err());
+            assert!(validate("a\0b").is_err());
+            let padded = format!(" {prompt}\n");
+            assert_eq!(validate(&padded).is_ok(), flag == CLI_PROMPT_FLAG);
+        }
     }
 
     #[tokio::test]

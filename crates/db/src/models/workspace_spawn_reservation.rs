@@ -103,12 +103,21 @@ impl WorkspaceSpawnReservation {
         workspace_id: Uuid,
         fence: &str,
     ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+        Self::renew_cli_for(db, workspace_id, fence, Self::DEFAULT_TTL).await
+    }
+
+    pub async fn renew_cli_for<'e>(
+        db: impl sqlx::SqliteExecutor<'e>,
+        workspace_id: Uuid,
+        fence: &str,
+        ttl: Duration,
+    ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
         sqlx::query_scalar(
             "UPDATE workspace_spawn_reservations SET expires_at = datetime('now', 'subsec', ?) \
              WHERE workspace_id = ? AND holder = 'cli' AND fence = ? \
                AND julianday(expires_at) > julianday('now') RETURNING expires_at",
         )
-        .bind(format!("+{} seconds", Self::DEFAULT_TTL.num_seconds()))
+        .bind(format!("+{} seconds", ttl.num_seconds()))
         .bind(workspace_id)
         .bind(fence)
         .fetch_optional(db)

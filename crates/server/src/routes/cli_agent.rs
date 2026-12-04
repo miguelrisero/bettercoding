@@ -113,6 +113,7 @@ pub(super) struct CliContext {
     pub(super) program: String,
     pub(super) workspace_name: Option<String>,
     pub(super) working_dir: std::path::PathBuf,
+    session_id: Option<Uuid>,
     resume_session_id: Option<String>,
     executor_active: bool,
     pub(super) spec: executors::executors::cli::CliLaunchSpec,
@@ -213,6 +214,7 @@ async fn cli_context_from_pool(
         program: spec.program.clone(),
         workspace_name: workspace.name,
         working_dir,
+        session_id: session.as_ref().map(|session| session.id),
         resume_session_id: (!executor_active).then_some(known_session_id).flatten(),
         executor_active,
         spec,
@@ -319,7 +321,8 @@ async fn restart_agent(
     };
 
     let pool = &deployment.db().pool;
-    let needs_fence = guarded || context.program == executors::executors::antigravity::PROGRAM;
+    let antigravity = context.program == executors::executors::antigravity::PROGRAM;
+    let needs_fence = guarded || antigravity;
     let reservation = if needs_fence {
         Some(
             WorkspaceSpawnReservation::acquire(pool, workspace_id, SpawnReservationHolder::Cli)
@@ -340,8 +343,9 @@ async fn restart_agent(
                     "A headless run still owns this conversation".into(),
                 ));
             }
-            if context.program == executors::executors::antigravity::PROGRAM
-                && (current.resume_session_id != context.resume_session_id
+            if antigravity
+                && (current.session_id != context.session_id
+                    || current.resume_session_id != context.resume_session_id
                     || current.spec != context.spec
                     || current.working_dir != context.working_dir)
             {
@@ -365,7 +369,7 @@ async fn restart_agent(
         } else {
             None
         };
-        let spec = terminal::prepare_cli_launch_spec(
+        let mut spec = terminal::prepare_cli_launch_spec(
             pool,
             context.spec,
             workspace_id,
@@ -382,6 +386,26 @@ async fn restart_agent(
             .await
             .map_err(|error| ApiError::from_pty_or(error, ApiError::BadGateway))?,
             None => None,
+        };
+        let agy_receipt = if antigravity {
+            let (Some(session_id), Some(reservation)) = (context.session_id, reservation.as_ref())
+            else {
+                return Err(ApiError::Conflict(
+                    "No Antigravity launch reservation is available. Reopen the terminal.".into(),
+                ));
+            };
+            Some(
+                terminal::agy_launch_attempt(
+                    pool,
+                    &mut spec,
+                    session_id,
+                    context.resume_session_id.clone(),
+                    reservation,
+                )
+                .await?,
+            )
+        } else {
+            None
         };
         let bootstrap =
             cli_restart_bootstrap(&spec, context.resume_session_id.as_deref(), resume.as_ref());
@@ -417,6 +441,12 @@ async fn restart_agent(
             Ok(pane) => pane,
             Err(error) => {
                 // An ambiguous transport failure can leave the helper running.
+                if antigravity {
+                    helper_owns_reservation = !matches!(
+                        error,
+                        PtyError::CliRespawnRejected(_) | PtyError::AgentRunning
+                    );
+                }
                 if let Some(attempt) = &resume {
                     if matches!(
                         error,
@@ -441,7 +471,14 @@ async fn restart_agent(
             helper_owns_reservation = !matches!(error, PtyError::ClaudeResumeBlocked(_));
             return Err(ApiError::from_pty_or(error, ApiError::BadGateway));
         }
-        if let Some(binding) =
+        if let Some(receipt) = agy_receipt {
+            if let Err(error) =
+                local_deployment::pty::wait_for_agy_pane_receipt(receipt.path()).await
+            {
+                helper_owns_reservation = !matches!(error, PtyError::AgyLaunchRejected(_));
+                return Err(ApiError::BadGateway(error.to_string()));
+            }
+        } else if let Some(binding) =
             CliPaneBinding::find_active_for_workspace(&deployment.db().pool, workspace_id).await?
         {
             CliPaneBinding::record_launch(
@@ -561,6 +598,7 @@ mod tests {
             program: "agy".into(),
             workspace_name: None,
             working_dir: "synthetic".into(),
+            session_id: None,
             resume_session_id: None,
             executor_active: false,
             spec: executors::executors::cli::CliLaunchSpec::new("agy", vec![]),

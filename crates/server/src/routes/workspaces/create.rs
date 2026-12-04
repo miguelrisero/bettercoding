@@ -256,7 +256,7 @@ pub async fn create_and_start_workspace(
 
     executor_config
         .executor
-        .validate_prompt(&workspace_prompt)
+        .validate_cli_prompt(&workspace_prompt)
         .map_err(ApiError::Executor)?;
     let mut managed_workspace = deployment
         .workspace_manager()

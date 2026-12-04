@@ -129,6 +129,13 @@ impl BaseCodingAgent {
         self == Self::Antigravity
     }
 
+    pub fn validate_cli_prompt(self, prompt: &str) -> Result<(), ExecutorError> {
+        match self {
+            Self::Antigravity => antigravity::validate_cli_prompt(prompt),
+            _ => Ok(()),
+        }
+    }
+
     pub fn validate_prompt(self, prompt: &str) -> Result<(), ExecutorError> {
         match self {
             Self::Antigravity => antigravity::validate_prompt(prompt),

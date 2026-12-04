@@ -10,8 +10,14 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use db::models::workspace_spawn_reservation::WorkspaceSpawnReservation;
-use executors::executors::cli::{CliContinue, CliLaunchSpec, CliPromptArg, CliResume};
+use db::models::{
+    cli_pane_binding::{CliPaneBinding, CliPaneBoundVia},
+    workspace_spawn_reservation::WorkspaceSpawnReservation,
+};
+use executors::executors::cli::{
+    CliContinue, CliLaunchPermit, CliLaunchSpec, CliPromptArg, CliResume, MAX_PROMPT_ARG_BYTES,
+    prompt_flag_fits,
+};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -126,6 +132,9 @@ fn cli_bootstrap_with_exit(
             shell_single_quote(notice)
         );
     }
+    if spec.program == executors::executors::antigravity::PROGRAM {
+        return agy_cli_bootstrap(spec, prompt_file);
+    }
     let prog = shell_single_quote(spec.executable.as_deref().unwrap_or(&spec.program));
     let label = shell_single_quote(&spec.program);
     // The program plus the flags every launch form carries (resume included).
@@ -237,11 +246,7 @@ fn cli_bootstrap_with_exit(
             }
             CliPromptArg::Flag(flag) => {
                 let flag = shell_single_quote(flag);
-                if spec.program == executors::executors::antigravity::PROGRAM {
-                    format!(r#"bc_p="$(cat {qfile})" && rm -f -- {qfile} && {base} {flag}="$bc_p""#)
-                } else {
-                    format!(r#"{read_rm} {base} {flag}="$bc_p""#)
-                }
+                format!(r#"{read_rm} {base} {flag}="$bc_p""#)
             }
             // No CLI way to seed the prompt — start the TUI and rely on a
             // post-launch keystroke delivery (loop automation / send-keys).
@@ -279,22 +284,20 @@ fn cli_bootstrap_with_exit(
     } else {
         format!(" {on_exit}")
     };
-    let checked_launch = if spec.program == executors::executors::antigravity::PROGRAM {
-        let check = std::env::current_exe().ok().and_then(|path| {
-            let helper = shell_single_quote(path.to_str()?);
-            let model = shell_single_quote(spec.base_args.get(1)?);
-            Some(format!("{helper} {AGY_VALIDATE_COMMAND} {prog} {model}"))
-        });
-        match check {
-            Some(check) => format!("if {check}; then {launch}; fi"),
-            None => "printf '%s\\n' 'Cannot validate Antigravity in this pane.' >&2".into(),
-        }
-    } else {
-        launch
-    };
     format!(
-        r#"{env}if command -v {prog} >/dev/null 2>&1; then {checked_launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
+        r#"{env}if command -v {prog} >/dev/null 2>&1; then {launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
     )
+}
+
+fn agy_cli_bootstrap(spec: &CliLaunchSpec, prompt_file: Option<&Path>) -> String {
+    let command = (|| {
+        let helper = std::env::current_exe().ok()?;
+        let permit = serde_json::to_string(spec.launch_permit.as_ref()?).ok()?;
+        let args = [helper.to_str()?, AGY_LAUNCH_COMMAND, spec.executable.as_deref()?, spec.base_args.get(1)?, &permit, prompt_file.map_or(Some(""), Path::to_str)?];
+        Some(args.into_iter().map(shell_single_quote).collect::<Vec<_>>().join(" "))
+    })().unwrap_or_else(|| "printf '%s\\n' 'Cannot prepare Antigravity. Exit the shell and reopen the terminal to retry.' >&2".into());
+    let env = cli_bootstrap_environment(spec);
+    format!(r#"{env}{command}; exec "${{SHELL:-/bin/sh}}""#)
 }
 
 fn cli_bootstrap_environment(spec: &CliLaunchSpec) -> String {
@@ -316,7 +319,36 @@ fn cli_bootstrap_environment(spec: &CliLaunchSpec) -> String {
 }
 
 const CLAUDE_RESUME_COMMAND: &str = "claude-resume";
-const AGY_VALIDATE_COMMAND: &str = "validate-agy-launch";
+const AGY_LAUNCH_COMMAND: &str = "launch-agy-pane";
+const AGY_LAUNCH_UNKNOWN: &str = "Antigravity launch could not be confirmed. Check the terminal before retrying. Any parked prompt remains saved.";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum AgyPaneReceipt {
+    Started,
+    Rejected(String),
+    Uncertain,
+}
+
+/// The receipt confirms whether the native executable received its arguments.
+pub async fn wait_for_agy_pane_receipt(path: &Path) -> Result<(), PtyError> {
+    tokio::time::timeout(std::time::Duration::from_secs(22), async {
+        loop {
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|_| PtyError::AgyLaunchUncertain)?;
+            if let Ok(receipt) = serde_json::from_slice(&bytes) {
+                return match receipt {
+                    AgyPaneReceipt::Started => Ok(()),
+                    AgyPaneReceipt::Rejected(message) => Err(PtyError::AgyLaunchRejected(message)),
+                    AgyPaneReceipt::Uncertain => Err(PtyError::AgyLaunchUncertain),
+                };
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or(Err(PtyError::AgyLaunchUncertain))
+}
 const CLAUDE_RESUME_BLOCKED: i32 = 125;
 #[cfg(target_os = "linux")]
 const CLAUDE_CONFIRMATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -984,38 +1016,67 @@ fn read_claude_pane(
 }
 
 impl crate::LocalDeployment {
-    /// Run the probes inside the pane, after applying the launch environment.
-    pub fn dispatch_agy_launch_validation() {
+    /// Validate and start Antigravity with the pane's working directory and environment.
+    pub fn dispatch_agy_pane_launch() {
         let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() != Some(std::ffi::OsStr::new(AGY_VALIDATE_COMMAND)) {
+        if args.next().as_deref() != Some(std::ffi::OsStr::new(AGY_LAUNCH_COMMAND)) {
             return;
         }
+        let mut receipt = None;
+        let mut launch_possible = false;
         let result = (|| -> anyhow::Result<()> {
-            let (Some(program), Some(model), None) = (args.next(), args.next(), args.next()) else {
+            let (Some(program), Some(model), Some(permit), Some(prompt_file), None) = (
+                args.next(),
+                args.next(),
+                args.next(),
+                args.next(),
+                args.next(),
+            ) else {
                 anyhow::bail!("Missing Antigravity launch parameters");
             };
-            let program = PathBuf::from(program);
+            let permit: CliLaunchPermit = serde_json::from_str(
+                permit
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid launch permit"))?,
+            )?;
+            receipt = Some(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&permit.receipt)?,
+            );
+            let prompt_file = (!prompt_file.is_empty()).then(|| PathBuf::from(prompt_file));
             let model = model
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("Invalid Antigravity model"))?;
-            anyhow::ensure!(
-                program.is_absolute(),
-                "Antigravity executable must be an absolute path"
-            );
-            let cwd = std::env::current_dir()?;
-            tokio::runtime::Builder::new_current_thread()
+            let mut child = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(executors::executors::antigravity::validate_launch(
-                    &program,
+                .block_on(start_agy_pane(
+                    Path::new(&program),
                     model,
-                    &cwd,
-                    |_| {},
+                    &permit,
+                    prompt_file.as_deref(),
+                    &mut launch_possible,
                 ))?;
+            if let Some(file) = receipt.take() {
+                let _ = serde_json::to_writer(file, &AgyPaneReceipt::Started);
+            }
+            child.wait()?;
             Ok(())
         })();
         if let Err(error) = result {
-            eprintln!("Antigravity launch blocked: {error}");
+            let message = format!(
+                "Antigravity launch failed: {error}. Check the terminal before retrying. Any parked prompt remains saved."
+            );
+            eprintln!("{message}");
+            if let Some(file) = receipt {
+                let status = if launch_possible {
+                    AgyPaneReceipt::Uncertain
+                } else {
+                    AgyPaneReceipt::Rejected(message)
+                };
+                let _ = serde_json::to_writer(file, &status);
+            }
             std::process::exit(1);
         }
         std::process::exit(0);
@@ -1025,6 +1086,116 @@ impl crate::LocalDeployment {
     pub fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
         dispatch_claude_resume(init_warnings);
     }
+}
+
+async fn start_agy_pane(
+    program: &Path,
+    model: &str,
+    permit: &CliLaunchPermit,
+    prompt_file: Option<&Path>,
+    launch_possible: &mut bool,
+) -> anyhow::Result<std::process::Child> {
+    use db::models::{
+        execution_process::{AntigravityContinuation, ExecutionProcess},
+        session::Session,
+    };
+    use executors::executors::antigravity::{self, CLI_PROMPT_FLAG};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    anyhow::ensure!(
+        program.is_absolute() && permit.database.is_absolute(),
+        "Invalid Antigravity launch paths"
+    );
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&permit.database)
+                .busy_timeout(std::time::Duration::from_secs(2)),
+        )
+        .await?;
+    anyhow::ensure!(
+        WorkspaceSpawnReservation::valid_cli_expiry(&pool, permit.workspace_id, &permit.fence)
+            .await?
+            .is_some(),
+        "The Antigravity launch reservation expired"
+    );
+    antigravity::validate_launch(program, model, &std::env::current_dir()?, |_| {}).await?;
+    let mut command = std::process::Command::new(program);
+    command.args(["--model", model]);
+    if let Some(id) = &permit.resume_id {
+        anyhow::ensure!(
+            prompt_file.is_none(),
+            "A parked prompt needs manual delivery after resume"
+        );
+        command.args(["--conversation", id]);
+    }
+    let prompt = prompt_file.map(std::fs::read_to_string).transpose()?;
+    if let Some(prompt) = &prompt {
+        antigravity::validate_cli_prompt(prompt)?;
+        command.arg(format!("{CLI_PROMPT_FLAG}={}", prompt.trim()));
+    }
+
+    // The writer lock keeps the continuation reads and binding write consistent.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    anyhow::ensure!(
+        Session::find_by_id(&pool, permit.session_id)
+            .await?
+            .is_some_and(|session| {
+                session.workspace_id == permit.workspace_id
+                    && session.executor.as_deref() == Some("ANTIGRAVITY")
+            }),
+        "The Antigravity session changed"
+    );
+    anyhow::ensure!(
+        !ExecutionProcess::has_running_coding_agent_for_session(&pool, permit.session_id).await?,
+        "A managed run still owns the conversation"
+    );
+    let bound_via = match (
+        ExecutionProcess::antigravity_continuation(&pool, permit.session_id).await?,
+        &permit.resume_id,
+    ) {
+        (
+            AntigravityContinuation::Verified {
+                id,
+                model: verified_model,
+            },
+            Some(expected),
+        ) if &id == expected && verified_model == model => CliPaneBoundVia::CliResume,
+        (AntigravityContinuation::FirstTurn, None) if prompt.is_none() => CliPaneBoundVia::CliFresh,
+        (AntigravityContinuation::PendingCliFirstTurn, None) if prompt.is_some() => {
+            let parked = Session::peek_pending_cli_prompt(&pool, permit.session_id).await?;
+            anyhow::ensure!(
+                parked.as_deref().map(str::trim) == prompt.as_deref().map(str::trim),
+                "The parked prompt changed"
+            );
+            CliPaneBoundVia::CliFresh
+        }
+        _ => anyhow::bail!("{}", antigravity::UNVERIFIED_CONVERSATION),
+    };
+    anyhow::ensure!(
+        WorkspaceSpawnReservation::renew_cli(&mut *tx, permit.workspace_id, &permit.fence)
+            .await?
+            .is_some(),
+        "The Antigravity launch reservation expired"
+    );
+    // Record uncertainty before spawn. A lost helper receipt cannot erase this evidence.
+    CliPaneBinding::record_launch_in(
+        &mut tx,
+        permit.workspace_id,
+        permit.session_id,
+        None,
+        bound_via,
+    )
+    .await?;
+    *launch_possible = true;
+    tx.commit().await?;
+    let child = command.spawn()?;
+    if let Some(path) = prompt_file {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(child)
 }
 
 fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
@@ -2166,7 +2337,7 @@ fn clear_parent_claude_session_env() -> String {
 /// `MAX_ARG_STRLEN` (~131072 bytes); a conservative cap keeps clear of `E2BIG`
 /// (and of macOS's smaller shared `ARG_MAX`). Larger prompts are delivered
 /// post-launch by paste instead (see [`cli_prompt_fits_inline`]).
-const MAX_INLINE_PROMPT_BYTES: usize = 100_000;
+const MAX_INLINE_PROMPT_BYTES: usize = MAX_PROMPT_ARG_BYTES - 1;
 
 /// The resume id that will actually drive a resume launch: only a strict UUID
 /// may ever be interpolated into the bootstrap shell string (agent session ids
@@ -2183,7 +2354,8 @@ fn active_resume_id(resume_session_id: Option<&str>) -> Option<&str> {
 /// argv entry and is capped; `Unsupported` has no launch-time transport at all.
 fn cli_prompt_fits_inline(prompt_arg: &CliPromptArg, byte_len: usize) -> bool {
     match prompt_arg {
-        CliPromptArg::Positional | CliPromptArg::Flag(_) => byte_len <= MAX_INLINE_PROMPT_BYTES,
+        CliPromptArg::Positional => byte_len <= MAX_INLINE_PROMPT_BYTES,
+        CliPromptArg::Flag(flag) => prompt_flag_fits(flag, byte_len),
         CliPromptArg::Unsupported => false,
     }
 }
@@ -5118,6 +5290,10 @@ pub enum PtyError {
     CreateFailed(String),
     #[error("{0}")]
     CliRespawnRejected(String),
+    #[error("{0}")]
+    AgyLaunchRejected(String),
+    #[error("{}", AGY_LAUNCH_UNKNOWN)]
+    AgyLaunchUncertain,
     /// A live agent owns the pane that a restart would replace.
     #[error("The agent is already running in this workspace")]
     AgentRunning,
@@ -6633,6 +6809,14 @@ mod tests {
             .with_prompt_arg(CliPromptArg::Flag("--prompt-interactive".into()));
         let executable = "/synthetic path/owner's tools/agy";
         spec.executable = Some(executable.into());
+        spec.launch_permit = Some(CliLaunchPermit {
+            database: "/synthetic/db.sqlite".into(),
+            workspace_id: Uuid::nil(),
+            session_id: Uuid::new_v4(),
+            fence: "fixture-fence".into(),
+            resume_id: None,
+            receipt: "/synthetic/receipt".into(),
+        });
         let quoted = shell_single_quote(executable);
         let first = cli_bootstrap(
             &spec,
@@ -6642,20 +6826,16 @@ mod tests {
             None,
         );
         assert_eq!(spec.program, "agy");
-        assert!(first.contains(&format!("command -v {quoted}")));
-        let probe = first
-            .find(&format!("{AGY_VALIDATE_COMMAND} {quoted} 'fixture-model'"))
-            .unwrap();
-        assert!(probe < first.find("cat '/synthetic/prompt'").unwrap());
-        assert!(first.contains(&format!(
-            r#"{quoted} '--model' 'fixture-model' '--prompt-interactive'="$bc_p""#
-        )));
-        assert!(first.contains("' 'agy'"));
+        let invocation = format!("'{AGY_LAUNCH_COMMAND}' {quoted} 'fixture-model'");
+        assert!(first.contains(&invocation));
+        assert!(first.contains("'/synthetic/prompt'"));
+        assert!(!first.contains("--prompt-interactive"));
         let id = "11111111-1111-4111-8111-111111111111";
+        spec.launch_permit.as_mut().unwrap().resume_id = Some(id.into());
         let resume = cli_restart_bootstrap(&spec, Some(id), None);
-        assert!(resume.contains(&format!(
-            "{quoted} '--model' 'fixture-model' --conversation {id}"
-        )));
+        assert!(resume.contains(&invocation));
+        assert!(resume.contains(id));
+        assert!(!resume.contains("/synthetic/prompt"));
         assert!(!resume.contains("||"));
     }
 
@@ -6677,7 +6857,133 @@ mod tests {
         assert!(bootstrap.contains("exec \"${SHELL:-/bin/sh}\""));
         assert!(!bootstrap.contains("fixture-model"));
         assert!(!bootstrap.contains("/fixture/prompt"));
-        assert!(!bootstrap.contains(AGY_VALIDATE_COMMAND));
+        assert!(!bootstrap.contains(AGY_LAUNCH_COMMAND));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_rejected_probe_creates_no_launch_history() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use db::models::{
+            session::{CreateSession, Session},
+            workspace::{CreateWorkspace, Workspace},
+            workspace_spawn_reservation::SpawnReservationHolder,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("db.sqlite");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&database)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        db::run_migrations_for_tests(&pool).await.unwrap();
+        let workspace_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "main".into(),
+                name: None,
+            },
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        Session::create(
+            &pool,
+            &CreateSession {
+                executor: Some("ANTIGRAVITY".into()),
+                name: None,
+            },
+            session_id,
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        Session::set_pending_cli_prompt(&pool, session_id, "fixture prompt")
+            .await
+            .unwrap();
+        let reservation =
+            WorkspaceSpawnReservation::acquire(&pool, workspace_id, SpawnReservationHolder::Cli)
+                .await
+                .unwrap()
+                .unwrap();
+        let program = dir.path().join("agy");
+        std::fs::write(&program, "#!/bin/sh\ncase \"$1\" in\n--version) printf '1.5.23\\n';;\nmodels) printf 'other-model\\tOther\\n';;\n*) exit 7;;\nesac\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let permit = CliLaunchPermit {
+            database,
+            workspace_id,
+            session_id,
+            fence: reservation.fence,
+            resume_id: None,
+            receipt: dir.path().join("receipt"),
+        };
+        let mut launch_possible = false;
+        let prompt_path = dir.path().join("prompt");
+        std::fs::write(&prompt_path, "fixture prompt").unwrap();
+        let result = start_agy_pane(
+            &program,
+            "fixture-model",
+            &permit,
+            Some(&prompt_path),
+            &mut launch_possible,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("the model probe accepted an unavailable model");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("model fixture-model is unavailable")
+        );
+        assert!(!launch_possible);
+        assert!(
+            !CliPaneBinding::has_launch_history(&pool, session_id)
+                .await
+                .unwrap()
+        );
+        assert!(prompt_path.is_file());
+        assert_eq!(
+            Session::peek_pending_cli_prompt(&pool, session_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("fixture prompt")
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_receipt_distinguishes_rejection_from_uncertainty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipt");
+        assert!(matches!(
+            wait_for_agy_pane_receipt(&path).await,
+            Err(PtyError::AgyLaunchUncertain)
+        ));
+        for receipt in [
+            AgyPaneReceipt::Rejected("probe rejected".into()),
+            AgyPaneReceipt::Uncertain,
+            AgyPaneReceipt::Started,
+        ] {
+            std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            let outcome = wait_for_agy_pane_receipt(&path).await;
+            match receipt {
+                AgyPaneReceipt::Rejected(expected) => assert!(
+                    matches!(outcome, Err(PtyError::AgyLaunchRejected(message)) if message == expected)
+                ),
+                AgyPaneReceipt::Uncertain => {
+                    assert!(matches!(outcome, Err(PtyError::AgyLaunchUncertain)))
+                }
+                AgyPaneReceipt::Started => assert!(outcome.is_ok()),
+            }
+        }
     }
 
     #[tokio::test]

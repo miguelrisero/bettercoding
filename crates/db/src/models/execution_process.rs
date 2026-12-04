@@ -647,7 +647,7 @@ impl ExecutionProcess {
         }
         let process_id: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM execution_processes WHERE session_id = ? AND run_reason = 'codingagent' \
-             AND (exit_code IS NOT ? OR status != 'failed') ORDER BY created_at DESC, rowid DESC LIMIT 1",
+             AND (exit_code IS NOT ? OR status NOT IN ('failed', 'killed') OR dropped) ORDER BY created_at DESC, rowid DESC LIMIT 1",
         ).bind(session_id).bind(Self::FAILED_BEFORE_LAUNCH).fetch_optional(pool).await?;
         let Some(process_id) = process_id else {
             return Ok(
@@ -978,7 +978,16 @@ mod tests {
         ExecutionProcess::update_completion(
             &pool,
             followup_id,
-            ExecutionProcessStatus::Failed,
+            ExecutionProcessStatus::Killed,
+            Some(ExecutionProcess::FAILED_BEFORE_LAUNCH),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state().await.unwrap(), verified);
+        ExecutionProcess::update_completion(
+            &pool,
+            followup_id,
+            ExecutionProcessStatus::Killed,
             None,
         )
         .await

@@ -39,6 +39,13 @@ pub enum CliPromptArg {
     Unsupported,
 }
 
+/// Conservative budget for one prompt argument, including its terminating NUL.
+pub const MAX_PROMPT_ARG_BYTES: usize = 100_001;
+
+pub fn prompt_flag_fits(flag: &str, prompt_bytes: usize) -> bool {
+    prompt_bytes <= MAX_PROMPT_ARG_BYTES.saturating_sub(flag.len().saturating_add(2))
+}
+
 /// How to launch the agent's TUI when there's nothing explicit to resume and no
 /// initial prompt — i.e. reconnecting to a workspace whose tmux session died.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +63,17 @@ pub enum CliContinue {
     Shell { notice: String },
 }
 
+/// The reserved workspace and session for a launch that records durable history.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CliLaunchPermit {
+    pub database: std::path::PathBuf,
+    pub workspace_id: uuid::Uuid,
+    pub session_id: uuid::Uuid,
+    pub fence: String,
+    pub resume_id: Option<String>,
+    pub receipt: std::path::PathBuf,
+}
+
 /// A fully-resolved recipe for launching one agent's interactive CLI in a tmux
 /// pane. Built by [`StandardCodingAgentExecutor::interactive_cli_spec`] from the
 /// agent's already-overridden config; consumed by the tmux bootstrap.
@@ -67,6 +85,8 @@ pub struct CliLaunchSpec {
     pub program: String,
     /// Absolute executable validated by the launcher, when required.
     pub executable: Option<String>,
+    /// The in-pane launch permit, when the agent requires one.
+    pub launch_permit: Option<CliLaunchPermit>,
     /// Flags applied to every launch form except the resume-by-subcommand form
     /// (model / reasoning effort / sandbox / approval / autonomy / cwd …).
     /// Returned as discrete argv entries; the bootstrap shell-quotes each.
@@ -91,6 +111,7 @@ impl CliLaunchSpec {
         Self {
             program: program.into(),
             executable: None,
+            launch_permit: None,
             base_args,
             session_args: Vec::new(),
             short_tmp: None,

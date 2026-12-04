@@ -2410,13 +2410,25 @@ impl ContainerService for LocalContainerService {
         execution_process: &ExecutionProcess,
         executor_action: &ExecutorAction,
     ) -> Result<(), ContainerError> {
+        use executors::executors::ExecutorError;
+
+        let track_identity = executor_action
+            .base_executor()
+            .is_some_and(BaseCodingAgent::requires_verified_cli_identity);
+        let before_launch = |error| {
+            if track_identity {
+                ContainerError::FailedBeforeLaunch(Box::new(error))
+            } else {
+                error
+            }
+        };
         let id = execution_process.id;
         let pending = self.pending_starts.read().await.get(&id).cloned();
         if pending
             .as_ref()
             .is_some_and(|start| start.cancel.is_cancelled())
         {
-            return Err(executors::executors::ExecutorError::StartCancelled.into());
+            return Err(before_launch(ExecutorError::StartCancelled.into()));
         }
         // Get the worktree path
         let container_ref = workspace
@@ -2424,7 +2436,8 @@ impl ContainerService for LocalContainerService {
             .as_ref()
             .ok_or(ContainerError::Other(anyhow!(
                 "Container ref not found for workspace"
-            )))?;
+            )))
+            .map_err(before_launch)?;
         let current_dir = PathBuf::from(container_ref);
 
         let approvals_service: Arc<dyn ExecutorApprovalService> =
@@ -2445,12 +2458,9 @@ impl ContainerService for LocalContainerService {
             .as_ref()
             .and_then(|start| start.spawn_notice.clone());
         let prepared = match pending.as_ref().and_then(|start| start.prepared.as_ref()) {
-            Some(slot) => Some(
-                slot.lock()
-                    .await
-                    .take()
-                    .ok_or_else(|| anyhow!("Prepared retry launch already used"))?,
-            ),
+            Some(slot) => Some(slot.lock().await.take().ok_or_else(|| {
+                before_launch(anyhow!("Prepared retry launch already used").into())
+            })?),
             None => None,
         };
         let result = if let Some(launch) = prepared {
@@ -2461,7 +2471,10 @@ impl ContainerService for LocalContainerService {
             )
             .await
         } else {
-            let mut env = self.execution_env(workspace, &current_dir).await?;
+            let mut env = self
+                .execution_env(workspace, &current_dir)
+                .await
+                .map_err(before_launch)?;
             if let Some(notice) = notice {
                 env.set_spawn_notice(id, notice);
             }
@@ -2490,9 +2503,10 @@ impl ContainerService for LocalContainerService {
                 (*child, Some(error))
             }
             Err(error) => {
-                if pending
-                    .as_ref()
-                    .is_some_and(|start| start.cancel.is_cancelled())
+                if !track_identity
+                    && pending
+                        .as_ref()
+                        .is_some_and(|start| start.cancel.is_cancelled())
                 {
                     return Err(executors::executors::ExecutorError::StartCancelled.into());
                 }

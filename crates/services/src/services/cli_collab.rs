@@ -1323,12 +1323,9 @@ impl CliCollabService {
                     .is_some();
                 let cancelled = cancel.is_cancelled()
                     || error.chain().any(|source| {
-                        matches!(
-                            source.downcast_ref::<super::container::ContainerError>(),
-                            Some(super::container::ContainerError::ExecutorError(
-                                executors::executors::ExecutorError::StartCancelled
-                            ))
-                        )
+                        source
+                            .downcast_ref::<super::container::ContainerError>()
+                            .is_some_and(super::container::ContainerError::start_cancelled)
                     });
                 let restore_failure = (!cancelled)
                     .then(|| transcript_restore_failure(&error))

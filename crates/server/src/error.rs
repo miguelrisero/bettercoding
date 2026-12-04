@@ -186,6 +186,7 @@ impl From<ContainerError> for ApiError {
             ContainerError::ExecutionProcess(e) => ApiError::ExecutionProcess(e),
             ContainerError::ExecutorError(e) => ApiError::Executor(e),
             ContainerError::Worktree(e) => e.into(),
+            ContainerError::FailedBeforeLaunch(error) => (*error).into(),
             other => ApiError::Container(other),
         }
     }
@@ -566,6 +567,9 @@ impl IntoResponse for ApiError {
             }
             ApiError::Pty(PtyError::SessionClosed) => {
                 ErrorInfo::with_status(StatusCode::GONE, "PtyError", "PTY session closed.")
+            }
+            ApiError::Pty(PtyError::AgyLaunchRejected(_) | PtyError::AgyLaunchUncertain) => {
+                ErrorInfo::conflict("AntigravityLaunch", self.to_string())
             }
             ApiError::Pty(_) => ErrorInfo::internal("PtyError"),
 
