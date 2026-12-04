@@ -290,6 +290,7 @@ fn generate_types_content() -> String {
         executors::executors::BaseAgentCapability::decl(),
         executors::executors::claude::ClaudeEffort::decl(),
         executors::executors::claude::ClaudeCode::decl(),
+        executors::executors::antigravity::Antigravity::decl(),
         executors::executors::codex::Codex::decl(),
         executors::executors::codex::SandboxMode::decl(),
         executors::executors::codex::AskForApproval::decl(),
@@ -384,6 +385,10 @@ fn generate_schemas() -> Result<HashMap<&'static str, String>, serde_json::Error
     // // Generate schemas for all executor types
     println!("Generating JSON schemas…");
     let schemas: HashMap<&str, String> = HashMap::from([
+        (
+            "antigravity",
+            generate_json_schema::<executors::executors::antigravity::Antigravity>()?,
+        ),
         (
             "claude_code",
             generate_json_schema::<executors::executors::claude::ClaudeCode>()?,

@@ -14,7 +14,10 @@ use db::{
         claude_session_link::ClaudeSessionLink,
         cli_pane_binding::{CliPaneBinding, is_codex_thread_id},
         coding_agent_turn::CodingAgentTurn,
-        execution_process::{ExecutionProcess, ExecutionProcessRunReason, ExecutionProcessStatus},
+        execution_process::{
+            AntigravityContinuation, ExecutionProcess, ExecutionProcessRunReason,
+            ExecutionProcessStatus,
+        },
         session::Session,
         session_queued_message::{
             ABNORMAL_EXECUTOR_QUEUE_HOLD, QueuedMessageSource, QueuedMessageState,
@@ -25,7 +28,10 @@ use db::{
     },
 };
 use executors::{
-    executors::claude::{RETRY_RESERVATION_TTL, RETRY_RESTORE_TIMEOUT},
+    executors::{
+        antigravity::UNVERIFIED_CONVERSATION,
+        claude::{RETRY_RESERVATION_TTL, RETRY_RESTORE_TIMEOUT},
+    },
     profile::ExecutorConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -311,6 +317,10 @@ pub enum CliCollabError {
     ClaudeTranscriptRestore(String),
     #[error("Claude retry preflight failed: {0}")]
     RetryPreflight(String),
+    #[error("{0}")]
+    FollowUpNotSupported(String),
+    #[error(transparent)]
+    InvalidPrompt(#[from] executors::executors::ExecutorError),
     #[error("queued message {0} lost its executor dispatch claim")]
     ExecutorClaimLost(Uuid),
     #[error("executor dispatch task failed: {0}")]
@@ -598,6 +608,9 @@ impl CliCollabService {
             return WriterLease::Busy;
         };
 
+        if session.executor.as_deref() == Some("ANTIGRAVITY") {
+            return WriterLease::CliAmbiguous;
+        }
         let Some(binding) = binding.filter(|binding| binding.session_id == session.id) else {
             return WriterLease::CliAmbiguous;
         };
@@ -674,6 +687,7 @@ impl CliCollabService {
         replace: bool,
         dispatch_context: Option<RetryDispatchContext>,
     ) -> Result<DispatchOutcome, CliCollabError> {
+        executor_config.executor.validate_prompt(&prompt)?;
         let guard = self.session_lock(session.id).await.lock_owned().await;
         if dispatch_context.is_some() && needs_retry_preflight(&executor_config) {
             let existing = SessionQueuedMessage::find_active(&self.db.pool, session.id).await?;
@@ -940,6 +954,7 @@ impl CliCollabService {
         source: QueuedMessageSource,
         replace: bool,
     ) -> Result<StoreQueuedMessageResult, CliCollabError> {
+        executor_config.executor.validate_prompt(prompt)?;
         let config = serde_json::to_string(executor_config)?;
         let dispatch_context = dispatch_context.map(serde_json::to_string).transpose()?;
         Ok(SessionQueuedMessage::store_with_context(
@@ -1114,6 +1129,25 @@ impl CliCollabService {
         }
 
         let claim = async {
+            if executor_config.executor.requires_verified_cli_identity()
+                && matches!(
+                    ExecutionProcess::antigravity_continuation(&self.db.pool, session.id).await?,
+                    AntigravityContinuation::Unverified
+                        | AntigravityContinuation::PendingCliFirstTurn
+                )
+            {
+                if let Some(row) = &existing {
+                    SessionQueuedMessage::set_failure_reason_for_snapshot(
+                        &self.db.pool,
+                        row,
+                        UNVERIFIED_CONVERSATION,
+                    )
+                    .await?;
+                }
+                return Err(CliCollabError::FollowUpNotSupported(
+                    UNVERIFIED_CONVERSATION.into(),
+                ));
+            }
             if let Some(retry) = guarded_retry {
                 let launch = self
                     .dispatcher
@@ -1289,12 +1323,9 @@ impl CliCollabService {
                     .is_some();
                 let cancelled = cancel.is_cancelled()
                     || error.chain().any(|source| {
-                        matches!(
-                            source.downcast_ref::<super::container::ContainerError>(),
-                            Some(super::container::ContainerError::ExecutorError(
-                                executors::executors::ExecutorError::StartCancelled
-                            ))
-                        )
+                        source
+                            .downcast_ref::<super::container::ContainerError>()
+                            .is_some_and(super::container::ContainerError::start_cancelled)
                     });
                 let restore_failure = (!cancelled)
                     .then(|| transcript_restore_failure(&error))
@@ -1714,7 +1745,10 @@ impl CliCollabService {
             return Ok(false);
         };
         if row.state != QueuedMessageState::Queued
-            || row.failure_reason.as_deref() == Some(RESTORE_QUEUE_HOLD)
+            || matches!(
+                row.failure_reason.as_deref(),
+                Some(RESTORE_QUEUE_HOLD | UNVERIFIED_CONVERSATION)
+            )
         {
             return Ok(false);
         }
@@ -3917,6 +3951,83 @@ mod tests {
             "do not paste ambiguously"
         );
         assert!(transport_state.lock().unwrap().pasted_prompts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn antigravity_follow_up_refuses_a_released_cli_first_pane() {
+        let (db, workspace, mut session) = fixture().await;
+        let executor = BaseCodingAgent::Antigravity;
+        Session::update_executor(&db.pool, session.id, &executor.to_string())
+            .await
+            .unwrap();
+        session.executor = Some(executor.to_string());
+        Session::set_cli_model_effort(&db.pool, session.id, Some("fixture-model"), None)
+            .await
+            .unwrap();
+        let binding = CliPaneBinding::record_launch(
+            &db.pool,
+            workspace.id,
+            session.id,
+            None,
+            CliPaneBoundVia::CliFresh,
+        )
+        .await
+        .unwrap();
+        CliPaneBinding::release(&db.pool, binding.id).await.unwrap();
+        let (service, _) = service(db.clone(), report(false, Some(false), SidEvidence::Unknown));
+
+        let result = service
+            .dispatch_gate(
+                &session,
+                "follow-up".into(),
+                ExecutorConfig::new(executor),
+                QueuedMessageSource::Ui,
+                false,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(CliCollabError::FollowUpNotSupported(reason)) if reason == UNVERIFIED_CONVERSATION)
+        );
+        assert!(
+            SessionQueuedMessage::find_active(&db.pool, session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            WorkspaceSpawnReservation::acquire(&db.pool, workspace.id, SpawnReservationHolder::Cli)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_oversized_prompt_creates_no_queue_row() {
+        let (db, _, session) = fixture().await;
+        let (service, _) = service(db.clone(), report(false, Some(false), SidEvidence::Unknown));
+        let config = ExecutorConfig::new(BaseCodingAgent::Antigravity);
+        let prompt = "x".repeat(100_001);
+        let result = service
+            .queue_message(
+                &session,
+                prompt.clone(),
+                config.clone(),
+                QueuedMessageSource::Ui,
+                false,
+            )
+            .await;
+        assert!(matches!(result, Err(CliCollabError::InvalidPrompt(_))));
+        let result = service
+            .dispatch_gate(&session, prompt, config, QueuedMessageSource::Ui, false)
+            .await;
+        assert!(matches!(result, Err(CliCollabError::InvalidPrompt(_))));
+        assert!(
+            SessionQueuedMessage::find_active(&db.pool, session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

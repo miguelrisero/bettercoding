@@ -88,7 +88,14 @@ impl ExecutorAction {
     ) -> Result<SpawnedChild, ExecutorError> {
         let mut env = env.clone();
         env.start_cancel = start_cancel;
-        env.check_start_cancel()?;
+        if self
+            .base_executor()
+            .is_some_and(BaseCodingAgent::requires_verified_cli_identity)
+        {
+            env.track_launch_attempt();
+        }
+        env.check_start_cancel()
+            .map_err(|error| env.startup_error(error))?;
         #[cfg(target_os = "linux")]
         if self.claude_resume_id().is_some() {
             env.claude_resume_budget = Some(budget);
@@ -96,9 +103,54 @@ impl ExecutorAction {
             return self.spawn(current_dir, approvals, &env).await;
         }
         let _ = inventory_hint;
-        tokio::time::timeout(budget, self.spawn(current_dir, approvals, &env))
-            .await
-            .map_err(|_| ExecutorError::LaunchTimeout)?
+        let launch = tokio::time::timeout(budget, self.spawn(current_dir, approvals, &env));
+        let result = if self
+            .base_executor()
+            .is_some_and(BaseCodingAgent::requires_verified_cli_identity)
+            && let Some(cancel) = &env.start_cancel
+        {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ok(Err(ExecutorError::StartCancelled)),
+                result = launch => result,
+            }
+        } else {
+            launch.await
+        };
+        result
+            .unwrap_or(Err(ExecutorError::LaunchTimeout))
+            .map_err(|error| env.startup_error(error))
+    }
+
+    pub fn validate_prompt(&self) -> Result<(), ExecutorError> {
+        match self.typ() {
+            ExecutorActionType::CodingAgentInitialRequest(request) => {
+                request.base_executor().validate_prompt(&request.prompt)
+            }
+            ExecutorActionType::CodingAgentFollowUpRequest(request) => {
+                request.base_executor().validate_prompt(&request.prompt)
+            }
+            ExecutorActionType::ReviewRequest(request) => {
+                request.base_executor().validate_prompt(&request.prompt)
+            }
+            ExecutorActionType::ScriptRequest(_) => Ok(()),
+        }
+    }
+
+    pub fn with_resolved_model(mut self) -> Self {
+        let config = match &mut self.typ {
+            ExecutorActionType::CodingAgentInitialRequest(request) => &mut request.executor_config,
+            ExecutorActionType::CodingAgentFollowUpRequest(request) => &mut request.executor_config,
+            _ => return self,
+        };
+        if config.model_id.is_none()
+            && let Some(agent) =
+                crate::profile::ExecutorConfigs::get_cached().get_coding_agent(&config.profile_id())
+        {
+            use crate::executors::StandardCodingAgentExecutor;
+            config.model_id = agent.get_preset_options().model_id;
+        }
+        self
     }
 
     pub fn base_executor(&self) -> Option<BaseCodingAgent> {

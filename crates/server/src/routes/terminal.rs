@@ -16,7 +16,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use db::models::{
     claude_session_link::{ClaudeSessionBoundVia, ClaudeSessionLink},
     cli_pane_binding::{CliPaneBinding, CliPaneBoundVia},
-    execution_process::ExecutionProcess,
+    execution_process::{AntigravityContinuation, ExecutionProcess},
     session::Session,
     workspace::Workspace,
     workspace_cli_activity::{
@@ -29,7 +29,10 @@ use deployment::Deployment;
 use executors::{
     actions::ExecutorActionType,
     bettercoding_skill::claude_plugin_args,
-    executors::{BaseCodingAgent, StandardCodingAgentExecutor, cli::CliLaunchSpec},
+    executors::{
+        BaseCodingAgent, StandardCodingAgentExecutor,
+        cli::{CliContinue, CliLaunchPermit, CliLaunchSpec},
+    },
     profile::{ExecutorConfig, ExecutorConfigs},
 };
 use local_deployment::pty::{
@@ -40,7 +43,7 @@ use local_deployment::pty::{
     confirmed_claude_still_in_pane, kill_cli_tmux_session, locate_cli_tmux_target,
     remove_cli_prompt_file, remove_cli_resume_ready_file, route_followup_prompt,
     route_initial_prompt, selected_confirmed_claude_pane, send_cli_keys_to_confirmed_claude,
-    send_cli_keys_to_live_agent, workspace_claude_resume,
+    send_cli_keys_to_live_agent, wait_for_agy_pane_receipt, workspace_claude_resume,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -217,6 +220,19 @@ pub(super) async fn prepare_cli_launch_spec(
     {
         spec.short_tmp =
             Some(workspace_manager::WorkspaceManager::ensure_short_tmp(pool, workspace_id).await?);
+    }
+    if spec.program == executors::executors::antigravity::PROGRAM {
+        let program = utils::shell::resolve_executable_path(&spec.program)
+            .await
+            .ok_or_else(|| {
+                ApiError::BadRequest("Install Antigravity CLI (agy) on this host.".into())
+            })?;
+        let program = std::path::absolute(program)?;
+        let executable = program.to_str().ok_or_else(|| {
+            ApiError::BadRequest("The Antigravity executable path must be valid UTF-8.".into())
+        })?;
+        // Validate this executable in the pane before the bootstrap reads the prompt.
+        spec.executable = Some(executable.to_owned());
     }
     // Codex reports its state through the same hook endpoint, registered
     // inline with `-c` so neither ~/.codex nor the worktree is touched.
@@ -915,6 +931,50 @@ struct CliAttach {
     command: PtyCommand,
     prompt_delivery: Option<PromptDelivery>,
     registration: Option<CliLaunchRegistration>,
+    agy_receipt: Option<tempfile::NamedTempFile>,
+    notice: Option<&'static str>,
+}
+
+pub(super) async fn agy_launch_attempt(
+    pool: &SqlitePool,
+    spec: &mut CliLaunchSpec,
+    session_id: Uuid,
+    resume_id: Option<String>,
+    reservation: &WorkspaceSpawnReservation,
+) -> Result<tempfile::NamedTempFile, ApiError> {
+    let filename = pool.connect_options().get_filename().to_owned();
+    let database = std::path::absolute(filename)?;
+    let receipt_dir = spec
+        .short_tmp
+        .as_deref()
+        .or_else(|| database.parent())
+        .ok_or_else(|| ApiError::Conflict("No Antigravity launch directory is available".into()))?;
+    let receipt = tempfile::Builder::new()
+        .prefix("agy-launch-")
+        .tempfile_in(receipt_dir)?;
+    // Cover both pane probes and the tmux startup window with this exact fence.
+    if WorkspaceSpawnReservation::renew_cli_for(
+        pool,
+        reservation.workspace_id,
+        &reservation.fence,
+        chrono::Duration::seconds(40),
+    )
+    .await?
+    .is_none()
+    {
+        return Err(ApiError::Conflict(
+            "The Antigravity launch reservation expired. Retry the launch.".into(),
+        ));
+    }
+    spec.launch_permit = Some(CliLaunchPermit {
+        database,
+        workspace_id: reservation.workspace_id,
+        session_id,
+        fence: reservation.fence.clone(),
+        resume_id,
+        receipt: receipt.path().to_owned(),
+    });
+    Ok(receipt)
 }
 
 pub(super) async fn claude_resume_attempt(
@@ -987,6 +1047,15 @@ async fn spawn_cli_terminal(
             reservation.as_ref(),
         )
         .await?;
+        if background
+            && let PtyCommand::TmuxCli { spec, .. } = &attach.command
+            && let CliContinue::Shell { notice } = &spec.continue_fallback
+        {
+            return Err(ApiError::Conflict(notice.clone()));
+        }
+        if background && let Some(notice) = attach.notice {
+            return Err(ApiError::Conflict(notice.into()));
+        }
         let resume_attempt = match &attach.command {
             PtyCommand::TmuxCli { claude_resume, .. } => claude_resume.clone(),
             PtyCommand::Shell => None,
@@ -1028,9 +1097,14 @@ async fn spawn_cli_terminal(
             attach.command,
             attach.prompt_delivery,
             attach.registration,
+            attach.agy_receipt.as_ref().map(|file| file.path()),
             socket,
         )
         .await;
+        if attach.agy_receipt.is_some() {
+            // A missing receipt cannot release a fence that a pane helper may still own.
+            helper_owns_reservation = matches!(&spawned, Err(error) if !matches!(error, ApiError::Pty(PtyError::AgyLaunchRejected(_))));
+        }
         if let Some(attempt) = resume_attempt {
             helper_owns_reservation = attempt.pty_started();
             if !helper_owns_reservation {
@@ -1044,7 +1118,8 @@ async fn spawn_cli_terminal(
                 helper_owns_reservation = false;
             }
         }
-        let spawned = spawned?;
+        let mut spawned = spawned?;
+        spawned.notice = attach.notice;
         if cli_tmux_available()
             && let Err(error) = deployment
                 .pty()
@@ -1087,6 +1162,38 @@ async fn spawn_cli_terminal(
     }
     result
 }
+
+fn manual_cli_recovery(
+    workspace_id: Uuid,
+    working_dir: PathBuf,
+    connect_hidden: bool,
+    notice: &str,
+) -> CliAttach {
+    let mut spec = CliLaunchSpec::new(executors::executors::antigravity::PROGRAM, vec![]);
+    spec.continue_fallback = CliContinue::Shell {
+        notice: notice.into(),
+    };
+    CliAttach {
+        working_dir,
+        command: PtyCommand::TmuxCli {
+            workspace_id,
+            attach_only: false,
+            resume_session_id: None,
+            claude_resume: None,
+            busy_wait_for_resume: false,
+            initial_prompt: None,
+            deferred_prompt_pending: false,
+            connect_hidden,
+            spec,
+        },
+        prompt_delivery: None,
+        registration: None,
+        agy_receipt: None,
+        notice: None,
+    }
+}
+
+const AGY_PARKED_PROMPT_RECOVERY: &str = "The Antigravity prompt remains saved. Check the conversation in agy. Enter the prompt there manually if it has not arrived.";
 
 async fn prepare_cli_attach(
     deployment: &DeploymentImpl,
@@ -1143,13 +1250,53 @@ async fn prepare_cli_attach(
         }
         None => (false, None),
     };
-    let resume_session_id = (!executor_active)
+    let mut resume_session_id = (!executor_active)
         .then(|| known_claude_session_id.clone())
         .flatten();
     let tmux_available = cli_tmux_available();
     let attach_only = tmux_available
         && (reservation.is_none() || cli_tmux_session_exists_checked(workspace.id).await?);
-    if tmux_available && !attach_only {
+    let antigravity_session = session
+        .as_ref()
+        .filter(|session| session.executor.as_deref() == Some("ANTIGRAVITY"));
+    let mut verified_model = None;
+    if tmux_available
+        && !attach_only
+        && let Some(session) = antigravity_session
+    {
+        if executor_active {
+            return Err(ApiError::Conflict(
+                "Wait for the Antigravity run to finish before opening the CLI pane.".into(),
+            ));
+        }
+        match ExecutionProcess::antigravity_continuation(pool, session.id).await? {
+            AntigravityContinuation::Verified { id, model } => {
+                resume_session_id = Some(id);
+                verified_model = Some(model);
+            }
+            AntigravityContinuation::FirstTurn | AntigravityContinuation::PendingCliFirstTurn => {
+                resume_session_id = None;
+            }
+            AntigravityContinuation::Unverified => {
+                let mut notice =
+                    executors::executors::antigravity::UNVERIFIED_CONVERSATION.to_owned();
+                if Session::peek_pending_cli_prompt_for_workspace(pool, workspace.id)
+                    .await?
+                    .is_some()
+                {
+                    notice.push(' ');
+                    notice.push_str(AGY_PARKED_PROMPT_RECOVERY);
+                }
+                return Ok(manual_cli_recovery(
+                    workspace.id,
+                    dir,
+                    connect_hidden,
+                    &notice,
+                ));
+            }
+        }
+    }
+    if tmux_available && !attach_only && antigravity_session.is_none() {
         let launch_session = session.as_ref().ok_or_else(|| {
             ApiError::BadRequest(
                 "CLI mode requires a BetterCoding session for this workspace".to_string(),
@@ -1195,7 +1342,19 @@ async fn prepare_cli_attach(
             Some(claim) => {
                 match Session::peek_pending_cli_prompt_for_workspace(pool, workspace.id).await {
                     Ok(Some((owning_session_id, prompt))) => {
-                        Some((prompt, claim, owning_session_id))
+                        let selected_id = session.as_ref().map(|session| session.id);
+                        if selected_id != Some(owning_session_id)
+                            && (antigravity_session.is_some()
+                                || Session::find_by_id(pool, owning_session_id)
+                                    .await?
+                                    .is_some_and(|session| {
+                                        session.executor.as_deref() == Some("ANTIGRAVITY")
+                                    }))
+                        {
+                            None
+                        } else {
+                            Some((prompt, claim, owning_session_id))
+                        }
                     }
                     // Nothing parked: release the claim (drop).
                     Ok(None) => None,
@@ -1239,7 +1398,8 @@ async fn prepare_cli_attach(
         }
         Err(e) => return Err(e.into()),
     };
-    let spec = if attach_only || !tmux_available {
+    let model_id = verified_model.or(model_id);
+    let mut spec = if attach_only || !tmux_available {
         resolve_cli_agent_spec(session.as_ref(), model_id, reasoning_id, &dir)
     } else {
         resolve_cli_launch_spec(
@@ -1268,6 +1428,7 @@ async fn prepare_cli_attach(
     // Either way the parked prompt is cleared only after delivery is
     // confirmed.
     let mut baked_prompt = None;
+    let mut notice = None;
     let mut deferred_prompt_pending = CliPaneBinding::find_active_for_workspace(pool, workspace.id)
         .await?
         .is_some_and(|binding| {
@@ -1286,7 +1447,9 @@ async fn prepare_cli_attach(
             .as_deref()
             .is_some_and(|id| Uuid::parse_str(id).is_ok());
         let fresh_launch = !resume_will_apply && !attach_only && !busy_claude;
-        let routed = if fresh_launch {
+        let routed = if antigravity_session.is_some() {
+            route_agy_parked_prompt(&peeked, fresh_launch)
+        } else if fresh_launch {
             route_initial_prompt(Some(peeked.clone()), &spec.prompt_arg)
         } else {
             route_followup_prompt(&peeked)
@@ -1319,6 +1482,17 @@ async fn prepare_cli_attach(
                     program: spec.program.clone(),
                     claim,
                 });
+            }
+            CliPromptRouting::Deferred(_) if antigravity_session.is_some() => {
+                if fresh_launch {
+                    return Ok(manual_cli_recovery(
+                        workspace.id,
+                        dir,
+                        connect_hidden,
+                        AGY_PARKED_PROMPT_RECOVERY,
+                    ));
+                }
+                notice = Some(AGY_PARKED_PROMPT_RECOVERY);
             }
             CliPromptRouting::Deferred(prompt) => {
                 // Request the bare-TUI bootstrap whenever a resume won't
@@ -1380,6 +1554,19 @@ async fn prepare_cli_attach(
             }
             None => None,
         };
+    let agy_receipt = match (antigravity_session, reservation) {
+        (Some(session), Some(reservation)) if tmux_available && !attach_only => Some(
+            agy_launch_attempt(
+                pool,
+                &mut spec,
+                session.id,
+                resume_session_id.clone(),
+                reservation,
+            )
+            .await?,
+        ),
+        _ => None,
+    };
     Ok(CliAttach {
         working_dir: dir,
         command: PtyCommand::TmuxCli {
@@ -1395,7 +1582,21 @@ async fn prepare_cli_attach(
         },
         prompt_delivery,
         registration: cli_launch_registration,
+        agy_receipt,
+        notice,
     })
+}
+
+fn route_agy_parked_prompt(prompt: &str, fresh_launch: bool) -> CliPromptRouting {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        CliPromptRouting::None
+    } else if fresh_launch && executors::executors::antigravity::validate_cli_prompt(prompt).is_ok()
+    {
+        CliPromptRouting::Baked(prompt.into())
+    } else {
+        CliPromptRouting::Deferred(prompt.into())
+    }
 }
 
 async fn terminal_ws(
@@ -1471,6 +1672,7 @@ async fn terminal_ws(
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await
             }
@@ -1540,6 +1742,7 @@ struct SpawnedTerminal {
     output_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     tripwire_session: String,
     cleanup: TerminalCleanup,
+    notice: Option<&'static str>,
 }
 
 struct TerminalCleanup(local_deployment::pty::PtyService, Uuid);
@@ -1552,6 +1755,7 @@ impl Drop for TerminalCleanup {
 
 /// Spawn the PTY for an attach, register a fresh CLI launch, and start
 /// delivering the parked prompt it carries. Errors close the local PTY client.
+#[allow(clippy::too_many_arguments)]
 async fn spawn_terminal(
     deployment: &DeploymentImpl,
     working_dir: PathBuf,
@@ -1559,6 +1763,7 @@ async fn spawn_terminal(
     command: PtyCommand,
     prompt_delivery: Option<PromptDelivery>,
     cli_launch_registration: Option<CliLaunchRegistration>,
+    agy_receipt: Option<&Path>,
     socket: Option<&mut MaybeSignedWebSocket>,
 ) -> Result<SpawnedTerminal, ApiError> {
     let (cols, rows) = dimensions;
@@ -1666,7 +1871,23 @@ async fn spawn_terminal(
         }
     }
 
-    if let Some(delivery) = prompt_delivery {
+    if let Some(receipt) = agy_receipt {
+        let result = wait_for_agy_pane_receipt(receipt).await;
+        if let Some(delivery) = prompt_delivery {
+            remove_cli_prompt_file(delivery.workspace_id);
+            if result.is_ok()
+                && let Err(error) = Session::clear_pending_cli_prompt(
+                    &deployment.db().pool,
+                    delivery.clear_session_id,
+                    &delivery.peeked,
+                )
+                .await
+            {
+                tracing::warn!(%error, "The Antigravity prompt was delivered but remains parked");
+            }
+        }
+        result?;
+    } else if let Some(delivery) = prompt_delivery {
         let workspace_id = delivery.workspace_id;
         if matches!(wait_for_cli_session(workspace_id).await, Ok(true)) {
             // Confirm delivery and clear the parked prompt in the background so
@@ -1757,11 +1978,12 @@ async fn spawn_terminal(
         output_rx,
         tripwire_session,
         cleanup,
+        notice: None,
     })
 }
 
 async fn handle_terminal_ws(
-    socket: MaybeSignedWebSocket,
+    mut socket: MaybeSignedWebSocket,
     deployment: DeploymentImpl,
     spawned: SpawnedTerminal,
 ) {
@@ -1770,7 +1992,21 @@ async fn handle_terminal_ws(
         output_rx,
         tripwire_session,
         cleanup: _cleanup,
+        notice,
     } = spawned;
+
+    if let Some(notice) = notice {
+        let output = TerminalMessage::Output {
+            data: BASE64.encode(format!("\r\n{notice}\r\n")),
+        };
+        let frame = serde_json::to_string(&output).unwrap_or_default();
+        if send_terminal_message(&mut socket, Message::Text(frame.into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
 
     // FIX 4 input tripwire — bounds and rationale live on `AttachInputTripwire`.
     let mut tripwire = AttachInputTripwire::new(tripwire_session, session_id);
@@ -2318,8 +2554,7 @@ pub(crate) async fn send_text_to_cli_agent(
 
     let no_agent = || {
         ApiError::Conflict(
-            "No live Claude Code or Codex agent is running in this workspace's CLI pane"
-                .to_string(),
+            "No live coding agent is running in this workspace's CLI pane".to_string(),
         )
     };
     let target = locate_cli_tmux_target(workspace_id)
@@ -2327,6 +2562,9 @@ pub(crate) async fn send_text_to_cli_agent(
         .ok_or_else(no_agent)?;
     match send_cli_keys_to_live_agent(&target, &programs, text).await {
         None => Err(no_agent()),
+        Some(CliSendResult::UnverifiedConversation) => Err(ApiError::Conflict(
+            executors::executors::antigravity::UNVERIFIED_CONVERSATION.into(),
+        )),
         Some(CliSendResult::NotDelivered) => Err(ApiError::BadGateway(
             "tmux did not confirm the paste; check the CLI pane before sending again".to_string(),
         )),
@@ -2403,8 +2641,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        MAX_CLI_SEND_BYTES, cli_mcp_servers, codex_lean_mcp_args_for, lean_mcp_names,
-        validate_cli_send_text,
+        AGY_PARKED_PROMPT_RECOVERY, CliContinue, CliPromptRouting, MAX_CLI_SEND_BYTES, PathBuf,
+        PtyCommand, cli_mcp_servers, codex_lean_mcp_args_for, lean_mcp_names, manual_cli_recovery,
+        route_agy_parked_prompt, validate_cli_send_text,
     };
 
     #[test]
@@ -2692,6 +2931,44 @@ mod tests {
             .await
             .unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn antigravity_deferred_prompt_remains_parked_for_manual_delivery() {
+        let sid = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let pool = pool_with_session(sid, workspace_id).await;
+        let prompt = "synthetic prompt";
+        Session::set_pending_cli_prompt(&pool, sid, prompt)
+            .await
+            .unwrap();
+        assert_eq!(
+            route_agy_parked_prompt(prompt, false),
+            CliPromptRouting::Deferred(prompt.into())
+        );
+        let oversized = "x".repeat(100_000);
+        assert_eq!(
+            route_agy_parked_prompt(&oversized, true),
+            CliPromptRouting::Deferred(oversized)
+        );
+        let recovery = manual_cli_recovery(
+            workspace_id,
+            PathBuf::from("fixture"),
+            false,
+            AGY_PARKED_PROMPT_RECOVERY,
+        );
+        assert!(
+            matches!(recovery.command, PtyCommand::TmuxCli { spec, initial_prompt: None, .. } if matches!(&spec.continue_fallback, CliContinue::Shell { notice } if notice == AGY_PARKED_PROMPT_RECOVERY))
+        );
+        assert!(recovery.prompt_delivery.is_none());
+        assert!(recovery.agy_receipt.is_none());
+        assert_eq!(
+            Session::peek_pending_cli_prompt(&pool, sid)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(prompt)
+        );
     }
 
     #[tokio::test]

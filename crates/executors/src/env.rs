@@ -86,6 +86,7 @@ pub struct ExecutionEnv {
     pub(crate) claude_inventory_hint: Option<PathBuf>,
     pub(crate) start_cancel: Option<crate::executors::CancellationToken>,
     spawn_notice: Option<(uuid::Uuid, watch::Sender<Option<uuid::Uuid>>)>,
+    launch_attempted: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) stall_claude_launch: bool,
     pub repo_context: RepoContext,
@@ -108,6 +109,7 @@ impl ExecutionEnv {
             claude_inventory_hint: None,
             start_cancel: None,
             spawn_notice: None,
+            launch_attempted: None,
             #[cfg(all(test, target_os = "linux"))]
             stall_claude_launch: false,
             repo_context,
@@ -131,11 +133,31 @@ impl ExecutionEnv {
         self.spawn_notice = Some((id, notice));
     }
 
+    pub(crate) fn track_launch_attempt(&mut self) {
+        self.launch_attempted = Some(Default::default());
+    }
+
+    pub(crate) fn startup_error(&self, error: ExecutorError) -> ExecutorError {
+        if self
+            .launch_attempted
+            .as_ref()
+            .is_some_and(|attempted| !attempted.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            ExecutorError::FailedBeforeLaunch(Box::new(error))
+        } else {
+            error
+        }
+    }
+
     pub(crate) fn spawn_group(
         &self,
         command: &mut Command,
     ) -> Result<command_group::AsyncGroupChild, ExecutorError> {
         self.check_start_cancel()?;
+        // A group spawn can fail after the OS creates the process.
+        if let Some(attempted) = &self.launch_attempted {
+            attempted.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let child = command.group_spawn_no_window()?;
         if let Some((id, notice)) = &self.spawn_notice {
             notice.send_replace(Some(*id));
@@ -224,6 +246,75 @@ pub fn strip_parent_claude_session_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn antigravity_managed_start_cancellation_has_no_spawn_notice() {
+        use crate::{
+            actions::{
+                ExecutorAction, ExecutorActionType, coding_agent_initial::CodingAgentInitialRequest,
+            },
+            approvals::NoopExecutorApprovalService,
+            executors::{BaseCodingAgent, CancellationToken},
+            profile::ExecutorConfig,
+        };
+
+        let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+        let (notice, spawned) = watch::channel(None);
+        env.set_spawn_notice(uuid::Uuid::new_v4(), notice);
+        let action = ExecutorAction::new(
+            ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
+                executor_config: ExecutorConfig::new(BaseCodingAgent::Antigravity),
+                prompt: "fixture prompt".into(),
+                working_dir: None,
+            }),
+            None,
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = action
+            .spawn_with_budget(
+                std::path::Path::new("."),
+                std::sync::Arc::new(NoopExecutorApprovalService),
+                &env,
+                std::time::Duration::from_secs(30),
+                None,
+                Some(cancel),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ExecutorError::FailedBeforeLaunch(error)) if matches!(*error, ExecutorError::StartCancelled))
+        );
+        assert!(spawned.borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_timeout_preserve_only_confirmed_no_start() {
+        let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+        env.track_launch_attempt();
+        let cancel = crate::executors::CancellationToken::new();
+        cancel.cancel();
+        env.start_cancel = Some(cancel);
+        let mut command = Command::new("unused-test-program");
+        let Err(error) = env.spawn_group(&mut command) else {
+            panic!("cancelled spawn started");
+        };
+        assert!(
+            matches!(env.startup_error(error), ExecutorError::FailedBeforeLaunch(error) if matches!(*error, ExecutorError::StartCancelled))
+        );
+        assert!(matches!(
+            env.startup_error(ExecutorError::LaunchTimeout),
+            ExecutorError::FailedBeforeLaunch(_)
+        ));
+        env.start_cancel = None;
+        let mut command = Command::new("\0");
+        let Err(error) = env.spawn_group(&mut command) else {
+            panic!("invalid executable started");
+        };
+        assert!(!matches!(
+            env.startup_error(error),
+            ExecutorError::FailedBeforeLaunch(_)
+        ));
+    }
 
     #[test]
     fn short_tmp_export_uses_the_validated_path_after_profile_overrides() {

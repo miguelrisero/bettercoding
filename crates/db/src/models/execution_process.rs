@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use executors::{
     actions::{ExecutorAction, ExecutorActionType},
+    executors::BaseCodingAgent,
     profile::{ExecutorConfig, ExecutorProfileId},
 };
 use serde::{Deserialize, Serialize};
@@ -13,12 +14,22 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use super::{
+    cli_pane_binding::CliPaneBinding,
+    coding_agent_turn::CodingAgentTurn,
     execution_process_repo_state::{CreateExecutionProcessRepoState, ExecutionProcessRepoState},
     repo::Repo,
     session::Session,
     workspace::Workspace,
     workspace_repo::WorkspaceRepo,
 };
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AntigravityContinuation {
+    FirstTurn,
+    PendingCliFirstTurn,
+    Verified { id: String, model: String },
+    Unverified,
+}
 
 #[derive(Debug, Error)]
 pub enum ExecutionProcessError {
@@ -121,6 +132,10 @@ pub struct MissingBeforeContext {
 }
 
 impl ExecutionProcess {
+    /// A typed launch refusal supplies positive evidence that no child started.
+    /// Reserve a value outside the native i32 exit-code range. Legacy NULL remains unknown.
+    pub const FAILED_BEFORE_LAUNCH: i64 = i32::MIN as i64 - 1;
+
     pub fn is_active_writer(&self) -> bool {
         self.run_reason == ExecutionProcessRunReason::CodingAgent
             && self.status == ExecutionProcessStatus::Running
@@ -622,6 +637,65 @@ impl ExecutionProcess {
         .await
     }
 
+    /// An interactive pane can change its conversation and model without a receipt.
+    pub async fn antigravity_continuation(
+        pool: &SqlitePool,
+        session_id: Uuid,
+    ) -> Result<AntigravityContinuation, sqlx::Error> {
+        if CliPaneBinding::has_launch_history(pool, session_id).await? {
+            return Ok(AntigravityContinuation::Unverified);
+        }
+        let process_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM execution_processes WHERE session_id = ? AND run_reason = 'codingagent' \
+             AND (exit_code IS NOT ? OR status NOT IN ('failed', 'killed') OR dropped) ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        ).bind(session_id).bind(Self::FAILED_BEFORE_LAUNCH).fetch_optional(pool).await?;
+        let Some(process_id) = process_id else {
+            return Ok(
+                if Session::peek_pending_cli_prompt(pool, session_id)
+                    .await?
+                    .is_some()
+                {
+                    AntigravityContinuation::PendingCliFirstTurn
+                } else {
+                    AntigravityContinuation::FirstTurn
+                },
+            );
+        };
+        let process = Self::find_by_id(pool, process_id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+        if process.dropped {
+            return Ok(AntigravityContinuation::Unverified);
+        }
+        let (config, expected_id) = match process.executor_action().ok().map(ExecutorAction::typ) {
+            Some(ExecutorActionType::CodingAgentInitialRequest(request)) => {
+                (&request.executor_config, None)
+            }
+            Some(ExecutorActionType::CodingAgentFollowUpRequest(request)) => {
+                let Ok(expected) = Uuid::parse_str(&request.session_id) else {
+                    return Ok(AntigravityContinuation::Unverified);
+                };
+                (&request.executor_config, Some(expected))
+            }
+            _ => return Ok(AntigravityContinuation::Unverified),
+        };
+        let turn = CodingAgentTurn::find_by_execution_process_id(pool, process.id).await?;
+        let id = turn.and_then(|turn| Uuid::parse_str(turn.agent_session_id.as_deref()?).ok());
+        match (id, config.model_id.as_deref()) {
+            (Some(id), Some(model))
+                if config.executor == BaseCodingAgent::Antigravity
+                    && expected_id.is_none_or(|expected| expected == id)
+                    && !model.trim().is_empty() =>
+            {
+                Ok(AntigravityContinuation::Verified {
+                    id: id.to_string(),
+                    model: model.to_owned(),
+                })
+            }
+            _ => Ok(AntigravityContinuation::Unverified),
+        }
+    }
+
     /// Fetch the latest CodingAgent executor configuration for a session.
     /// Returns None if no CodingAgent execution process exists for this session.
     pub async fn latest_executor_config_for_session(
@@ -751,6 +825,195 @@ mod tests {
         session::{CreateSession, Session},
         workspace::{CreateWorkspace, Workspace},
     };
+
+    #[tokio::test]
+    async fn antigravity_continuation_requires_the_managed_turn_and_model() {
+        use executors::actions::{
+            coding_agent_follow_up::CodingAgentFollowUpRequest,
+            coding_agent_initial::CodingAgentInitialRequest,
+        };
+
+        use crate::models::{
+            cli_pane_binding::CliPaneBoundVia, coding_agent_turn::CreateCodingAgentTurn,
+        };
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::run_migrations_for_tests(&pool).await.unwrap();
+        let workspace_id = Uuid::new_v4();
+        Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "main".into(),
+                name: None,
+            },
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        let session_id = Uuid::new_v4();
+        let agent = BaseCodingAgent::Antigravity;
+        Session::create(
+            &pool,
+            &CreateSession {
+                executor: Some(agent.to_string()),
+                name: None,
+            },
+            session_id,
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        let state = || ExecutionProcess::antigravity_continuation(&pool, session_id);
+        assert_eq!(state().await.unwrap(), AntigravityContinuation::FirstTurn);
+        Session::set_pending_cli_prompt(&pool, session_id, "first")
+            .await
+            .unwrap();
+        assert_eq!(
+            state().await.unwrap(),
+            AntigravityContinuation::PendingCliFirstTurn
+        );
+        Session::clear_pending_cli_prompt(&pool, session_id, "first")
+            .await
+            .unwrap();
+
+        let process_id = Uuid::new_v4();
+        let mut config = ExecutorConfig::new(agent);
+        config.model_id = Some("fixture-model".into());
+        ExecutionProcess::create(
+            &pool,
+            &CreateExecutionProcess {
+                session_id,
+                executor_action: ExecutorAction::new(
+                    ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
+                        executor_config: config,
+                        prompt: "first".into(),
+                        working_dir: None,
+                    }),
+                    None,
+                ),
+                run_reason: ExecutionProcessRunReason::CodingAgent,
+            },
+            process_id,
+            &[],
+        )
+        .await
+        .unwrap();
+        CodingAgentTurn::create(
+            &pool,
+            &CreateCodingAgentTurn {
+                execution_process_id: process_id,
+                prompt: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state().await.unwrap(), AntigravityContinuation::Unverified);
+        let id = Uuid::new_v4().to_string();
+        CodingAgentTurn::update_agent_session_id(&pool, process_id, &id)
+            .await
+            .unwrap();
+        Session::set_cli_model_effort(&pool, session_id, Some("different-model"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state().await.unwrap(),
+            AntigravityContinuation::Verified {
+                id: id.clone(),
+                model: "fixture-model".into()
+            }
+        );
+
+        let mut config = ExecutorConfig::new(agent);
+        config.model_id = Some("fixture-model".into());
+        let followup_id = Uuid::new_v4();
+        ExecutionProcess::create(
+            &pool,
+            &CreateExecutionProcess {
+                session_id,
+                executor_action: ExecutorAction::new(
+                    ExecutorActionType::CodingAgentFollowUpRequest(CodingAgentFollowUpRequest {
+                        executor_config: config,
+                        prompt: "follow up".into(),
+                        session_id: id.clone(),
+                        reset_to_message_id: None,
+                        working_dir: None,
+                    }),
+                    None,
+                ),
+                run_reason: ExecutionProcessRunReason::CodingAgent,
+            },
+            followup_id,
+            &[],
+        )
+        .await
+        .unwrap();
+        CodingAgentTurn::create(
+            &pool,
+            &CreateCodingAgentTurn {
+                execution_process_id: followup_id,
+                prompt: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        ExecutionProcess::update_completion(
+            &pool,
+            followup_id,
+            ExecutionProcessStatus::Failed,
+            Some(ExecutionProcess::FAILED_BEFORE_LAUNCH),
+        )
+        .await
+        .unwrap();
+        let verified = AntigravityContinuation::Verified {
+            id: id.clone(),
+            model: "fixture-model".into(),
+        };
+        assert_eq!(state().await.unwrap(), verified);
+        ExecutionProcess::update_completion(
+            &pool,
+            followup_id,
+            ExecutionProcessStatus::Killed,
+            Some(ExecutionProcess::FAILED_BEFORE_LAUNCH),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state().await.unwrap(), verified);
+        ExecutionProcess::update_completion(
+            &pool,
+            followup_id,
+            ExecutionProcessStatus::Killed,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state().await.unwrap(), AntigravityContinuation::Unverified);
+        CodingAgentTurn::update_agent_session_id(&pool, followup_id, &Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        assert_eq!(state().await.unwrap(), AntigravityContinuation::Unverified);
+        CodingAgentTurn::update_agent_session_id(&pool, followup_id, &id)
+            .await
+            .unwrap();
+        assert_eq!(state().await.unwrap(), verified);
+
+        let binding = CliPaneBinding::record_launch(
+            &pool,
+            workspace_id,
+            session_id,
+            Some(&id),
+            CliPaneBoundVia::CliResume,
+        )
+        .await
+        .unwrap();
+        CliPaneBinding::release(&pool, binding.id).await.unwrap();
+        assert_eq!(state().await.unwrap(), AntigravityContinuation::Unverified);
+    }
 
     #[tokio::test]
     async fn latest_executor_config_includes_review_only_sessions() {

@@ -28,7 +28,9 @@ struct StartWorkspaceRequest {
         description = "Optional prompt for the first workspace session. If omitted/empty, the linked issue title/description is used."
     )]
     prompt: Option<String>,
-    #[schemars(description = "The coding agent executor to run ('CLAUDE_CODE' or 'CODEX')")]
+    #[schemars(
+        description = "The coding agent executor to run ('CLAUDE_CODE', 'CODEX', or 'ANTIGRAVITY')"
+    )]
     executor: String,
     #[schemars(description = "Optional executor variant, if needed")]
     variant: Option<String>,
@@ -105,7 +107,7 @@ fn build_workspace_prompt_from_issue(issue: &api_types::Issue) -> Option<String>
 #[tool_router(router = task_attempts_tools_router, vis = "pub")]
 impl McpServer {
     #[tool(
-        description = "Create a new workspace and start its CLI agent (Claude Code or Codex) on the prompt, in the background. Use list_repos for repository IDs; `branch` is the base branch to start from (e.g. 'main')."
+        description = "Create a new workspace and start its CLI agent (Claude Code, Codex, or Antigravity) on the prompt, in the background. Use list_repos for repository IDs; `branch` is the base branch to start from (e.g. 'main')."
     )]
     async fn start_workspace(
         &self,

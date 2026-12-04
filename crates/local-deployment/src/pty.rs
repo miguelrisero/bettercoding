@@ -10,8 +10,14 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use db::models::workspace_spawn_reservation::WorkspaceSpawnReservation;
-use executors::executors::cli::{CliContinue, CliLaunchSpec, CliPromptArg, CliResume};
+use db::models::{
+    cli_pane_binding::{CliPaneBinding, CliPaneBoundVia},
+    workspace_spawn_reservation::WorkspaceSpawnReservation,
+};
+use executors::executors::cli::{
+    CliContinue, CliLaunchPermit, CliLaunchSpec, CliPromptArg, CliResume, MAX_PROMPT_ARG_BYTES,
+    prompt_flag_fits,
+};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -119,9 +125,18 @@ fn cli_bootstrap_with_exit(
     on_exit: &str,
     claude_resume: Option<&ClaudeResumeAttempt>,
 ) -> String {
-    // The program is a bare binary name from our own code; quote it anyway so
-    // it can never be anything but a single command word.
-    let prog = shell_single_quote(&spec.program);
+    if let CliContinue::Shell { notice } = &spec.continue_fallback {
+        return format!(
+            r#"{}printf '\n%s\n\n' {}; exec "${{SHELL:-/bin/sh}}""#,
+            cli_bootstrap_environment(spec),
+            shell_single_quote(notice)
+        );
+    }
+    if spec.program == executors::executors::antigravity::PROGRAM {
+        return agy_cli_bootstrap(spec, prompt_file);
+    }
+    let prog = shell_single_quote(spec.executable.as_deref().unwrap_or(&spec.program));
+    let label = shell_single_quote(&spec.program);
     // The program plus the flags every launch form carries (resume included).
     let head: String = std::iter::once(prog.clone())
         .chain(spec.session_args.iter().map(|arg| shell_single_quote(arg)))
@@ -147,6 +162,7 @@ fn cli_bootstrap_with_exit(
             format!("{head} {subcommand} --last || {head}")
         }
         CliContinue::Fresh => base.clone(),
+        CliContinue::Shell { .. } => unreachable!("shell recovery bypasses agent launch"),
     };
 
     let queued_claude = busy_resume.is_some_and(|(_, helper, _)| helper.is_some());
@@ -228,6 +244,10 @@ fn cli_bootstrap_with_exit(
             CliPromptArg::Positional => {
                 format!(r#"{read_rm} {base} "$bc_p""#)
             }
+            CliPromptArg::Flag(flag) => {
+                let flag = shell_single_quote(flag);
+                format!(r#"{read_rm} {base} {flag}="$bc_p""#)
+            }
             // No CLI way to seed the prompt — start the TUI and rely on a
             // post-launch keystroke delivery (loop automation / send-keys).
             CliPromptArg::Unsupported => continue_launch(),
@@ -248,10 +268,10 @@ fn cli_bootstrap_with_exit(
     // they can install it right there or switch agents.
     let missing = match cli_install_hint(&spec.program) {
         Some(hint) => format!(
-            "printf '\\n  [!] %s is not installed or not on PATH.\\n      Install: %s\\n      then reopen this terminal, or pick another agent.\\n\\n' {prog} {}",
+            "printf '\\n  [!] %s is not installed or not on PATH.\\n      Install: %s\\n      then reopen this terminal, or pick another agent.\\n\\n' {label} {}",
             shell_single_quote(hint)
         ),
-        None => format!("printf '\\n  [!] %s is not installed or not on PATH.\\n\\n' {prog}"),
+        None => format!("printf '\\n  [!] %s is not installed or not on PATH.\\n\\n' {label}"),
     };
 
     let env = cli_bootstrap_environment(spec);
@@ -267,6 +287,17 @@ fn cli_bootstrap_with_exit(
     format!(
         r#"{env}if command -v {prog} >/dev/null 2>&1; then {launch}; else {missing}; fi;{exit} exec "${{SHELL:-/bin/sh}}""#
     )
+}
+
+fn agy_cli_bootstrap(spec: &CliLaunchSpec, prompt_file: Option<&Path>) -> String {
+    let command = (|| {
+        let helper = std::env::current_exe().ok()?;
+        let permit = serde_json::to_string(spec.launch_permit.as_ref()?).ok()?;
+        let args = [helper.to_str()?, AGY_LAUNCH_COMMAND, spec.executable.as_deref()?, spec.base_args.get(1)?, &permit, prompt_file.map_or(Some(""), Path::to_str)?];
+        Some(args.into_iter().map(shell_single_quote).collect::<Vec<_>>().join(" "))
+    })().unwrap_or_else(|| "printf '%s\\n' 'Cannot prepare Antigravity. Exit the shell and reopen the terminal to retry.' >&2".into());
+    let env = cli_bootstrap_environment(spec);
+    format!(r#"{env}{command}; exec "${{SHELL:-/bin/sh}}""#)
 }
 
 fn cli_bootstrap_environment(spec: &CliLaunchSpec) -> String {
@@ -288,6 +319,36 @@ fn cli_bootstrap_environment(spec: &CliLaunchSpec) -> String {
 }
 
 const CLAUDE_RESUME_COMMAND: &str = "claude-resume";
+const AGY_LAUNCH_COMMAND: &str = "launch-agy-pane";
+const AGY_LAUNCH_UNKNOWN: &str = "Antigravity launch could not be confirmed. Check the terminal before retrying. Any parked prompt remains saved.";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum AgyPaneReceipt {
+    Started,
+    Rejected(String),
+    Uncertain,
+}
+
+/// The receipt confirms whether the native executable received its arguments.
+pub async fn wait_for_agy_pane_receipt(path: &Path) -> Result<(), PtyError> {
+    tokio::time::timeout(std::time::Duration::from_secs(22), async {
+        loop {
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|_| PtyError::AgyLaunchUncertain)?;
+            if let Ok(receipt) = serde_json::from_slice(&bytes) {
+                return match receipt {
+                    AgyPaneReceipt::Started => Ok(()),
+                    AgyPaneReceipt::Rejected(message) => Err(PtyError::AgyLaunchRejected(message)),
+                    AgyPaneReceipt::Uncertain => Err(PtyError::AgyLaunchUncertain),
+                };
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or(Err(PtyError::AgyLaunchUncertain))
+}
 const CLAUDE_RESUME_BLOCKED: i32 = 125;
 #[cfg(target_os = "linux")]
 const CLAUDE_CONFIRMATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -955,10 +1016,203 @@ fn read_claude_pane(
 }
 
 impl crate::LocalDeployment {
+    /// Validate and start Antigravity with the pane's working directory and environment.
+    pub fn dispatch_agy_pane_launch() {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() != Some(std::ffi::OsStr::new(AGY_LAUNCH_COMMAND)) {
+            return;
+        }
+        let mut receipt = None;
+        let mut launch_possible = false;
+        let result = (|| -> anyhow::Result<()> {
+            let (Some(program), Some(model), Some(permit), Some(prompt_file), None) = (
+                args.next(),
+                args.next(),
+                args.next(),
+                args.next(),
+                args.next(),
+            ) else {
+                anyhow::bail!("Missing Antigravity launch parameters");
+            };
+            let permit: CliLaunchPermit = serde_json::from_str(
+                permit
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid launch permit"))?,
+            )?;
+            receipt = Some(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&permit.receipt)?,
+            );
+            let prompt_file = (!prompt_file.is_empty()).then(|| PathBuf::from(prompt_file));
+            let model = model
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("Invalid Antigravity model"))?;
+            #[cfg(unix)]
+            let mut signals = None;
+            let mut child = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(start_agy_pane(
+                    Path::new(&program),
+                    model,
+                    &permit,
+                    prompt_file.as_deref(),
+                    &mut launch_possible,
+                    async |command: &mut std::process::Command| {
+                        #[cfg(unix)]
+                        {
+                            let relay = PaneChildSignals::install(false)?;
+                            relay.configure(command);
+                            signals = Some(relay);
+                        }
+                        command.spawn()
+                    },
+                ))?;
+            if let Some(file) = receipt.take() {
+                let _ = serde_json::to_writer(file, &AgyPaneReceipt::Started);
+            }
+            #[cfg(unix)]
+            signals
+                .expect("a successful pane spawn installs the signal relay")
+                .wait(&mut child)?;
+            #[cfg(not(unix))]
+            child.wait()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let message = format!(
+                "Antigravity launch failed: {error}. Check the terminal before retrying. Any parked prompt remains saved."
+            );
+            eprintln!("{message}");
+            if let Some(file) = receipt {
+                let status = if launch_possible {
+                    AgyPaneReceipt::Uncertain
+                } else {
+                    AgyPaneReceipt::Rejected(message)
+                };
+                let _ = serde_json::to_writer(file, &status);
+            }
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+
     /// Dispatch before initializing the server, Tauri, or a multithreaded runtime.
     pub fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
         dispatch_claude_resume(init_warnings);
     }
+}
+
+async fn start_agy_pane(
+    program: &Path,
+    model: &str,
+    permit: &CliLaunchPermit,
+    prompt_file: Option<&Path>,
+    launch_possible: &mut bool,
+    spawn: impl AsyncFnOnce(&mut std::process::Command) -> std::io::Result<std::process::Child>,
+) -> anyhow::Result<std::process::Child> {
+    use db::models::{
+        execution_process::{AntigravityContinuation, ExecutionProcess},
+        session::Session,
+    };
+    use executors::executors::antigravity::{self, CLI_PROMPT_FLAG};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    anyhow::ensure!(
+        program.is_absolute() && permit.database.is_absolute(),
+        "Invalid Antigravity launch paths"
+    );
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&permit.database)
+                .busy_timeout(std::time::Duration::from_secs(2)),
+        )
+        .await?;
+    anyhow::ensure!(
+        WorkspaceSpawnReservation::valid_cli_expiry(&pool, permit.workspace_id, &permit.fence)
+            .await?
+            .is_some(),
+        "The Antigravity launch reservation expired"
+    );
+    antigravity::validate_launch(program, model, &std::env::current_dir()?, |_| {}).await?;
+    let mut command = std::process::Command::new(program);
+    command.args(["--model", model]);
+    if let Some(id) = &permit.resume_id {
+        anyhow::ensure!(
+            prompt_file.is_none(),
+            "A parked prompt needs manual delivery after resume"
+        );
+        command.args(["--conversation", id]);
+    }
+    let prompt = prompt_file.map(std::fs::read_to_string).transpose()?;
+    if let Some(prompt) = &prompt {
+        antigravity::validate_cli_prompt(prompt)?;
+        command.arg(format!("{CLI_PROMPT_FLAG}={}", prompt.trim()));
+    }
+
+    // The writer lock keeps the continuation reads and binding write consistent.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    anyhow::ensure!(
+        Session::find_by_id(&pool, permit.session_id)
+            .await?
+            .is_some_and(|session| {
+                session.workspace_id == permit.workspace_id
+                    && session.executor.as_deref() == Some("ANTIGRAVITY")
+            }),
+        "The Antigravity session changed"
+    );
+    anyhow::ensure!(
+        !ExecutionProcess::has_running_coding_agent_for_session(&pool, permit.session_id).await?,
+        "A managed run still owns the conversation"
+    );
+    let bound_via = match (
+        ExecutionProcess::antigravity_continuation(&pool, permit.session_id).await?,
+        &permit.resume_id,
+    ) {
+        (
+            AntigravityContinuation::Verified {
+                id,
+                model: verified_model,
+            },
+            Some(expected),
+        ) if &id == expected && verified_model == model => CliPaneBoundVia::CliResume,
+        (AntigravityContinuation::FirstTurn, None) if prompt.is_none() => CliPaneBoundVia::CliFresh,
+        (AntigravityContinuation::PendingCliFirstTurn, None) if prompt.is_some() => {
+            let parked = Session::peek_pending_cli_prompt(&pool, permit.session_id).await?;
+            anyhow::ensure!(
+                parked.as_deref().map(str::trim) == prompt.as_deref().map(str::trim),
+                "The parked prompt changed"
+            );
+            CliPaneBoundVia::CliFresh
+        }
+        _ => anyhow::bail!("{}", antigravity::UNVERIFIED_CONVERSATION),
+    };
+    anyhow::ensure!(
+        WorkspaceSpawnReservation::renew_cli(&mut *tx, permit.workspace_id, &permit.fence)
+            .await?
+            .is_some(),
+        "The Antigravity launch reservation expired"
+    );
+    // Record uncertainty before spawn. A lost helper receipt cannot erase this evidence.
+    CliPaneBinding::record_launch_in(
+        &mut tx,
+        permit.workspace_id,
+        permit.session_id,
+        None,
+        bound_via,
+    )
+    .await?;
+    *launch_possible = true;
+    tx.commit().await?;
+    let child = spawn(&mut command).await?;
+    if let Some(path) = prompt_file {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(child)
 }
 
 fn dispatch_claude_resume(init_warnings: impl FnOnce()) {
@@ -1559,6 +1813,103 @@ fn probe_confirmation_before(
     Ok(ready)
 }
 
+// Each pane helper installs these dispositions in its own process.
+#[cfg(unix)]
+struct PaneChildSignals {
+    blocked: libc::sigset_t,
+    original: libc::sigset_t,
+}
+
+#[cfg(unix)]
+impl PaneChildSignals {
+    const PANE_SIGNALS: [libc::c_int; 4] =
+        [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT];
+    const STOP_SIGNALS: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGTERM];
+
+    extern "C" fn relay(signal: libc::c_int) {
+        // The foreground process group already delivers INT and QUIT to the child.
+        if matches!(signal, libc::SIGHUP | libc::SIGTERM | libc::SIGUSR1) {
+            PANE_CHILD_PENDING_SIGNALS.fetch_or(1 << signal, Ordering::Relaxed);
+        }
+    }
+
+    fn check(result: libc::c_int) -> std::io::Result<()> {
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn install(handover: bool) -> std::io::Result<Self> {
+        // Block delivery across spawn and registration. Caught dispositions reset at exec.
+        let mut blocked = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+        let mut original = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+        Self::check(unsafe { libc::sigemptyset(&mut blocked) })?;
+        for signal in Self::PANE_SIGNALS {
+            Self::check(unsafe { libc::sigaddset(&mut blocked, signal) })?;
+        }
+        Self::check(unsafe { libc::sigprocmask(libc::SIG_BLOCK, &blocked, &mut original) })?;
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        action.sa_sigaction = Self::relay as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        Self::check(unsafe { libc::sigemptyset(&mut action.sa_mask) })?;
+        for signal in Self::PANE_SIGNALS
+            .into_iter()
+            .chain(handover.then_some(libc::SIGUSR1))
+        {
+            Self::check(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) })?;
+        }
+        Ok(Self { blocked, original })
+    }
+
+    fn configure(&self, command: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+
+        let original = self.original;
+        // Inherit the foreground group and terminal descriptors unchanged.
+        unsafe {
+            command.pre_exec(move || {
+                Self::check(libc::sigprocmask(
+                    libc::SIG_SETMASK,
+                    &original,
+                    std::ptr::null_mut(),
+                ))
+            });
+        }
+    }
+
+    fn unblock(&self) -> std::io::Result<()> {
+        Self::check(unsafe {
+            libc::sigprocmask(libc::SIG_UNBLOCK, &self.blocked, std::ptr::null_mut())
+        })
+    }
+
+    fn take_stop(signal: libc::c_int) -> bool {
+        PANE_CHILD_PENDING_SIGNALS.fetch_and(!(1 << signal), Ordering::Relaxed) & (1 << signal) != 0
+    }
+
+    fn wait(&self, child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+        self.unblock()?;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            for signal in Self::STOP_SIGNALS {
+                if Self::take_stop(signal) {
+                    // The unreaped direct child pins this PID until the next wait.
+                    unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+}
+
+#[cfg(unix)]
+static PANE_CHILD_PENDING_SIGNALS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
 #[cfg(target_os = "linux")]
 fn supervise_claude_child(
     flags: &[std::ffi::OsString],
@@ -1569,61 +1920,18 @@ fn supervise_claude_child(
     mut probe_confirmation: impl FnMut(bool) -> anyhow::Result<bool>,
     mut confirm: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<std::process::ExitStatus> {
-    use std::{io, os::unix::process::CommandExt, sync::atomic::AtomicU32};
-
     use anyhow::Context;
 
-    static PENDING: AtomicU32 = AtomicU32::new(0);
-    extern "C" fn relay(signal: libc::c_int) {
-        if matches!(signal, libc::SIGHUP | libc::SIGTERM | libc::SIGUSR1) {
-            PENDING.fetch_or(1 << signal, Ordering::Relaxed);
-        }
-    }
-    fn check(result: libc::c_int) -> io::Result<()> {
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    // Block delivery across fork and registration. Caught dispositions reset at exec.
-    let mut mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-    let mut original = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-    check(unsafe { libc::sigemptyset(&mut mask) })?;
-    for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
-        check(unsafe { libc::sigaddset(&mut mask, signal) })?;
-    }
-    check(unsafe { libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut original) })?;
-    let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
-    action.sa_sigaction = relay as *const () as usize;
-    action.sa_flags = libc::SA_RESTART;
-    check(unsafe { libc::sigemptyset(&mut action.sa_mask) })?;
-    for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
-        check(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) })?;
-    }
-    if handover {
-        check(unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) })?;
-    }
+    let signals = PaneChildSignals::install(handover)?;
     let mut command = std::process::Command::new("claude");
     command.args(flags).args(["--resume", native_id]);
-    unsafe {
-        command.pre_exec(move || {
-            check(libc::sigprocmask(
-                libc::SIG_SETMASK,
-                &original,
-                std::ptr::null_mut(),
-            ))
-        });
-    }
+    signals.configure(&mut command);
     let mut child = spawn(&mut command)?;
     let launcher_pid = child.id();
     let confirmation_deadline = Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT;
     let mut confirmed = false;
     // The unreaped launcher pins its PID. Its pidfd wakes the wait when it exits.
-    let launcher_fd =
-        check(unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) })
-            .and_then(|()| open_pidfd(launcher_pid));
+    let launcher_fd = signals.unblock().and_then(|()| open_pidfd(launcher_pid));
     let launcher_fd = match launcher_fd {
         Ok(fd) => fd,
         Err(error) => {
@@ -1637,7 +1945,7 @@ fn supervise_claude_child(
     let mut mismatch_since: Option<Instant> = None;
     let result = (|| loop {
         anyhow::ensure!(
-            PENDING.load(Ordering::Relaxed) & (1 << libc::SIGUSR1) == 0,
+            PANE_CHILD_PENDING_SIGNALS.load(Ordering::Relaxed) & (1 << libc::SIGUSR1) == 0,
             "handover launch permit revoked"
         );
         let launcher_status = child.try_wait()?;
@@ -1660,8 +1968,8 @@ fn supervise_claude_child(
                 entry.insert(fd);
             }
         }
-        for signal in [libc::SIGHUP, libc::SIGTERM] {
-            if PENDING.fetch_and(!(1 << signal), Ordering::Relaxed) & (1 << signal) == 0 {
+        for signal in PaneChildSignals::STOP_SIGNALS {
+            if !PaneChildSignals::take_stop(signal) {
                 continue;
             }
             if launcher_status.is_none() && !native.contains_key(&child.id()) {
@@ -2100,7 +2408,7 @@ fn clear_parent_claude_session_env() -> String {
 /// `MAX_ARG_STRLEN` (~131072 bytes); a conservative cap keeps clear of `E2BIG`
 /// (and of macOS's smaller shared `ARG_MAX`). Larger prompts are delivered
 /// post-launch by paste instead (see [`cli_prompt_fits_inline`]).
-const MAX_INLINE_PROMPT_BYTES: usize = 100_000;
+const MAX_INLINE_PROMPT_BYTES: usize = MAX_PROMPT_ARG_BYTES - 1;
 
 /// The resume id that will actually drive a resume launch: only a strict UUID
 /// may ever be interpolated into the bootstrap shell string (agent session ids
@@ -2118,6 +2426,7 @@ fn active_resume_id(resume_session_id: Option<&str>) -> Option<&str> {
 fn cli_prompt_fits_inline(prompt_arg: &CliPromptArg, byte_len: usize) -> bool {
     match prompt_arg {
         CliPromptArg::Positional => byte_len <= MAX_INLINE_PROMPT_BYTES,
+        CliPromptArg::Flag(flag) => prompt_flag_fits(flag, byte_len),
         CliPromptArg::Unsupported => false,
     }
 }
@@ -2193,6 +2502,7 @@ fn cli_prompt_file_content(prompt_arg: &CliPromptArg, prompt: &str) -> Option<St
                 prompt.to_string()
             }
         }
+        CliPromptArg::Flag(_) => prompt.to_string(),
         CliPromptArg::Unsupported => return None,
     })
 }
@@ -3785,7 +4095,7 @@ pub async fn cli_pane_agent_running_at(target: &CliTmuxTarget, program: &str) ->
 
 /// Binary names of the agents CLI mode can launch (`CliLaunchSpec::program`
 /// of every shipped `interactive_cli_spec`).
-pub const CLI_AGENT_PROGRAMS: &[&str] = &["claude", "codex"];
+pub const CLI_AGENT_PROGRAMS: &[&str] = &["claude", "codex", "agy"];
 
 /// Which of `programs` owns the pane, from ONE process snapshot. When several
 /// run (an agent can run another as a tool: claude shelling out to
@@ -3800,15 +4110,7 @@ pub async fn cli_pane_agent_program_at<'a>(
     Some(first_program_in_pane_subtree(&listing, pane_pid, programs))
 }
 
-/// The pane's agent, if it is one of `programs`. Ownership is decided among
-/// every shipped agent, so an agent that merely runs as a descendant of
-/// another (claude shelling out to `codex exec`) never counts as the owner.
-/// `programs` keeps its tie-break priority.
-async fn pane_owner_among<'a>(target: &CliTmuxTarget, programs: &[&'a str]) -> Option<&'a str> {
-    let (pane_pid, listing) = pane_process_listing(target).await?;
-    owner_among(&listing, pane_pid, programs)
-}
-
+/// Ownership is decided among every shipped agent, including agents the caller excludes.
 fn owner_among<'a>(ps_listing: &str, root_pid: u32, programs: &[&'a str]) -> Option<&'a str> {
     let order: Vec<&str> = programs
         .iter()
@@ -4267,13 +4569,13 @@ pub async fn capture_cli_pane(workspace_id: Uuid) -> Option<String> {
 /// multi-line text typed as keys would submit at its first newline. A paste
 /// has no argv size limit either. Sends only when a CLI agent owns the pane,
 /// so text never reaches the fallback shell. Best-effort.
-pub async fn send_cli_keys(workspace_id: Uuid, text: &str) -> bool {
+pub async fn send_cli_keys(workspace_id: Uuid, text: &str) -> CliSendResult {
     let Some(target) = locate_cli_tmux_target(workspace_id).await else {
-        return false;
+        return CliSendResult::NotDelivered;
     };
     send_cli_keys_to_live_agent(&target, CLI_AGENT_PROGRAMS, text)
         .await
-        .is_some_and(CliSendResult::delivered)
+        .unwrap_or(CliSendResult::NotDelivered)
 }
 
 /// How far a CLI send got. Text that reached the pane but whose Enter failed
@@ -4283,6 +4585,7 @@ pub async fn send_cli_keys(workspace_id: Uuid, text: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliSendResult {
     NotDelivered,
+    UnverifiedConversation,
     DeliveredUnsubmitted,
     Submitted,
 }
@@ -4290,7 +4593,7 @@ pub enum CliSendResult {
 impl CliSendResult {
     /// The text reached the pane (submitted or not).
     pub fn delivered(self) -> bool {
-        self != Self::NotDelivered
+        matches!(self, Self::DeliveredUnsubmitted | Self::Submitted)
     }
 }
 
@@ -4447,14 +4750,17 @@ async fn send_detached(
     let workspace_id = target.workspace_id;
     tokio::spawn(async move {
         let _guard = cli_send_lock(target.workspace_id).lock_owned().await;
-        let program = match programs {
+        let (pane, program) = match &programs {
             Some(programs) => {
                 let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
-                pane_owner_among(&target, &programs).await?.to_owned()
+                let (pane, pid) = selected_cli_pane(&target).await?;
+                let listing = process_listing().await?;
+                let program = owner_among(&listing, pid, &programs)?;
+                (pane, program)
             }
-            None => String::new(),
+            None => (target.session_name.clone(), ""),
         };
-        Some(send_cli_keys_locked(&target, &target.session_name, &program, &text).await)
+        Some(send_cli_keys_locked(&target, &pane, program, &text).await)
     })
     .await
     .unwrap_or_else(|error| {
@@ -4520,6 +4826,9 @@ async fn send_cli_keys_locked(
     program: &str,
     text: &str,
 ) -> CliSendResult {
+    if program == executors::executors::antigravity::PROGRAM {
+        return CliSendResult::UnverifiedConversation;
+    }
     if text.contains(BRACKETED_PASTE_END) {
         tracing::warn!(
             "CLI send to workspace {} refused: text holds the bracketed-paste end marker",
@@ -5052,6 +5361,10 @@ pub enum PtyError {
     CreateFailed(String),
     #[error("{0}")]
     CliRespawnRejected(String),
+    #[error("{0}")]
+    AgyLaunchRejected(String),
+    #[error("{}", AGY_LAUNCH_UNKNOWN)]
+    AgyLaunchUncertain,
     /// A live agent owns the pane that a restart would replace.
     #[error("The agent is already running in this workspace")]
     AgentRunning,
@@ -6213,6 +6526,29 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn antigravity_supervisor_relays_stop_and_collects_the_foreground_child() {
+        use std::{os::unix::process::ExitStatusExt, process::Command};
+
+        if run_supervisor_fixture(
+            "pty::tests::antigravity_supervisor_relays_stop_and_collects_the_foreground_child",
+        ) {
+            return;
+        }
+        let signals = PaneChildSignals::install(false).unwrap();
+        for stop in PaneChildSignals::STOP_SIGNALS {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("5");
+            signals.configure(&mut command);
+            let mut child = command.spawn().unwrap();
+            let pgid = unsafe { libc::getpgid(child.id() as libc::pid_t) };
+            assert_eq!(pgid, unsafe { libc::getpgrp() });
+            assert_eq!(unsafe { libc::raise(stop) }, 0);
+            assert_eq!(signals.wait(&mut child).unwrap().signal(), Some(stop));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn supervisor_returns_when_the_launcher_exits() {
         if run_supervisor_fixture("pty::tests::supervisor_returns_when_the_launcher_exits") {
             return;
@@ -6560,6 +6896,290 @@ mod tests {
 
     /// A claude-shaped spec (flag resume, positional prompt, `--continue`
     /// fallback) — mirrors `ClaudeCode::interactive_cli_spec`.
+    #[test]
+    fn antigravity_bootstrap_uses_validated_executable_and_keeps_program_label() {
+        let mut spec = CliLaunchSpec::new("agy", vec!["--model".into(), "fixture-model".into()])
+            .with_resume(CliResume::Flag("--conversation".into()))
+            .with_prompt_arg(CliPromptArg::Flag("--prompt-interactive".into()));
+        let executable = "/synthetic path/owner's tools/agy";
+        spec.executable = Some(executable.into());
+        spec.launch_permit = Some(CliLaunchPermit {
+            database: "/synthetic/db.sqlite".into(),
+            workspace_id: Uuid::nil(),
+            session_id: Uuid::new_v4(),
+            fence: "fixture-fence".into(),
+            resume_id: None,
+            receipt: "/synthetic/receipt".into(),
+        });
+        let quoted = shell_single_quote(executable);
+        let first = cli_bootstrap(
+            &spec,
+            None,
+            Some(Path::new("/synthetic/prompt")),
+            false,
+            None,
+        );
+        assert_eq!(spec.program, "agy");
+        let invocation = format!("'{AGY_LAUNCH_COMMAND}' {quoted} 'fixture-model'");
+        assert!(first.contains(&invocation));
+        assert!(first.contains("'/synthetic/prompt'"));
+        assert!(!first.contains("--prompt-interactive"));
+        let id = "11111111-1111-4111-8111-111111111111";
+        spec.launch_permit.as_mut().unwrap().resume_id = Some(id.into());
+        let resume = cli_restart_bootstrap(&spec, Some(id), None);
+        assert!(resume.contains(&invocation));
+        assert!(resume.contains(id));
+        assert!(!resume.contains("/synthetic/prompt"));
+        assert!(!resume.contains("||"));
+    }
+
+    #[test]
+    fn antigravity_manual_recovery_starts_only_the_shell() {
+        let spec = CliLaunchSpec::new("agy", vec!["fixture-model".into()]).with_continue(
+            CliContinue::Shell {
+                notice: "Resume manually".into(),
+            },
+        );
+        let bootstrap = cli_bootstrap(
+            &spec,
+            Some("11111111-1111-4111-8111-111111111111"),
+            Some(Path::new("/fixture/prompt")),
+            true,
+            None,
+        );
+        assert!(bootstrap.contains("Resume manually"));
+        assert!(bootstrap.contains("exec \"${SHELL:-/bin/sh}\""));
+        assert!(!bootstrap.contains("fixture-model"));
+        assert!(!bootstrap.contains("/fixture/prompt"));
+        assert!(!bootstrap.contains(AGY_LAUNCH_COMMAND));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_probe_rejection_preserves_verified_resume_until_spawn() {
+        use db::models::{
+            coding_agent_turn::{CodingAgentTurn, CreateCodingAgentTurn},
+            execution_process::{
+                AntigravityContinuation, CreateExecutionProcess, ExecutionProcess,
+                ExecutionProcessRunReason, ExecutionProcessStatus,
+            },
+            session::{CreateSession, Session},
+            workspace::{CreateWorkspace, Workspace},
+            workspace_spawn_reservation::SpawnReservationHolder,
+        };
+        use executors::{
+            actions::{
+                ExecutorAction, ExecutorActionType, coding_agent_initial::CodingAgentInitialRequest,
+            },
+            executors::BaseCodingAgent,
+            profile::ExecutorConfig,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("db.sqlite");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&database)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        db::run_migrations_for_tests(&pool).await.unwrap();
+        let workspace_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        Workspace::create(
+            &pool,
+            &CreateWorkspace {
+                branch: "main".into(),
+                name: None,
+            },
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        Session::create(
+            &pool,
+            &CreateSession {
+                executor: Some("ANTIGRAVITY".into()),
+                name: None,
+            },
+            session_id,
+            workspace_id,
+        )
+        .await
+        .unwrap();
+        Session::set_pending_cli_prompt(&pool, session_id, "fixture prompt")
+            .await
+            .unwrap();
+        let native_id = Uuid::new_v4().to_string();
+        let mut executor_config = ExecutorConfig::new(BaseCodingAgent::Antigravity);
+        executor_config.model_id = Some("fixture-model".into());
+        let execution_id = Uuid::new_v4();
+        ExecutionProcess::create(
+            &pool,
+            &CreateExecutionProcess {
+                session_id,
+                executor_action: ExecutorAction::new(
+                    ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
+                        executor_config,
+                        prompt: "managed prompt".into(),
+                        working_dir: None,
+                    }),
+                    None,
+                ),
+                run_reason: ExecutionProcessRunReason::CodingAgent,
+            },
+            execution_id,
+            &[],
+        )
+        .await
+        .unwrap();
+        CodingAgentTurn::create(
+            &pool,
+            &CreateCodingAgentTurn {
+                execution_process_id: execution_id,
+                prompt: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        CodingAgentTurn::update_agent_session_id(&pool, execution_id, &native_id)
+            .await
+            .unwrap();
+        ExecutionProcess::update_completion(
+            &pool,
+            execution_id,
+            ExecutionProcessStatus::Completed,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        let continuation = || ExecutionProcess::antigravity_continuation(&pool, session_id);
+        let verified = AntigravityContinuation::Verified {
+            id: native_id.clone(),
+            model: "fixture-model".into(),
+        };
+        assert_eq!(continuation().await.unwrap(), verified);
+        let reservation =
+            WorkspaceSpawnReservation::acquire(&pool, workspace_id, SpawnReservationHolder::Cli)
+                .await
+                .unwrap()
+                .unwrap();
+        let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy-pane.sh");
+        let permit = CliLaunchPermit {
+            database,
+            workspace_id,
+            session_id,
+            fence: reservation.fence,
+            resume_id: Some(native_id.clone()),
+            receipt: dir.path().join("receipt"),
+        };
+        let mut launch_possible = false;
+        let prompt_path = dir.path().join("prompt");
+        std::fs::write(&prompt_path, "fixture prompt").unwrap();
+        let result = start_agy_pane(
+            &program,
+            "unavailable-model",
+            &permit,
+            Some(&prompt_path),
+            &mut launch_possible,
+            async |_: &mut std::process::Command| {
+                panic!("a failed probe must never spawn the agent")
+            },
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("the model probe accepted an unavailable model");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("model unavailable-model is unavailable")
+        );
+        assert!(!launch_possible);
+        assert!(
+            !CliPaneBinding::has_launch_history(&pool, session_id)
+                .await
+                .unwrap()
+        );
+        assert!(prompt_path.is_file());
+        assert_eq!(
+            Session::peek_pending_cli_prompt(&pool, session_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("fixture prompt")
+        );
+        assert_eq!(continuation().await.unwrap(), verified);
+
+        let mut child = start_agy_pane(
+            &program,
+            "fixture-model",
+            &permit,
+            None,
+            &mut launch_possible,
+            async |command: &mut std::process::Command| {
+                let binding = CliPaneBinding::find_active_for_workspace(&pool, workspace_id)
+                    .await
+                    .unwrap()
+                    .expect("binding must be committed before spawn");
+                assert_eq!(binding.session_id, session_id);
+                assert_eq!(binding.bound_via, CliPaneBoundVia::CliResume);
+                assert!(binding.claude_session_id.is_none());
+                assert_eq!(
+                    command.get_args().last(),
+                    Some(std::ffi::OsStr::new(&native_id))
+                );
+                command.spawn()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(launch_possible);
+        assert_eq!(
+            continuation().await.unwrap(),
+            AntigravityContinuation::Unverified
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_receipt_distinguishes_rejection_from_uncertainty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipt");
+        assert!(matches!(
+            wait_for_agy_pane_receipt(&path).await,
+            Err(PtyError::AgyLaunchUncertain)
+        ));
+        for receipt in [
+            AgyPaneReceipt::Rejected("probe rejected".into()),
+            AgyPaneReceipt::Uncertain,
+            AgyPaneReceipt::Started,
+        ] {
+            std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            let outcome = wait_for_agy_pane_receipt(&path).await;
+            match receipt {
+                AgyPaneReceipt::Rejected(expected) => assert!(
+                    matches!(outcome, Err(PtyError::AgyLaunchRejected(message)) if message == expected)
+                ),
+                AgyPaneReceipt::Uncertain => {
+                    assert!(matches!(outcome, Err(PtyError::AgyLaunchUncertain)))
+                }
+                AgyPaneReceipt::Started => assert!(outcome.is_ok()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_automated_paste_refuses_unverified_conversation() {
+        let target = owned_cli_tmux_target_on(Uuid::nil(), "unused-synthetic-socket");
+        let result = send_cli_keys_locked(&target, "%1", "agy", "synthetic prompt").await;
+        assert_eq!(result, CliSendResult::UnverifiedConversation);
+        assert!(!result.delivered());
+    }
+
     fn claude_spec(base_args: &[&str]) -> CliLaunchSpec {
         CliLaunchSpec::new("claude", base_args.iter().map(|s| s.to_string()).collect())
             .with_resume(CliResume::Flag("--resume".to_string()))

@@ -207,6 +207,8 @@ fn live_process_report(
     let program = program.filter(|_| !processes.is_empty());
     let sid_evidence = match program {
         None => SidEvidence::Unknown,
+        // agy can switch conversations without changing its startup arguments.
+        Some(executors::executors::antigravity::PROGRAM) => SidEvidence::Ambiguous,
         Some("codex") => codex_resume_evidence(
             &processes
                 .iter()
@@ -365,6 +367,36 @@ impl CliWriterProbe for LocalCliWriterProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_writer_cannot_verify_conversation_from_startup_args() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let probe = |args: &[&str]| {
+            live_process_report(
+                Some("agy"),
+                &[CliPaneAgentProcess {
+                    pid: 1,
+                    cmdline: args.join(" "),
+                    argv: Some(args.iter().map(|s| s.to_string()).collect()),
+                }],
+                None,
+                None,
+                None,
+            )
+            .sid_evidence
+        };
+        assert_eq!(
+            probe(&[
+                "agy",
+                "--model",
+                "gemini-4-neon-xhigh",
+                "--conversation",
+                id
+            ]),
+            SidEvidence::Ambiguous
+        );
+        assert_eq!(probe(&["agy"]), SidEvidence::Ambiguous);
+    }
 
     #[test]
     fn resume_cmdline_evidence_is_exact_and_ambiguous_on_disagreement() {

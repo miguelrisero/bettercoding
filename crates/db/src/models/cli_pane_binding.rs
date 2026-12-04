@@ -48,6 +48,27 @@ impl CliPaneBinding {
         bound_via: CliPaneBoundVia,
     ) -> Result<Self, sqlx::Error> {
         let mut tx = pool.begin().await?;
+        let id = Self::record_launch_in(
+            &mut tx,
+            workspace_id,
+            session_id,
+            claude_session_id,
+            bound_via,
+        )
+        .await?;
+        tx.commit().await?;
+        Self::find_by_id(pool, id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)
+    }
+
+    pub async fn record_launch_in(
+        tx: &mut sqlx::SqliteConnection,
+        workspace_id: Uuid,
+        session_id: Uuid,
+        claude_session_id: Option<&str>,
+        bound_via: CliPaneBoundVia,
+    ) -> Result<Uuid, sqlx::Error> {
         sqlx::query!(
             r#"UPDATE cli_pane_bindings SET released_at = datetime('now', 'subsec')
                WHERE workspace_id = $1 AND released_at IS NULL"#,
@@ -68,10 +89,7 @@ impl CliPaneBinding {
         )
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
-        Self::find_by_id(pool, id)
-            .await?
-            .ok_or(sqlx::Error::RowNotFound)
+        Ok(id)
     }
 
     pub async fn find_by_id(pool: &SqlitePool, id: Uuid) -> Result<Option<Self>, sqlx::Error> {
@@ -112,6 +130,16 @@ impl CliPaneBinding {
         sqlx::query_as::<_, Self>(&sql)
             .bind(session_id)
             .fetch_optional(pool)
+            .await
+    }
+
+    pub async fn has_launch_history(
+        pool: &SqlitePool,
+        session_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cli_pane_bindings WHERE session_id = ?)")
+            .bind(session_id)
+            .fetch_one(pool)
             .await
     }
 

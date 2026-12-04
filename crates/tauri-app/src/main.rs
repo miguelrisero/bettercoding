@@ -110,6 +110,7 @@ impl PushNotifier for TauriNotifier {
 }
 
 fn main() {
+    server::DeploymentImpl::dispatch_agy_pane_launch();
     server::DeploymentImpl::dispatch_claude_resume(|| {
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)

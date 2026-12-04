@@ -101,6 +101,10 @@ async fn propagate_rename(pool: &SqlitePool, workspace_id: Uuid, name: &str) -> 
         return Ok(()); // no session: nothing running to rename
     };
 
+    if session.executor.as_deref() == Some("ANTIGRAVITY") {
+        return Ok(());
+    }
+
     // The session a CLI launch would resume (terminal.rs, cli_agent.rs);
     // none is guaranteed to exist.
     let claude_session_id = CliPaneBinding::resume_session_id(pool, session.id)

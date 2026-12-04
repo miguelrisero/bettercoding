@@ -15,6 +15,8 @@ export function getAgentName(
       return 'Claude Code';
     case BaseCodingAgent.CODEX:
       return 'Codex';
+    case BaseCodingAgent.ANTIGRAVITY:
+      return 'Antigravity';
     default:
       // Sessions stored by an older release can name an agent this build
       // does not ship; show the stored name.
@@ -36,6 +38,9 @@ export function AgentIcon({ agent, className = 'h-4 w-4' }: AgentIconProps) {
       break;
     case BaseCodingAgent.CODEX:
       iconPath = '/agents/codex-dark.svg';
+      break;
+    case BaseCodingAgent.ANTIGRAVITY:
+      iconPath = '/ide/antigravity-dark.svg';
       break;
     default:
       return null;

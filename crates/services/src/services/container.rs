@@ -89,7 +89,29 @@ pub enum ContainerError {
         cleanup: std::io::Error,
     },
     #[error(transparent)]
+    FailedBeforeLaunch(Box<ContainerError>),
+    #[error(transparent)]
     Other(#[from] AnyhowError), // Catches any unclassified errors
+}
+
+impl ContainerError {
+    pub fn confirmed_no_start(&self) -> bool {
+        matches!(
+            self,
+            Self::FailedBeforeLaunch(_) | Self::ExecutorError(ExecutorError::FailedBeforeLaunch(_))
+        )
+    }
+
+    pub fn start_cancelled(&self) -> bool {
+        match self {
+            Self::FailedBeforeLaunch(error) => error.start_cancelled(),
+            Self::ExecutorError(ExecutorError::StartCancelled) => true,
+            Self::ExecutorError(ExecutorError::FailedBeforeLaunch(error)) => {
+                matches!(**error, ExecutorError::StartCancelled)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[async_trait]
@@ -1118,6 +1140,7 @@ pub trait ContainerService {
         executor_config: ExecutorConfig,
         prompt: String,
     ) -> Result<Option<ExecutionProcess>, ContainerError> {
+        executor_config.executor.validate_cli_prompt(&prompt)?;
         self.create(workspace).await?;
 
         let repos = WorkspaceRepo::find_repos_for_workspace(&self.db().pool, workspace.id).await?;
@@ -1224,6 +1247,7 @@ pub trait ContainerService {
         executor_config: ExecutorConfig,
         prompt: String,
     ) -> Result<ExecutionProcess, ContainerError> {
+        executor_config.executor.validate_prompt(&prompt)?;
         // Create container
         self.create(workspace).await?;
 
@@ -1329,6 +1353,18 @@ pub trait ContainerService {
         run_reason: &ExecutionProcessRunReason,
         execution_id: Uuid,
     ) -> Result<ExecutionProcess, ContainerError> {
+        // Validate the prompt before creating an execution or a turn.
+        executor_action.validate_prompt()?;
+        let identity_required = executor_action
+            .base_executor()
+            .is_some_and(executors::executors::BaseCodingAgent::requires_verified_cli_identity);
+        let prepared_action;
+        let executor_action = if identity_required {
+            prepared_action = executor_action.clone().with_resolved_model();
+            &prepared_action
+        } else {
+            executor_action
+        };
         // Create new execution process record
         // Capture current HEAD per repository as the "before" commit for this execution
         let repositories =
@@ -1368,67 +1404,84 @@ pub trait ContainerService {
             execution_id,
             &repo_states,
         )
-        .await?;
+        .await;
+        let execution_process = match execution_process {
+            Ok(process) => process,
+            Err(error) => {
+                // The row can exist even when creating its repo state fails.
+                if identity_required
+                    && let Err(update_error) = ExecutionProcess::update_completion(
+                        &self.db().pool,
+                        execution_id,
+                        ExecutionProcessStatus::Failed,
+                        Some(ExecutionProcess::FAILED_BEFORE_LAUNCH),
+                    )
+                    .await
+                {
+                    tracing::error!(%execution_id, %update_error, "Failed to record a pre-launch setup error");
+                }
+                return Err(error.into());
+            }
+        };
         self.msg_stores()
             .write()
             .await
             .insert(execution_process.id, Arc::new(MsgStore::new()));
-        if *run_reason != ExecutionProcessRunReason::ArchiveScript
-            && let Err(e) = Workspace::set_archived(&self.db().pool, workspace.id, false).await
-        {
-            self.msg_stores()
-                .write()
-                .await
-                .remove(&execution_process.id);
-            return Err(e.into());
+        let setup = async {
+            if *run_reason != ExecutionProcessRunReason::ArchiveScript {
+                Workspace::set_archived(&self.db().pool, workspace.id, false).await?;
+            }
+
+            if let Some(prompt) = match executor_action.typ() {
+                ExecutorActionType::CodingAgentInitialRequest(coding_agent_request) => {
+                    Some(coding_agent_request.prompt.clone())
+                }
+                ExecutorActionType::CodingAgentFollowUpRequest(follow_up_request) => {
+                    Some(follow_up_request.prompt.clone())
+                }
+                ExecutorActionType::ReviewRequest(review_request) => {
+                    Some(review_request.prompt.clone())
+                }
+                ExecutorActionType::ScriptRequest(_) => None,
+            } {
+                let create_coding_agent_turn = CreateCodingAgentTurn {
+                    execution_process_id: execution_process.id,
+                    prompt: Some(prompt),
+                };
+
+                let coding_agent_turn_id = Uuid::new_v4();
+
+                CodingAgentTurn::create(
+                    &self.db().pool,
+                    &create_coding_agent_turn,
+                    coding_agent_turn_id,
+                )
+                .await?;
+            }
+            Ok::<(), ContainerError>(())
         }
-
-        if let Some(prompt) = match executor_action.typ() {
-            ExecutorActionType::CodingAgentInitialRequest(coding_agent_request) => {
-                Some(coding_agent_request.prompt.clone())
-            }
-            ExecutorActionType::CodingAgentFollowUpRequest(follow_up_request) => {
-                Some(follow_up_request.prompt.clone())
-            }
-            ExecutorActionType::ReviewRequest(review_request) => {
-                Some(review_request.prompt.clone())
-            }
-            ExecutorActionType::ScriptRequest(_) => None,
-        } {
-            let create_coding_agent_turn = CreateCodingAgentTurn {
-                execution_process_id: execution_process.id,
-                prompt: Some(prompt),
-            };
-
-            let coding_agent_turn_id = Uuid::new_v4();
-
-            if let Err(e) = CodingAgentTurn::create(
-                &self.db().pool,
-                &create_coding_agent_turn,
-                coding_agent_turn_id,
-            )
-            .await
-            {
+        .await;
+        let (start, setup_failed) = match setup {
+            Ok(()) => (
+                self.start_execution_inner(workspace, &execution_process, executor_action)
+                    .await,
+                false,
+            ),
+            Err(error) if identity_required => (Err(error), true),
+            Err(error) => {
                 self.msg_stores()
                     .write()
                     .await
                     .remove(&execution_process.id);
-                return Err(e.into());
+                return Err(error);
             }
-        }
-
-        if let Err(start_error) = self
-            .start_execution_inner(workspace, &execution_process, executor_action)
-            .await
-        {
+        };
+        if let Err(start_error) = start {
             self.msg_stores()
                 .write()
                 .await
                 .remove(&execution_process.id);
-            let status = if matches!(
-                start_error,
-                ContainerError::ExecutorError(ExecutorError::StartCancelled)
-            ) {
+            let status = if start_error.start_cancelled() {
                 ExecutionProcessStatus::Killed
             } else {
                 ExecutionProcessStatus::Failed
@@ -1441,7 +1494,8 @@ pub trait ContainerService {
                 &self.db().pool,
                 execution_process.id,
                 status,
-                None,
+                (identity_required && (setup_failed || start_error.confirmed_no_start()))
+                    .then_some(ExecutionProcess::FAILED_BEFORE_LAUNCH),
             )
             .await
             {
@@ -1536,7 +1590,18 @@ pub trait ContainerService {
             }
             #[cfg(not(feature = "qa-mode"))]
             {
-                if let Some(executor) =
+                if executor_profile_id.executor
+                    == executors::executors::BaseCodingAgent::Antigravity
+                {
+                    let expected = match executor_action.typ() {
+                        ExecutorActionType::CodingAgentFollowUpRequest(request) => {
+                            Some(request.session_id.clone())
+                        }
+                        ExecutorActionType::ReviewRequest(request) => request.session_id.clone(),
+                        _ => None,
+                    };
+                    executors::executors::antigravity::normalize_managed_logs(msg_store, expected);
+                } else if let Some(executor) =
                     ExecutorConfigs::get_cached().get_coding_agent(&executor_profile_id)
                 {
                     let _ = executor.normalize_logs(msg_store, &working_dir);

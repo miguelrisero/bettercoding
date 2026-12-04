@@ -32,9 +32,18 @@ pub enum CliResume {
 pub enum CliPromptArg {
     /// Trailing positional argument: `<program> <base_args> '<prompt>'`.
     Positional,
+    /// A named flag accepts the first prompt as a single value.
+    Flag(String),
     /// No command-line way to seed the first prompt; it must be delivered after
     /// launch (e.g. via tmux send-keys). The bootstrap starts a bare TUI.
     Unsupported,
+}
+
+/// Conservative budget for one prompt argument, including its terminating NUL.
+pub const MAX_PROMPT_ARG_BYTES: usize = 100_001;
+
+pub fn prompt_flag_fits(flag: &str, prompt_bytes: usize) -> bool {
+    prompt_bytes <= MAX_PROMPT_ARG_BYTES.saturating_sub(flag.len().saturating_add(2))
 }
 
 /// How to launch the agent's TUI when there's nothing explicit to resume and no
@@ -50,6 +59,19 @@ pub enum CliContinue {
     ResumeLast { subcommand: String },
     /// Always start a fresh TUI.
     Fresh,
+    /// Leave an interactive shell for manual recovery.
+    Shell { notice: String },
+}
+
+/// The reserved workspace and session for a launch that records durable history.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CliLaunchPermit {
+    pub database: std::path::PathBuf,
+    pub workspace_id: uuid::Uuid,
+    pub session_id: uuid::Uuid,
+    pub fence: String,
+    pub resume_id: Option<String>,
+    pub receipt: std::path::PathBuf,
 }
 
 /// A fully-resolved recipe for launching one agent's interactive CLI in a tmux
@@ -59,9 +81,12 @@ pub enum CliContinue {
 /// [`StandardCodingAgentExecutor::interactive_cli_spec`]: super::StandardCodingAgentExecutor::interactive_cli_spec
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliLaunchSpec {
-    /// Binary the bootstrap gates on (`command -v <program>`) and exec's. Must
-    /// be a bare command name (validated by the bootstrap before use).
+    /// Binary name used for display and process detection.
     pub program: String,
+    /// Absolute executable validated by the launcher, when required.
+    pub executable: Option<String>,
+    /// The in-pane launch permit, when the agent requires one.
+    pub launch_permit: Option<CliLaunchPermit>,
     /// Flags applied to every launch form except the resume-by-subcommand form
     /// (model / reasoning effort / sandbox / approval / autonomy / cwd …).
     /// Returned as discrete argv entries; the bootstrap shell-quotes each.
@@ -85,6 +110,8 @@ impl CliLaunchSpec {
     pub fn new(program: impl Into<String>, base_args: Vec<String>) -> Self {
         Self {
             program: program.into(),
+            executable: None,
+            launch_permit: None,
             base_args,
             session_args: Vec::new(),
             short_tmp: None,

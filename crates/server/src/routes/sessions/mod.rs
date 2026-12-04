@@ -220,6 +220,23 @@ pub async fn follow_up(
     Json(payload): Json<CreateFollowUpAttempt>,
 ) -> Result<DispatchResponse, ApiError> {
     let pool = &deployment.db().pool;
+    payload
+        .executor_config
+        .executor
+        .validate_prompt(&payload.prompt)
+        .map_err(ApiError::Executor)?;
+
+    if payload
+        .executor_config
+        .executor
+        .requires_verified_cli_identity()
+        && payload.retry_process_id.is_some()
+    {
+        return Err(ApiError::BadRequest(
+            "Antigravity cannot rewind a conversation. Send a new message or start a new session."
+                .into(),
+        ));
+    }
 
     // Load workspace from session
     let workspace = Workspace::find_by_id(pool, session.workspace_id)
@@ -314,7 +331,9 @@ pub async fn follow_up(
     let outcome = match dispatch {
         Ok(outcome) => outcome,
         Err(error @ CliCollabError::ClaudeTranscriptRestore(_)) => return Err(error.into()),
-        Err(error @ CliCollabError::RetryPreflight(_)) => {
+        Err(
+            error @ (CliCollabError::RetryPreflight(_) | CliCollabError::FollowUpNotSupported(_)),
+        ) => {
             return Err(ApiError::Conflict(error.to_string()));
         }
         Err(CliCollabError::ExecutorStartupAfterSpawn {

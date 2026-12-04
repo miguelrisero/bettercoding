@@ -14,7 +14,8 @@ use db::{
     models::{
         coding_agent_turn::{CodingAgentResumeInfo, CodingAgentTurn},
         execution_process::{
-            ExecutionContext, ExecutionProcess, ExecutionProcessRunReason, ExecutionProcessStatus,
+            AntigravityContinuation, ExecutionContext, ExecutionProcess, ExecutionProcessRunReason,
+            ExecutionProcessStatus,
         },
         execution_process_repo_state::ExecutionProcessRepoState,
         repo::Repo,
@@ -1876,9 +1877,28 @@ impl LocalContainerService {
             Session::update_executor(&self.db.pool, session.id, &executor.to_string()).await?;
         }
 
-        // Get latest agent turn for session continuity (from coding agent turns)
-        let latest_session_info =
-            CodingAgentTurn::find_latest_session_info(&self.db.pool, session.id).await?;
+        let mut queued_data = queued_data.clone();
+        let latest_session_info = if executor.requires_verified_cli_identity() {
+            match ExecutionProcess::antigravity_continuation(&self.db.pool, session.id).await? {
+                AntigravityContinuation::FirstTurn => None,
+                AntigravityContinuation::Verified { id, model } => {
+                    queued_data.executor_config.model_id = Some(model);
+                    Some(CodingAgentResumeInfo {
+                        session_id: id,
+                        message_id: None,
+                    })
+                }
+                AntigravityContinuation::Unverified
+                | AntigravityContinuation::PendingCliFirstTurn => {
+                    return Err(executors::executors::ExecutorError::FollowUpNotSupported(
+                        executors::executors::antigravity::UNVERIFIED_CONVERSATION.into(),
+                    )
+                    .into());
+                }
+            }
+        } else {
+            CodingAgentTurn::find_latest_session_info(&self.db.pool, session.id).await?
+        };
 
         let repos = WorkspaceRepo::find_repos_for_workspace(&self.db.pool, workspace.id).await?;
         let cleanup_action = self.cleanup_actions_for_repos(&repos);
@@ -1890,7 +1910,7 @@ impl LocalContainerService {
             .cloned();
 
         let action_type = queued_action_type(
-            queued_data,
+            &queued_data,
             latest_session_info,
             working_dir,
             reset_to_message_id,
@@ -2073,8 +2093,20 @@ impl CliExecutorDispatcher for LocalContainerService {
         cancel: CancellationToken,
         spawn_notice: watch::Sender<Option<Uuid>>,
     ) -> anyhow::Result<ExecutionProcess> {
-        if retry.is_some() && needs_retry_preflight(executor_config) {
-            anyhow::bail!("Claude retry requires a prepared launch under a workspace reservation");
+        if retry.is_some() {
+            if needs_retry_preflight(executor_config) {
+                anyhow::bail!(
+                    "Claude retry requires a prepared launch under a workspace reservation"
+                );
+            }
+            if executor_config.executor == BaseCodingAgent::Antigravity {
+                return Err(ContainerError::from(
+                    executors::executors::ExecutorError::FollowUpNotSupported(
+                        "Antigravity cannot rewind a conversation".into(),
+                    ),
+                )
+                .into());
+            }
         }
         let workspace = Workspace::find_by_id(&self.db.pool, session.workspace_id)
             .await?
@@ -2378,13 +2410,25 @@ impl ContainerService for LocalContainerService {
         execution_process: &ExecutionProcess,
         executor_action: &ExecutorAction,
     ) -> Result<(), ContainerError> {
+        use executors::executors::ExecutorError;
+
+        let track_identity = executor_action
+            .base_executor()
+            .is_some_and(BaseCodingAgent::requires_verified_cli_identity);
+        let before_launch = |error| {
+            if track_identity {
+                ContainerError::FailedBeforeLaunch(Box::new(error))
+            } else {
+                error
+            }
+        };
         let id = execution_process.id;
         let pending = self.pending_starts.read().await.get(&id).cloned();
         if pending
             .as_ref()
             .is_some_and(|start| start.cancel.is_cancelled())
         {
-            return Err(executors::executors::ExecutorError::StartCancelled.into());
+            return Err(before_launch(ExecutorError::StartCancelled.into()));
         }
         // Get the worktree path
         let container_ref = workspace
@@ -2392,7 +2436,8 @@ impl ContainerService for LocalContainerService {
             .as_ref()
             .ok_or(ContainerError::Other(anyhow!(
                 "Container ref not found for workspace"
-            )))?;
+            )))
+            .map_err(before_launch)?;
         let current_dir = PathBuf::from(container_ref);
 
         let approvals_service: Arc<dyn ExecutorApprovalService> =
@@ -2413,12 +2458,9 @@ impl ContainerService for LocalContainerService {
             .as_ref()
             .and_then(|start| start.spawn_notice.clone());
         let prepared = match pending.as_ref().and_then(|start| start.prepared.as_ref()) {
-            Some(slot) => Some(
-                slot.lock()
-                    .await
-                    .take()
-                    .ok_or_else(|| anyhow!("Prepared retry launch already used"))?,
-            ),
+            Some(slot) => Some(slot.lock().await.take().ok_or_else(|| {
+                before_launch(anyhow!("Prepared retry launch already used").into())
+            })?),
             None => None,
         };
         let result = if let Some(launch) = prepared {
@@ -2429,7 +2471,10 @@ impl ContainerService for LocalContainerService {
             )
             .await
         } else {
-            let mut env = self.execution_env(workspace, &current_dir).await?;
+            let mut env = self
+                .execution_env(workspace, &current_dir)
+                .await
+                .map_err(before_launch)?;
             if let Some(notice) = notice {
                 env.set_spawn_notice(id, notice);
             }
@@ -2458,9 +2503,10 @@ impl ContainerService for LocalContainerService {
                 (*child, Some(error))
             }
             Err(error) => {
-                if pending
-                    .as_ref()
-                    .is_some_and(|start| start.cancel.is_cancelled())
+                if !track_identity
+                    && pending
+                        .as_ref()
+                        .is_some_and(|start| start.cancel.is_cancelled())
                 {
                     return Err(executors::executors::ExecutorError::StartCancelled.into());
                 }

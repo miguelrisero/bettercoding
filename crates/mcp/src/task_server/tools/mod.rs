@@ -385,7 +385,12 @@ impl McpServer {
 
     fn parse_executor_agent(executor: &str) -> Result<BaseCodingAgent, ToolError> {
         let normalized = executor.replace('-', "_").to_ascii_uppercase();
-        BaseCodingAgent::from_str(&normalized)
+        let normalized = if normalized == "AGY" {
+            "ANTIGRAVITY"
+        } else {
+            &normalized
+        };
+        BaseCodingAgent::from_str(normalized)
             .map_err(|_| ToolError::message(format!("Unknown executor '{executor}'.")))
     }
 
