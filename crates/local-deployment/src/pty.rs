@@ -1048,6 +1048,8 @@ impl crate::LocalDeployment {
             let model = model
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("Invalid Antigravity model"))?;
+            #[cfg(unix)]
+            let mut signals = None;
             let mut child = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
@@ -1057,10 +1059,24 @@ impl crate::LocalDeployment {
                     &permit,
                     prompt_file.as_deref(),
                     &mut launch_possible,
+                    async |command: &mut std::process::Command| {
+                        #[cfg(unix)]
+                        {
+                            let relay = PaneChildSignals::install(false)?;
+                            relay.configure(command);
+                            signals = Some(relay);
+                        }
+                        command.spawn()
+                    },
                 ))?;
             if let Some(file) = receipt.take() {
                 let _ = serde_json::to_writer(file, &AgyPaneReceipt::Started);
             }
+            #[cfg(unix)]
+            signals
+                .expect("a successful pane spawn installs the signal relay")
+                .wait(&mut child)?;
+            #[cfg(not(unix))]
             child.wait()?;
             Ok(())
         })();
@@ -1094,6 +1110,7 @@ async fn start_agy_pane(
     permit: &CliLaunchPermit,
     prompt_file: Option<&Path>,
     launch_possible: &mut bool,
+    spawn: impl AsyncFnOnce(&mut std::process::Command) -> std::io::Result<std::process::Child>,
 ) -> anyhow::Result<std::process::Child> {
     use db::models::{
         execution_process::{AntigravityContinuation, ExecutionProcess},
@@ -1191,7 +1208,7 @@ async fn start_agy_pane(
     .await?;
     *launch_possible = true;
     tx.commit().await?;
-    let child = command.spawn()?;
+    let child = spawn(&mut command).await?;
     if let Some(path) = prompt_file {
         let _ = std::fs::remove_file(path);
     }
@@ -1796,6 +1813,103 @@ fn probe_confirmation_before(
     Ok(ready)
 }
 
+// Each pane helper installs these dispositions in its own process.
+#[cfg(unix)]
+struct PaneChildSignals {
+    blocked: libc::sigset_t,
+    original: libc::sigset_t,
+}
+
+#[cfg(unix)]
+impl PaneChildSignals {
+    const PANE_SIGNALS: [libc::c_int; 4] =
+        [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT];
+    const STOP_SIGNALS: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGTERM];
+
+    extern "C" fn relay(signal: libc::c_int) {
+        // The foreground process group already delivers INT and QUIT to the child.
+        if matches!(signal, libc::SIGHUP | libc::SIGTERM | libc::SIGUSR1) {
+            PANE_CHILD_PENDING_SIGNALS.fetch_or(1 << signal, Ordering::Relaxed);
+        }
+    }
+
+    fn check(result: libc::c_int) -> std::io::Result<()> {
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn install(handover: bool) -> std::io::Result<Self> {
+        // Block delivery across spawn and registration. Caught dispositions reset at exec.
+        let mut blocked = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+        let mut original = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+        Self::check(unsafe { libc::sigemptyset(&mut blocked) })?;
+        for signal in Self::PANE_SIGNALS {
+            Self::check(unsafe { libc::sigaddset(&mut blocked, signal) })?;
+        }
+        Self::check(unsafe { libc::sigprocmask(libc::SIG_BLOCK, &blocked, &mut original) })?;
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        action.sa_sigaction = Self::relay as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        Self::check(unsafe { libc::sigemptyset(&mut action.sa_mask) })?;
+        for signal in Self::PANE_SIGNALS
+            .into_iter()
+            .chain(handover.then_some(libc::SIGUSR1))
+        {
+            Self::check(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) })?;
+        }
+        Ok(Self { blocked, original })
+    }
+
+    fn configure(&self, command: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+
+        let original = self.original;
+        // Inherit the foreground group and terminal descriptors unchanged.
+        unsafe {
+            command.pre_exec(move || {
+                Self::check(libc::sigprocmask(
+                    libc::SIG_SETMASK,
+                    &original,
+                    std::ptr::null_mut(),
+                ))
+            });
+        }
+    }
+
+    fn unblock(&self) -> std::io::Result<()> {
+        Self::check(unsafe {
+            libc::sigprocmask(libc::SIG_UNBLOCK, &self.blocked, std::ptr::null_mut())
+        })
+    }
+
+    fn take_stop(signal: libc::c_int) -> bool {
+        PANE_CHILD_PENDING_SIGNALS.fetch_and(!(1 << signal), Ordering::Relaxed) & (1 << signal) != 0
+    }
+
+    fn wait(&self, child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+        self.unblock()?;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            for signal in Self::STOP_SIGNALS {
+                if Self::take_stop(signal) {
+                    // The unreaped direct child pins this PID until the next wait.
+                    unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+}
+
+#[cfg(unix)]
+static PANE_CHILD_PENDING_SIGNALS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
 #[cfg(target_os = "linux")]
 fn supervise_claude_child(
     flags: &[std::ffi::OsString],
@@ -1806,61 +1920,18 @@ fn supervise_claude_child(
     mut probe_confirmation: impl FnMut(bool) -> anyhow::Result<bool>,
     mut confirm: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<std::process::ExitStatus> {
-    use std::{io, os::unix::process::CommandExt, sync::atomic::AtomicU32};
-
     use anyhow::Context;
 
-    static PENDING: AtomicU32 = AtomicU32::new(0);
-    extern "C" fn relay(signal: libc::c_int) {
-        if matches!(signal, libc::SIGHUP | libc::SIGTERM | libc::SIGUSR1) {
-            PENDING.fetch_or(1 << signal, Ordering::Relaxed);
-        }
-    }
-    fn check(result: libc::c_int) -> io::Result<()> {
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    // Block delivery across fork and registration. Caught dispositions reset at exec.
-    let mut mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-    let mut original = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-    check(unsafe { libc::sigemptyset(&mut mask) })?;
-    for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
-        check(unsafe { libc::sigaddset(&mut mask, signal) })?;
-    }
-    check(unsafe { libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut original) })?;
-    let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
-    action.sa_sigaction = relay as *const () as usize;
-    action.sa_flags = libc::SA_RESTART;
-    check(unsafe { libc::sigemptyset(&mut action.sa_mask) })?;
-    for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
-        check(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) })?;
-    }
-    if handover {
-        check(unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) })?;
-    }
+    let signals = PaneChildSignals::install(handover)?;
     let mut command = std::process::Command::new("claude");
     command.args(flags).args(["--resume", native_id]);
-    unsafe {
-        command.pre_exec(move || {
-            check(libc::sigprocmask(
-                libc::SIG_SETMASK,
-                &original,
-                std::ptr::null_mut(),
-            ))
-        });
-    }
+    signals.configure(&mut command);
     let mut child = spawn(&mut command)?;
     let launcher_pid = child.id();
     let confirmation_deadline = Instant::now() + CLAUDE_CONFIRMATION_TIMEOUT;
     let mut confirmed = false;
     // The unreaped launcher pins its PID. Its pidfd wakes the wait when it exits.
-    let launcher_fd =
-        check(unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) })
-            .and_then(|()| open_pidfd(launcher_pid));
+    let launcher_fd = signals.unblock().and_then(|()| open_pidfd(launcher_pid));
     let launcher_fd = match launcher_fd {
         Ok(fd) => fd,
         Err(error) => {
@@ -1874,7 +1945,7 @@ fn supervise_claude_child(
     let mut mismatch_since: Option<Instant> = None;
     let result = (|| loop {
         anyhow::ensure!(
-            PENDING.load(Ordering::Relaxed) & (1 << libc::SIGUSR1) == 0,
+            PANE_CHILD_PENDING_SIGNALS.load(Ordering::Relaxed) & (1 << libc::SIGUSR1) == 0,
             "handover launch permit revoked"
         );
         let launcher_status = child.try_wait()?;
@@ -1897,8 +1968,8 @@ fn supervise_claude_child(
                 entry.insert(fd);
             }
         }
-        for signal in [libc::SIGHUP, libc::SIGTERM] {
-            if PENDING.fetch_and(!(1 << signal), Ordering::Relaxed) & (1 << signal) == 0 {
+        for signal in PaneChildSignals::STOP_SIGNALS {
+            if !PaneChildSignals::take_stop(signal) {
                 continue;
             }
             if launcher_status.is_none() && !native.contains_key(&child.id()) {
@@ -6455,6 +6526,29 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn antigravity_supervisor_relays_stop_and_collects_the_foreground_child() {
+        use std::{os::unix::process::ExitStatusExt, process::Command};
+
+        if run_supervisor_fixture(
+            "pty::tests::antigravity_supervisor_relays_stop_and_collects_the_foreground_child",
+        ) {
+            return;
+        }
+        let signals = PaneChildSignals::install(false).unwrap();
+        for stop in PaneChildSignals::STOP_SIGNALS {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("5");
+            signals.configure(&mut command);
+            let mut child = command.spawn().unwrap();
+            let pgid = unsafe { libc::getpgid(child.id() as libc::pid_t) };
+            assert_eq!(pgid, unsafe { libc::getpgrp() });
+            assert_eq!(unsafe { libc::raise(stop) }, 0);
+            assert_eq!(signals.wait(&mut child).unwrap().signal(), Some(stop));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn supervisor_returns_when_the_launcher_exits() {
         if run_supervisor_fixture("pty::tests::supervisor_returns_when_the_launcher_exits") {
             return;
@@ -6862,13 +6956,23 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn antigravity_rejected_probe_creates_no_launch_history() {
-        use std::os::unix::fs::PermissionsExt;
-
+    async fn antigravity_probe_rejection_preserves_verified_resume_until_spawn() {
         use db::models::{
+            coding_agent_turn::{CodingAgentTurn, CreateCodingAgentTurn},
+            execution_process::{
+                AntigravityContinuation, CreateExecutionProcess, ExecutionProcess,
+                ExecutionProcessRunReason, ExecutionProcessStatus,
+            },
             session::{CreateSession, Session},
             workspace::{CreateWorkspace, Workspace},
             workspace_spawn_reservation::SpawnReservationHolder,
+        };
+        use executors::{
+            actions::{
+                ExecutorAction, ExecutorActionType, coding_agent_initial::CodingAgentInitialRequest,
+            },
+            executors::BaseCodingAgent,
+            profile::ExecutorConfig,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -6908,20 +7012,68 @@ mod tests {
         Session::set_pending_cli_prompt(&pool, session_id, "fixture prompt")
             .await
             .unwrap();
+        let native_id = Uuid::new_v4().to_string();
+        let mut executor_config = ExecutorConfig::new(BaseCodingAgent::Antigravity);
+        executor_config.model_id = Some("fixture-model".into());
+        let execution_id = Uuid::new_v4();
+        ExecutionProcess::create(
+            &pool,
+            &CreateExecutionProcess {
+                session_id,
+                executor_action: ExecutorAction::new(
+                    ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
+                        executor_config,
+                        prompt: "managed prompt".into(),
+                        working_dir: None,
+                    }),
+                    None,
+                ),
+                run_reason: ExecutionProcessRunReason::CodingAgent,
+            },
+            execution_id,
+            &[],
+        )
+        .await
+        .unwrap();
+        CodingAgentTurn::create(
+            &pool,
+            &CreateCodingAgentTurn {
+                execution_process_id: execution_id,
+                prompt: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        CodingAgentTurn::update_agent_session_id(&pool, execution_id, &native_id)
+            .await
+            .unwrap();
+        ExecutionProcess::update_completion(
+            &pool,
+            execution_id,
+            ExecutionProcessStatus::Completed,
+            Some(0),
+        )
+        .await
+        .unwrap();
+        let continuation = || ExecutionProcess::antigravity_continuation(&pool, session_id);
+        let verified = AntigravityContinuation::Verified {
+            id: native_id.clone(),
+            model: "fixture-model".into(),
+        };
+        assert_eq!(continuation().await.unwrap(), verified);
         let reservation =
             WorkspaceSpawnReservation::acquire(&pool, workspace_id, SpawnReservationHolder::Cli)
                 .await
                 .unwrap()
                 .unwrap();
-        let program = dir.path().join("agy");
-        std::fs::write(&program, "#!/bin/sh\ncase \"$1\" in\n--version) printf '1.5.23\\n';;\nmodels) printf 'other-model\\tOther\\n';;\n*) exit 7;;\nesac\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy-pane.sh");
         let permit = CliLaunchPermit {
             database,
             workspace_id,
             session_id,
             fence: reservation.fence,
-            resume_id: None,
+            resume_id: Some(native_id.clone()),
             receipt: dir.path().join("receipt"),
         };
         let mut launch_possible = false;
@@ -6929,10 +7081,13 @@ mod tests {
         std::fs::write(&prompt_path, "fixture prompt").unwrap();
         let result = start_agy_pane(
             &program,
-            "fixture-model",
+            "unavailable-model",
             &permit,
             Some(&prompt_path),
             &mut launch_possible,
+            async |_: &mut std::process::Command| {
+                panic!("a failed probe must never spawn the agent")
+            },
         )
         .await;
         let Err(error) = result else {
@@ -6941,7 +7096,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("model fixture-model is unavailable")
+                .contains("model unavailable-model is unavailable")
         );
         assert!(!launch_possible);
         assert!(
@@ -6956,6 +7111,37 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("fixture prompt")
+        );
+        assert_eq!(continuation().await.unwrap(), verified);
+
+        let mut child = start_agy_pane(
+            &program,
+            "fixture-model",
+            &permit,
+            None,
+            &mut launch_possible,
+            async |command: &mut std::process::Command| {
+                let binding = CliPaneBinding::find_active_for_workspace(&pool, workspace_id)
+                    .await
+                    .unwrap()
+                    .expect("binding must be committed before spawn");
+                assert_eq!(binding.session_id, session_id);
+                assert_eq!(binding.bound_via, CliPaneBoundVia::CliResume);
+                assert!(binding.claude_session_id.is_none());
+                assert_eq!(
+                    command.get_args().last(),
+                    Some(std::ffi::OsStr::new(&native_id))
+                );
+                command.spawn()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(launch_possible);
+        assert_eq!(
+            continuation().await.unwrap(),
+            AntigravityContinuation::Unverified
         );
     }
 

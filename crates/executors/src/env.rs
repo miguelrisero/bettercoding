@@ -248,6 +248,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn antigravity_managed_start_cancellation_has_no_spawn_notice() {
+        use crate::{
+            actions::{
+                ExecutorAction, ExecutorActionType, coding_agent_initial::CodingAgentInitialRequest,
+            },
+            approvals::NoopExecutorApprovalService,
+            executors::{BaseCodingAgent, CancellationToken},
+            profile::ExecutorConfig,
+        };
+
+        let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+        let (notice, spawned) = watch::channel(None);
+        env.set_spawn_notice(uuid::Uuid::new_v4(), notice);
+        let action = ExecutorAction::new(
+            ExecutorActionType::CodingAgentInitialRequest(CodingAgentInitialRequest {
+                executor_config: ExecutorConfig::new(BaseCodingAgent::Antigravity),
+                prompt: "fixture prompt".into(),
+                working_dir: None,
+            }),
+            None,
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = action
+            .spawn_with_budget(
+                std::path::Path::new("."),
+                std::sync::Arc::new(NoopExecutorApprovalService),
+                &env,
+                std::time::Duration::from_secs(30),
+                None,
+                Some(cancel),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ExecutorError::FailedBeforeLaunch(error)) if matches!(*error, ExecutorError::StartCancelled))
+        );
+        assert!(spawned.borrow().is_none());
+    }
+
+    #[tokio::test]
     async fn cancellation_and_timeout_preserve_only_confirmed_no_start() {
         let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
         env.track_launch_attempt();
