@@ -275,7 +275,7 @@ export function NavbarContainer({
         type="button"
         className={
           cliActive
-            ? 'flex size-11 items-center justify-center text-brand'
+            ? 'flex size-11 items-center justify-center rounded-md bg-panel text-high'
             : 'flex size-11 items-center justify-center text-low hover:text-normal'
         }
         onClick={() => handleExecuteAction(Actions.ToggleCliMode)}

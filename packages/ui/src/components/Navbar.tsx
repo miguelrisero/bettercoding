@@ -70,7 +70,7 @@ function NavbarIconButton({
       className={cn(
         'flex items-center justify-center rounded-sm',
         'text-low hover:text-normal',
-        isActive && 'text-normal',
+        isActive && 'bg-panel text-high',
         className
       )}
       {...props}

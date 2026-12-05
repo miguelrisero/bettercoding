@@ -2,7 +2,7 @@
 
 ### CSS Variables & Tailwind Config
 
-The new design follows the Patricia Design System. The tokens live in `../web-core/src/app/styles/new/index.css` (light values in `:root`, dark values in `.dark`). `tailwind.new.config.js` maps them to Tailwind utilities. All styles are scoped to the `.new-design` class.
+The new design follows the Patricia Design System. The tokens live in `../web-core/src/app/styles/new/index.css` (light values in `:root`, dark values in `.dark`). `tailwind.new.config.js` maps them to Tailwind utilities.
 
 Use the semantic tokens in components. Do not use Tailwind palette colours (`gray-*`, `blue-*`, `amber-*`, `black`, `white`), hex or rgb values, or arbitrary shadows. These keep their own colours:
 
@@ -92,7 +92,7 @@ There is one shadow, `shadow-float`. Every `shadow-*` size resolves to it. Use i
 
 ### Focus States
 
-The `ring` utility draws a 3px lime deep (`#c7ea5a`) ring. Rings are inset by default.
+The `ring` utility draws a 3px ring at full opacity in the `ring` colour: ink (`#093344`) in light mode and lime deep (`#c7ea5a`) in dark mode. Rings are inset by default.
 
 ### Logo
 

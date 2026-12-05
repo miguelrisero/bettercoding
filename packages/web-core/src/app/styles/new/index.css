@@ -28,7 +28,7 @@ html {
     --_destructive-foreground: 0 0% 100%;
     --_border: 180 2% 90%; /* hairline #e5e6e6 */
     --_input: 180 6.7% 97.1%; /* paper 2 #f7f8f8 */
-    --_ring: 74.6 77.4% 63.5%; /* lime deep #c7ea5a */
+    --_ring: 197.3 76.6% 15.1%; /* ink: lime deep fails 3:1 on white */
     --_radius: 0.75rem; /* radius/control 12 */
 
     /* Status (light) */
@@ -80,7 +80,7 @@ html {
     --brand-secondary: 195.4 71.4% 19.2%; /* nav active #0e4254 */
     --error: 9.9 58.6% 44.5%;
     --success: 144.1 63.4% 30%;
-    --merged: 193.6 35.3% 46.7%; /* chart 2 #4d8ea1 */
+    --merged: 193.6 45% 33%; /* chart 2 hue, darkened for 4.5:1 text */
 
     --app-sans: 'Onest', 'Noto Emoji', sans-serif;
     --app-mono: 'IBM Plex Mono', monospace;

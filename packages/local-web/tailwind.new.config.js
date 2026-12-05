@@ -85,6 +85,9 @@ module.exports = {
       ringColor: {
         DEFAULT: 'hsl(var(--ring))',
       },
+      ringOpacity: {
+        DEFAULT: '1',
+      },
       boxShadow: {
         // Patricia has one shadow, for things that float
         sm: 'var(--shadow-float)',
@@ -130,7 +133,16 @@ module.exports = {
         "on-attention": "hsl(var(--text-on-attention))",
         // Text on accent
         'on-brand': "hsl(var(--text-on-brand))",
-        // shadcn-style colors (used by @apply in CSS base layer)
+        // shadcn-style colors
+        destructive: "hsl(var(--destructive))",
+        'destructive-foreground': "hsl(var(--destructive-foreground))",
+        muted: "hsl(var(--muted))",
+        'muted-foreground': "hsl(var(--muted-foreground))",
+        accent: "hsl(var(--accent))",
+        'accent-foreground': "hsl(var(--accent-foreground))",
+        input: "hsl(var(--input))",
+        ring: "hsl(var(--ring))",
+        'primary-foreground': "hsl(var(--primary-foreground))",
         background: "hsl(var(--bg-primary))",
         foreground: "hsl(var(--text-normal))",
         border: "hsl(var(--border))",
