@@ -155,7 +155,7 @@ export default function HomePage() {
                         isOnline
                           ? "bg-success"
                           : isUnpaired
-                            ? "border border-warning bg-white"
+                            ? "border border-warning bg-primary"
                             : "bg-low"
                       }`}
                     />

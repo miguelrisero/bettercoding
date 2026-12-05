@@ -1,6 +1,6 @@
 'use client';
 
-import { UsersIcon } from '@phosphor-icons/react';
+import { UsersIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Tooltip } from './Tooltip';
 
@@ -107,7 +107,7 @@ export const KanbanAssignee = ({
         className={cn('flex items-center justify-center', 'h-6 w-6', className)}
         aria-label="Unassigned"
       >
-        <UsersIcon className="size-icon-xs text-low" weight="bold" />
+        <UsersIcon className="size-icon-xs text-low" />
       </div>
     );
   }

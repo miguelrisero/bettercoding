@@ -1,10 +1,10 @@
 import * as React from 'react';
 import {
-  ArrowCounterClockwiseIcon,
+  RotateCcwIcon,
   CheckIcon,
-  type Icon,
-  PencilSimpleLineIcon,
-} from '@phosphor-icons/react';
+  PenLineIcon,
+  type LucideIcon,
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 
 interface InputFieldProps {
@@ -13,7 +13,7 @@ interface InputFieldProps {
   placeholder?: string;
   className?: string;
   variant?: 'editable' | 'search';
-  actionIcon?: Icon;
+  actionIcon?: LucideIcon;
   onAction?: () => void;
   disabled?: boolean;
   onFocusChange?: (focused: boolean) => void;
@@ -101,7 +101,7 @@ export function InputField({
   return (
     <div
       className={cn(
-        'bg-secondary border rounded-sm px-base py-half flex items-center gap-base transition-colors',
+        'bg-secondary border rounded-lg px-base py-half flex items-center gap-base transition-colors',
         getBorderClass(),
         className
       )}
@@ -137,16 +137,12 @@ export function InputField({
 
       {/* Editable variant icons */}
       {variant === 'editable' && justSaved && (
-        <CheckIcon
-          className="size-icon-sm text-success shrink-0"
-          weight="bold"
-        />
+        <CheckIcon className="size-icon-sm text-success shrink-0" />
       )}
       {variant === 'editable' && isEditing && !justSaved && (
         <>
-          <ArrowCounterClockwiseIcon
+          <RotateCcwIcon
             className="size-icon-sm text-low shrink-0 cursor-pointer hover:text-normal"
-            weight="bold"
             onMouseDown={(e) => {
               e.preventDefault();
               handleCancel();
@@ -154,7 +150,6 @@ export function InputField({
           />
           <CheckIcon
             className="size-icon-sm text-low shrink-0 cursor-pointer hover:text-normal"
-            weight="bold"
             onMouseDown={(e) => {
               e.preventDefault();
               handleSave();
@@ -163,9 +158,8 @@ export function InputField({
         </>
       )}
       {variant === 'editable' && !isEditing && !justSaved && (
-        <PencilSimpleLineIcon
+        <PenLineIcon
           className="size-icon-sm text-low shrink-0 cursor-pointer hover:text-normal"
-          weight="regular"
           onClick={() => setIsEditing(true)}
         />
       )}
@@ -178,7 +172,7 @@ export function InputField({
           disabled={disabled}
           className="size-icon-sm text-low shrink-0 cursor-pointer hover:text-normal flex items-center justify-center"
         >
-          <ActionIcon className="size-icon-sm" weight="bold" />
+          <ActionIcon className="size-icon-sm" />
         </button>
       )}
     </div>

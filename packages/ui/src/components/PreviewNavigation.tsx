@@ -1,4 +1,4 @@
-import { ArrowLeftIcon, ArrowRightIcon } from '@phosphor-icons/react';
+import { ArrowLeftIcon, ArrowRightIcon } from 'lucide-react';
 import { IconButtonGroup, IconButtonGroupItem } from './IconButtonGroup';
 
 export interface PreviewNavigationState {

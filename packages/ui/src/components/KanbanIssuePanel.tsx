@@ -12,11 +12,11 @@ import { cn } from '../lib/cn';
 import {
   XIcon,
   LinkIcon,
-  DotsThreeIcon,
-  TrashIcon,
+  EllipsisIcon,
+  Trash2Icon,
   PaperclipIcon,
   ImageIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import {
   IssueTagsRow,
   type IssueTagBase,
@@ -269,7 +269,7 @@ export function KanbanIssuePanel({
               className="p-half rounded-sm text-low hover:text-normal hover:bg-panel transition-colors"
               aria-label={t('kanban.copyLink')}
             >
-              <LinkIcon className="size-icon-sm" weight="bold" />
+              <LinkIcon className="size-icon-sm" />
             </button>
           )}
         </div>
@@ -281,7 +281,7 @@ export function KanbanIssuePanel({
               className="p-half rounded-sm text-low hover:text-normal hover:bg-panel transition-colors"
               aria-label={t('kanban.moreActions')}
             >
-              <DotsThreeIcon className="size-icon-sm" weight="bold" />
+              <EllipsisIcon className="size-icon-sm" />
             </button>
           )}
           <button
@@ -290,7 +290,7 @@ export function KanbanIssuePanel({
             className="p-half rounded-sm text-low hover:text-normal hover:bg-panel transition-colors"
             aria-label={t('kanban.closePanel')}
           >
-            <XIcon className="size-icon-sm" weight="bold" />
+            <XIcon className="size-icon-sm" />
           </button>
         </div>
       </div>
@@ -512,7 +512,7 @@ export function KanbanIssuePanel({
             />
             {onDeleteDraft && (
               <IconButton
-                icon={TrashIcon}
+                icon={Trash2Icon}
                 onClick={onDeleteDraft}
                 disabled={isSubmitting}
                 aria-label="Delete draft"

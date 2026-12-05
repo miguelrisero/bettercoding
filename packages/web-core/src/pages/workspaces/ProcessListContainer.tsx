@@ -4,11 +4,7 @@ import { useExecutionProcessesContext } from '@/shared/hooks/useExecutionProcess
 import { useLogsPanel } from '@/shared/hooks/useLogsPanel';
 import { ProcessListItem } from '@bettercoding/ui/components/ProcessListItem';
 import { InputField } from '@bettercoding/ui/components/InputField';
-import {
-  CaretUpIcon,
-  CaretDownIcon,
-  TerminalIcon,
-} from '@phosphor-icons/react';
+import { ChevronUpIcon, ChevronDownIcon, TerminalIcon } from 'lucide-react';
 import { cn } from '@/shared/lib/utils';
 
 export function ProcessListContainer() {
@@ -106,7 +102,7 @@ export function ProcessListContainer() {
               className="p-1 text-low hover:text-normal disabled:opacity-50 disabled:cursor-not-allowed"
               title="Previous match (Shift+Enter)"
             >
-              <CaretUpIcon className="size-icon-sm" weight="bold" />
+              <ChevronUpIcon className="size-icon-sm" />
             </button>
             <button
               onClick={onNextMatch}
@@ -114,7 +110,7 @@ export function ProcessListContainer() {
               className="p-1 text-low hover:text-normal disabled:opacity-50 disabled:cursor-not-allowed"
               title="Next match (Enter)"
             >
-              <CaretDownIcon className="size-icon-sm" weight="bold" />
+              <ChevronDownIcon className="size-icon-sm" />
             </button>
           </div>
         </>
@@ -130,10 +126,7 @@ export function ProcessListContainer() {
         'w-full h-[26px] flex items-center gap-half px-half rounded-sm text-left transition-colors'
       )}
     >
-      <TerminalIcon
-        className="size-icon-sm flex-shrink-0 text-low"
-        weight="regular"
-      />
+      <TerminalIcon className="size-icon-sm flex-shrink-0 text-low" />
       <span
         className={cn(
           'text-sm truncate flex-1',

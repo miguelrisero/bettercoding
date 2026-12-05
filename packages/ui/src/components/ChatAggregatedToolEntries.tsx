@@ -1,4 +1,4 @@
-import { ListMagnifyingGlassIcon, CaretRightIcon } from '@phosphor-icons/react';
+import { TextSearchIcon, ChevronRightIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { ToolStatusDot, type ToolStatusLike } from './ToolStatusDot';
 
@@ -33,7 +33,7 @@ export function ChatAggregatedToolEntries({
   onHoverChange,
   label,
   unit,
-  icon: Icon = ListMagnifyingGlassIcon,
+  icon: Icon = TextSearchIcon,
   className,
   onViewContent,
 }: ChatAggregatedToolEntriesProps) {
@@ -104,7 +104,7 @@ export function ChatAggregatedToolEntries({
       >
         <span className="relative shrink-0 pt-0.5">
           {isHovered ? (
-            <CaretRightIcon
+            <ChevronRightIcon
               className={cn(
                 'size-icon-base transition-transform duration-150',
                 expanded && 'rotate-90'

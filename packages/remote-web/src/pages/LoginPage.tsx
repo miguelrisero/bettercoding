@@ -8,7 +8,7 @@ import {
   type OAuthProvider,
 } from "@remote/shared/lib/api";
 import { storeTokens } from "@remote/shared/lib/auth";
-import { BrandLogo } from "@remote/shared/components/BrandLogo";
+import { BrandLogo } from "@bettercoding/ui/components/BrandLogo";
 import {
   generateVerifier,
   generateChallenge,
@@ -85,7 +85,7 @@ export default function LoginPage() {
         <div className="space-y-double rounded-sm border border-border bg-secondary p-double">
           <header className="space-y-double text-center">
             <div className="flex justify-center">
-              <BrandLogo className="h-8 w-auto" />
+              <BrandLogo className="text-xl" />
             </div>
             <p className="text-sm text-low">Sign in to continue</p>
           </header>

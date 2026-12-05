@@ -1,5 +1,5 @@
 import { cn } from '../lib/cn';
-import { PlusIcon, UsersIcon, XIcon } from '@phosphor-icons/react';
+import { PlusIcon, UsersIcon, XIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { PrimaryButton } from './PrimaryButton';
 import { IconButton } from './IconButton';
@@ -88,7 +88,7 @@ export function IssuePropertyRow({
           <KanbanAssignee assignees={assigneeUsers} />
         ) : (
           <>
-            <UsersIcon className="size-icon-xs" weight="bold" />
+            <UsersIcon className="size-icon-xs" />
             {t('kanban.assignee', 'Assignee')}
           </>
         )}

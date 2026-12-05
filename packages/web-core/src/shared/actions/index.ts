@@ -1,44 +1,43 @@
-import { forwardRef, createElement } from 'react';
-import type { Icon, IconProps } from '@phosphor-icons/react';
-import type { ExecutorConfig, Merge, Workspace } from 'shared/types';
-import type { QueryClient } from '@tanstack/react-query';
 import {
   CopyIcon,
-  PushPinIcon,
+  PinIcon,
   ArchiveIcon,
-  TrashIcon,
+  Trash2Icon,
   PlusIcon,
-  GearIcon,
-  ColumnsIcon,
-  RowsIcon,
-  TextAlignLeftIcon,
-  EyeSlashIcon,
-  SidebarSimpleIcon,
-  ChatsTeardropIcon,
-  GitDiffIcon,
+  SettingsIcon,
+  Columns2Icon,
+  Rows2Icon,
+  AlignLeftIcon,
+  EyeOffIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
+  MessagesSquareIcon,
+  GitCompareIcon,
   TerminalIcon,
-  SignInIcon,
-  SignOutIcon,
-  CaretDoubleUpIcon,
-  CaretDoubleDownIcon,
+  LogInIcon,
+  LogOutIcon,
+  ChevronsUpIcon,
+  ChevronsDownIcon,
   PlayIcon,
   PauseIcon,
-  SpinnerIcon,
+  LoaderCircleIcon,
   GitPullRequestIcon,
   GitMergeIcon,
   GitForkIcon,
-  ArrowsClockwiseIcon,
+  RefreshCwIcon,
   CrosshairIcon,
-  DesktopIcon,
-  PencilSimpleIcon,
+  MonitorIcon,
+  PencilIcon,
   ArrowUpIcon,
   HighlighterIcon,
-  ListIcon,
+  MenuIcon,
   MegaphoneIcon,
-  QuestionIcon,
+  CircleQuestionMarkIcon,
   LinkIcon,
-  LockSimpleIcon,
-} from '@phosphor-icons/react';
+  LockIcon,
+} from 'lucide-react';
+import type { ExecutorConfig, Merge, Workspace } from 'shared/types';
+import type { QueryClient } from '@tanstack/react-query';
 import { useDiffViewStore } from '@/shared/stores/useDiffViewStore';
 import { useWorkspaceDiffStore } from '@/shared/stores/useWorkspaceDiffStore';
 import {
@@ -68,17 +67,6 @@ import { SettingsDialog } from '@/shared/dialogs/settings/SettingsDialog';
 import { CreateWorkspaceFromPrDialog } from '@/shared/dialogs/command-bar/CreateWorkspaceFromPrDialog';
 import { buildWorkspaceCreateInitialState } from '@/shared/lib/workspaceCreateState';
 import { setCreateModeSeedState } from '@/features/create-mode/model/createModeSeedStore';
-
-// Mirrored sidebar icon for right sidebar toggle
-const RightSidebarIcon: Icon = forwardRef<SVGSVGElement, IconProps>(
-  (props, ref) =>
-    createElement(SidebarSimpleIcon, {
-      ref,
-      ...props,
-      style: { transform: 'scaleX(-1)', ...props.style },
-    })
-);
-RightSidebarIcon.displayName = 'RightSidebarIcon';
 
 import type {
   ActionDefinition,
@@ -197,7 +185,7 @@ export const Actions = {
   RenameWorkspace: {
     id: 'rename-workspace',
     label: 'Rename',
-    icon: PencilSimpleIcon,
+    icon: PencilIcon,
     shortcut: 'W R',
     requiresTarget: ActionTargetType.WORKSPACE,
     execute: async (ctx, workspaceId) => {
@@ -215,7 +203,7 @@ export const Actions = {
   SetWorkspaceStatus: {
     id: 'set-workspace-status',
     label: 'Set status…',
-    icon: LockSimpleIcon,
+    icon: LockIcon,
     requiresTarget: ActionTargetType.WORKSPACE,
     execute: async (ctx, workspaceId) => {
       await WorkspaceStatusDialog.show({
@@ -230,7 +218,7 @@ export const Actions = {
   PinWorkspace: {
     id: 'pin-workspace',
     label: (workspace?: Workspace) => (workspace?.pinned ? 'Unpin' : 'Pin'),
-    icon: PushPinIcon,
+    icon: PinIcon,
     shortcut: 'W P',
     requiresTarget: ActionTargetType.WORKSPACE,
     execute: async (ctx, workspaceId) => {
@@ -274,7 +262,7 @@ export const Actions = {
   DeleteWorkspace: {
     id: 'delete-workspace',
     label: 'Delete',
-    icon: TrashIcon,
+    icon: Trash2Icon,
     shortcut: 'W X',
     variant: 'destructive',
     requiresTarget: ActionTargetType.WORKSPACE,
@@ -402,7 +390,7 @@ export const Actions = {
   Settings: {
     id: 'settings',
     label: 'Settings',
-    icon: GearIcon,
+    icon: SettingsIcon,
     shortcut: 'G S',
     requiresTarget: ActionTargetType.NONE,
     execute: async () => {
@@ -413,7 +401,7 @@ export const Actions = {
   SignIn: {
     id: 'sign-in',
     label: 'Sign In',
-    icon: SignInIcon,
+    icon: LogInIcon,
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) => !ctx.isSignedIn,
     execute: async () => {
@@ -427,7 +415,7 @@ export const Actions = {
   SignOut: {
     id: 'sign-out',
     label: 'Sign Out',
-    icon: SignOutIcon,
+    icon: LogOutIcon,
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) => ctx.isSignedIn,
     execute: async (ctx) => {
@@ -461,7 +449,7 @@ export const Actions = {
   WorkspacesGuide: {
     id: 'workspaces-guide',
     label: 'Workspaces Guide',
-    icon: QuestionIcon,
+    icon: CircleQuestionMarkIcon,
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) => ctx.layoutMode === 'workspaces',
     execute: async () => {
@@ -472,7 +460,7 @@ export const Actions = {
   OpenCommandBar: {
     id: 'open-command-bar',
     label: 'Open Command Bar',
-    icon: ListIcon,
+    icon: MenuIcon,
     shortcut: '{mod} K',
     requiresTarget: ActionTargetType.NONE,
     execute: async () => {
@@ -491,13 +479,13 @@ export const Actions = {
       useDiffViewStore.getState().mode === 'unified'
         ? 'Switch to Side-by-Side View'
         : 'Switch to Inline View',
-    icon: ColumnsIcon,
+    icon: Columns2Icon,
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) =>
       ctx.rightMainPanelMode === RIGHT_MAIN_PANEL_MODES.CHANGES &&
       ctx.layoutMode === 'workspaces',
     isActive: (ctx) => ctx.diffViewMode === 'split',
-    getIcon: (ctx) => (ctx.diffViewMode === 'split' ? ColumnsIcon : RowsIcon),
+    getIcon: (ctx) => (ctx.diffViewMode === 'split' ? Columns2Icon : Rows2Icon),
     getTooltip: (ctx) =>
       ctx.diffViewMode === 'split' ? 'Inline view' : 'Side-by-side view',
     execute: () => {
@@ -511,7 +499,7 @@ export const Actions = {
       useDiffViewStore.getState().ignoreWhitespace
         ? 'Show Whitespace Changes'
         : 'Ignore Whitespace Changes',
-    icon: EyeSlashIcon,
+    icon: EyeOffIcon,
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) =>
       ctx.rightMainPanelMode === RIGHT_MAIN_PANEL_MODES.CHANGES &&
@@ -528,7 +516,7 @@ export const Actions = {
       useDiffViewStore.getState().wrapText
         ? 'Disable Line Wrapping'
         : 'Enable Line Wrapping',
-    icon: TextAlignLeftIcon,
+    icon: AlignLeftIcon,
     shortcut: 'T W',
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) =>
@@ -547,7 +535,7 @@ export const Actions = {
       useUiPreferencesStore.getState().isLeftSidebarVisible
         ? 'Hide Left Sidebar'
         : 'Show Left Sidebar',
-    icon: SidebarSimpleIcon,
+    icon: PanelLeftIcon,
     shortcut: 'V S',
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) => ctx.layoutMode === 'workspaces',
@@ -560,7 +548,7 @@ export const Actions = {
   ToggleLeftMainPanel: {
     id: 'toggle-left-main-panel',
     label: 'Toggle Chat Panel',
-    icon: ChatsTeardropIcon,
+    icon: MessagesSquareIcon,
     shortcut: 'V H',
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) => ctx.layoutMode === 'workspaces',
@@ -607,7 +595,7 @@ export const Actions = {
       useUiPreferencesStore.getState().isRightSidebarVisible
         ? 'Hide Right Sidebar'
         : 'Show Right Sidebar',
-    icon: RightSidebarIcon,
+    icon: PanelRightIcon,
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) => ctx.layoutMode === 'workspaces',
     isActive: (ctx) => ctx.isRightSidebarVisible,
@@ -619,7 +607,7 @@ export const Actions = {
   ToggleChangesMode: {
     id: 'toggle-changes-mode',
     label: 'Toggle Changes Panel',
-    icon: GitDiffIcon,
+    icon: GitCompareIcon,
     shortcut: 'V C',
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) => !ctx.isCreateMode && ctx.layoutMode === 'workspaces',
@@ -666,7 +654,7 @@ export const Actions = {
   TogglePreviewMode: {
     id: 'toggle-preview-mode',
     label: 'Toggle Preview Panel',
-    icon: DesktopIcon,
+    icon: MonitorIcon,
     shortcut: 'V P',
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) => !ctx.isCreateMode && ctx.layoutMode === 'workspaces',
@@ -698,13 +686,13 @@ export const Actions = {
         keys.length > 0 && keys.every((k) => expanded[k] !== false);
       return isAllExpanded ? 'Collapse All Diffs' : 'Expand All Diffs';
     },
-    icon: CaretDoubleUpIcon,
+    icon: ChevronsUpIcon,
     requiresTarget: ActionTargetType.NONE,
     isVisible: (ctx) =>
       ctx.rightMainPanelMode === RIGHT_MAIN_PANEL_MODES.CHANGES &&
       ctx.layoutMode === 'workspaces',
     getIcon: (ctx) =>
-      ctx.isAllDiffsExpanded ? CaretDoubleUpIcon : CaretDoubleDownIcon,
+      ctx.isAllDiffsExpanded ? ChevronsUpIcon : ChevronsDownIcon,
     getTooltip: (ctx) =>
       ctx.isAllDiffsExpanded ? 'Collapse all diffs' : 'Expand all diffs',
     execute: () => {
@@ -795,7 +783,7 @@ export const Actions = {
         ctx.devServerState === 'starting' ||
         ctx.devServerState === 'stopping'
       ) {
-        return SpinnerIcon;
+        return LoaderCircleIcon;
       }
       if (ctx.devServerState === 'running') {
         return PauseIcon;
@@ -992,7 +980,7 @@ export const Actions = {
   GitRebase: {
     id: 'git-rebase',
     label: 'Rebase',
-    icon: ArrowsClockwiseIcon,
+    icon: RefreshCwIcon,
     shortcut: 'X R',
     requiresTarget: ActionTargetType.GIT,
     isVisible: (ctx) => ctx.hasWorkspace && ctx.hasGitRepos,
@@ -1089,7 +1077,7 @@ export const Actions = {
   RepoOpenInIDE: {
     id: 'repo-open-in-ide',
     label: 'Open Repo in IDE',
-    icon: DesktopIcon,
+    icon: MonitorIcon,
     requiresTarget: ActionTargetType.GIT,
     isVisible: (ctx) => ctx.hasWorkspace && ctx.hasGitRepos,
     execute: async (_ctx, _workspaceId, repoId) => {
@@ -1111,7 +1099,7 @@ export const Actions = {
   RepoSettings: {
     id: 'repo-settings',
     label: 'Repository Settings',
-    icon: GearIcon,
+    icon: SettingsIcon,
     requiresTarget: ActionTargetType.GIT,
     isVisible: (ctx) => ctx.hasWorkspace && ctx.hasGitRepos,
     execute: async (_ctx, _workspaceId, repoId) => {

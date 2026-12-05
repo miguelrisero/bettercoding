@@ -28,8 +28,8 @@ const RawLogText = memo(
     const shouldApplyStderrFallback = channel === 'stderr' && !hasAnsiCodes;
 
     const highlightClass = isCurrentMatch
-      ? 'bg-yellow-500/60 ring-1 ring-yellow-500 rounded-sm'
-      : 'bg-yellow-500/30 rounded-sm';
+      ? 'bg-attention ring-1 ring-ring rounded-sm'
+      : 'bg-attention/50 rounded-sm';
 
     const highlightMatches = (text: string, key: string | number) => {
       if (!searchQuery) {

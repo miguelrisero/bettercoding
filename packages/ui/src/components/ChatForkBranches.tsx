@@ -1,8 +1,5 @@
 import { useState, type ReactNode, type SyntheticEvent } from 'react';
-import {
-  ArrowCounterClockwiseIcon,
-  GitBranchIcon,
-} from '@phosphor-icons/react';
+import { RotateCcwIcon, GitBranchIcon } from 'lucide-react';
 
 import { Badge } from './Badge';
 import { PrimaryButton } from './PrimaryButton';
@@ -70,9 +67,7 @@ function ForkBranch({
               variant="secondary"
               onClick={branch.onBringBack}
               disabled={branch.isBringingBack}
-              actionIcon={
-                branch.isBringingBack ? 'spinner' : ArrowCounterClockwiseIcon
-              }
+              actionIcon={branch.isBringingBack ? 'spinner' : RotateCcwIcon}
               value={branch.isBringingBack ? bringingBackLabel : bringBackLabel}
               className="min-h-10"
             />

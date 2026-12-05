@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { cn } from '../lib/cn';
-import { CaretDownIcon, type Icon } from '@phosphor-icons/react';
+import { ChevronDownIcon, type LucideIcon } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -21,7 +21,7 @@ export interface MultiSelectDropdownProps<T extends string = string> {
   values: T[];
   options: MultiSelectDropdownOption<T>[];
   onChange: (values: T[]) => void;
-  icon: Icon;
+  icon: LucideIcon;
   label: string;
   menuLabel?: string;
   disabled?: boolean;
@@ -54,7 +54,7 @@ export function MultiSelectDropdown<T extends string = string>({
             'px-base'
           )}
         >
-          <IconComponent className="size-icon-xs" weight="bold" />
+          <IconComponent className="size-icon-xs" />
           {!iconOnly && <span>{label}</span>}
           {values.length > 0 &&
             (renderBadge ? (
@@ -67,9 +67,7 @@ export function MultiSelectDropdown<T extends string = string>({
                 {values.length}
               </Badge>
             ))}
-          {!iconOnly && (
-            <CaretDownIcon className="size-icon-2xs text-low" weight="bold" />
-          )}
+          {!iconOnly && <ChevronDownIcon className="size-icon-2xs text-low" />}
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start">

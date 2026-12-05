@@ -2,10 +2,10 @@ import { useQuery } from '@tanstack/react-query';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   ArrowLeftIcon,
-  ArrowSquareOutIcon,
-  DownloadSimpleIcon,
-  SpinnerIcon,
-} from '@phosphor-icons/react';
+  ExternalLinkIcon,
+  DownloadIcon,
+  LoaderCircleIcon,
+} from 'lucide-react';
 import { MarkdownPreview } from '@/shared/components/MarkdownPreview';
 import { useTheme } from '@/shared/hooks/useTheme';
 import { workspaceFilesApi } from '@/shared/lib/api';
@@ -61,7 +61,7 @@ export function WorkspaceFileViewer({
       download
       className={`inline-flex items-center gap-half min-h-11 px-double rounded-md border text-high hover:bg-secondary ${focusRing}`}
     >
-      <DownloadSimpleIcon className="size-5" weight="bold" />
+      <DownloadIcon className="size-5" />
       Download
     </a>
   );
@@ -81,7 +81,7 @@ export function WorkspaceFileViewer({
         aria-label="Loading"
         className="grid h-full place-items-center"
       >
-        <SpinnerIcon className="size-icon-sm animate-spin text-low" />
+        <LoaderCircleIcon className="size-icon-sm animate-spin text-low" />
       </div>
     );
   } else if (data.kind === 'markdown' || data.kind === 'text') {
@@ -151,11 +151,11 @@ export function WorkspaceFileViewer({
         <Dialog.Overlay className="fixed inset-0 bg-black/60 z-50" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="new-design fixed inset-0 md:inset-6 z-50 bg-primary text-normal flex flex-col min-h-0 md:rounded-lg md:border shadow-xl overflow-hidden focus:outline-none"
+          className="new-design fixed inset-0 md:inset-6 z-50 bg-primary text-normal flex flex-col min-h-0 md:rounded-2xl md:border shadow-float overflow-hidden focus:outline-none"
         >
           <header className="flex items-center gap-half px-half md:px-base py-half border-b shrink-0">
             <Dialog.Close aria-label="Close file preview" className={action}>
-              <ArrowLeftIcon className="size-5" weight="bold" />
+              <ArrowLeftIcon className="size-5" />
             </Dialog.Close>
             <Dialog.Title
               className="min-w-0 flex-1 truncate text-lg font-semibold text-high"
@@ -170,13 +170,13 @@ export function WorkspaceFileViewer({
                 rel="noopener noreferrer"
                 className={action}
               >
-                <ArrowSquareOutIcon className="size-5" weight="bold" />
+                <ExternalLinkIcon className="size-5" />
                 <span className="sr-only md:not-sr-only">Open in new tab</span>
               </a>
             )}
             {downloadUrl && (
               <a href={downloadUrl} download className={action}>
-                <DownloadSimpleIcon className="size-5" weight="bold" />
+                <DownloadIcon className="size-5" />
                 <span className="sr-only md:not-sr-only">Download</span>
               </a>
             )}

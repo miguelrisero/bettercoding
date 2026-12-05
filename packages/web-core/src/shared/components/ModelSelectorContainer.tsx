@@ -3,12 +3,12 @@ import { useTranslation } from 'react-i18next';
 import {
   CheckIcon,
   FastForwardIcon,
-  GearIcon,
+  SettingsIcon,
   HandIcon,
-  ListBulletsIcon,
+  ListIcon,
   SlidersHorizontalIcon,
-  type Icon,
-} from '@phosphor-icons/react';
+  type LucideIcon,
+} from 'lucide-react';
 import type { ExecutorConfig, ModelInfo } from 'shared/types';
 import { BaseCodingAgent, PermissionPolicy } from 'shared/types';
 import { toPrettyCase } from '@/shared/lib/string';
@@ -78,7 +78,7 @@ export function ModelSelectorContainer({
 
   const permissionMetaByPolicy: Record<
     PermissionPolicy,
-    { label: string; icon: Icon }
+    { label: string; icon: LucideIcon }
   > = {
     [PermissionPolicy.AUTO]: {
       label: t('modelSelector.permissionAuto'),
@@ -90,7 +90,7 @@ export function ModelSelectorContainer({
     },
     [PermissionPolicy.PLAN]: {
       label: t('modelSelector.permissionPlan'),
-      icon: ListBulletsIcon,
+      icon: ListIcon,
     },
   };
 
@@ -483,7 +483,7 @@ export function ModelSelectorContainer({
             <DropdownMenuItem disabled>{presetLabel}</DropdownMenuItem>
           )}
           <DropdownMenuSeparator />
-          <DropdownMenuItem icon={GearIcon} onClick={onAdvancedSettings}>
+          <DropdownMenuItem icon={SettingsIcon} onClick={onAdvancedSettings}>
             {t('modelSelector.custom')}
           </DropdownMenuItem>
         </DropdownMenuContent>

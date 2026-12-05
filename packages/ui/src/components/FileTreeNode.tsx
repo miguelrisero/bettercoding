@@ -1,10 +1,10 @@
 import { memo, type ReactNode } from 'react';
 import {
-  CaretDownIcon,
-  CaretRightIcon,
-  FolderSimpleIcon,
-  GithubLogoIcon,
-} from '@phosphor-icons/react';
+  ChevronDownIcon,
+  ChevronRightIcon,
+  FolderIcon,
+  GithubIcon,
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 
 export type FileTreeNodeType = 'file' | 'folder';
@@ -90,17 +90,15 @@ export const FileTreeNode = memo(function FileTreeNode({
         <span className="w-3 flex items-center justify-center shrink-0">
           {isFolder &&
             (isExpanded ? (
-              <CaretDownIcon className="size-icon-xs" weight="fill" />
+              <ChevronDownIcon className="size-icon-xs" />
             ) : (
-              <CaretRightIcon className="size-icon-xs" weight="fill" />
+              <ChevronRightIcon className="size-icon-xs" />
             ))}
         </span>
 
         {/* Icon */}
         <span className="shrink-0">
-          {isFolder ? (
-            <FolderSimpleIcon className="size-icon-sm" weight="fill" />
-          ) : null}
+          {isFolder ? <FolderIcon className="size-icon-sm" /> : null}
           {fileIcon}
         </span>
 
@@ -145,7 +143,7 @@ export const FileTreeNode = memo(function FileTreeNode({
           commentCount != null &&
           commentCount > 0 && (
             <span className="inline-flex items-center gap-0.5 text-xs text-low shrink-0 ml-half">
-              <GithubLogoIcon className="size-icon-xs" weight="fill" />
+              <GithubIcon className="size-icon-xs" />
               {commentCount}
             </span>
           )}

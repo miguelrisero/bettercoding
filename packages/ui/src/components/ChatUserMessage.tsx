@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { PencilSimpleIcon, ArrowUUpLeftIcon } from '@phosphor-icons/react';
+import { PencilIcon, Undo2Icon } from 'lucide-react';
 import { ChatEntryContainer } from './ChatEntryContainer';
 import { Tooltip } from './Tooltip';
 
@@ -50,7 +50,7 @@ export function ChatUserMessage({
               className="p-1 rounded hover:bg-muted text-low hover:text-normal transition-colors"
               aria-label={t('conversation.actions.reset')}
             >
-              <ArrowUUpLeftIcon className="size-icon-xs" />
+              <Undo2Icon className="size-icon-xs" />
             </button>
           </Tooltip>
         )}
@@ -65,7 +65,7 @@ export function ChatUserMessage({
               className="p-1 rounded hover:bg-muted text-low hover:text-normal transition-colors"
               aria-label={t('conversation.actions.edit')}
             >
-              <PencilSimpleIcon className="size-icon-xs" />
+              <PencilIcon className="size-icon-xs" />
             </button>
           </Tooltip>
         )}

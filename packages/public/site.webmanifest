@@ -1,6 +1,6 @@
 {
-  "name": "BetterCoding",
-  "short_name": "BC",
+  "name": "Patricia Coding",
+  "short_name": "Patricia",
   "icons": [
     {
       "src": "/favicon-light.svg",
@@ -20,7 +20,7 @@
       "type": "image/png"
     }
   ],
-  "theme_color": "#f2f2f2",
-  "background_color": "#f2f2f2",
+  "theme_color": "#f6f7f2",
+  "background_color": "#f6f7f2",
   "display": "standalone"
 }

@@ -1,7 +1,7 @@
 import { useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { BaseCodingAgent } from 'shared/types';
-import { CaretDownIcon, CpuIcon, UserCircleIcon } from '@phosphor-icons/react';
+import { ChevronDownIcon, CpuIcon, CircleUserIcon } from 'lucide-react';
 
 import { RunningDots } from '@bettercoding/ui/components/RunningDots';
 import {
@@ -43,7 +43,7 @@ function MainChip({ executor }: Pick<SubagentStripProps, 'executor'>) {
       {executor ? (
         <AgentIcon agent={executor} className="size-icon-sm shrink-0" />
       ) : (
-        <UserCircleIcon
+        <CircleUserIcon
           aria-hidden
           className="size-icon-sm shrink-0 text-low"
         />
@@ -157,7 +157,7 @@ function MobileSubagentStrip({
                 done: doneCount,
               })}
             </span>
-            <CaretDownIcon
+            <ChevronDownIcon
               aria-hidden
               className={cn(
                 'size-icon-sm shrink-0 transition-transform duration-150',

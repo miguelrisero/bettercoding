@@ -67,30 +67,30 @@ function ProcessesTab({ sessionId }: ProcessesTabProps) {
   const getStatusIcon = (status: ExecutionProcessStatus) => {
     switch (status) {
       case 'running':
-        return <Play className="h-4 w-4 text-blue-500" />;
+        return <Play className="h-4 w-4 text-info" />;
       case 'completed':
-        return <CheckCircle className="h-4 w-4 text-green-500" />;
+        return <CheckCircle className="h-4 w-4 text-success" />;
       case 'failed':
         return <AlertCircle className="h-4 w-4 text-destructive" />;
       case 'killed':
-        return <Square className="h-4 w-4 text-gray-500" />;
+        return <Square className="h-4 w-4 text-low" />;
       default:
-        return <Clock className="h-4 w-4 text-gray-400" />;
+        return <Clock className="h-4 w-4 text-low" />;
     }
   };
 
   const getStatusColor = (status: ExecutionProcessStatus) => {
     switch (status) {
       case 'running':
-        return 'bg-blue-50 border-blue-200 text-blue-800';
+        return 'bg-info/10 border-info/30 text-info';
       case 'completed':
-        return 'bg-green-50 border-green-200 text-green-800';
+        return 'bg-success/10 border-success/30 text-success';
       case 'failed':
-        return 'bg-red-50 border-red-200 text-red-800';
+        return 'bg-error/10 border-error/30 text-error';
       case 'killed':
-        return 'bg-gray-50 border-gray-200 text-gray-800';
+        return 'bg-secondary border-border text-normal';
       default:
-        return 'bg-gray-50 border-gray-200 text-gray-800';
+        return 'bg-secondary border-border text-normal';
     }
   };
 
@@ -211,7 +211,7 @@ function ProcessesTab({ sessionId }: ProcessesTabProps) {
                         </p>
                         {process.dropped && (
                           <span
-                            className="inline-block mt-1 text-[10px] px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-700 border border-amber-200"
+                            className="inline-block mt-1 text-[10px] px-1.5 py-0.5 rounded-full bg-warning/10 text-warning border border-warning/30"
                             title={t('processes.deletedTooltip')}
                           >
                             {t('processes.deleted')}

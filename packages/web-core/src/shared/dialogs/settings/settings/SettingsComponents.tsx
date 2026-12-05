@@ -9,7 +9,7 @@ import {
   DropdownMenuTriggerButton,
 } from '@bettercoding/ui/components/Dropdown';
 import { PrimaryButton } from '@bettercoding/ui/components/PrimaryButton';
-import type { Icon } from '@phosphor-icons/react';
+import type { LucideIcon } from 'lucide-react';
 
 // ============================================================================
 // Two-Column Picker Components
@@ -251,7 +251,7 @@ export function SettingsSelect<T extends string>({
 }: {
   value: T | undefined;
   options: { value: T; label: string }[];
-  actions?: { label: string; icon?: Icon; onClick: () => void }[];
+  actions?: { label: string; icon?: LucideIcon; onClick: () => void }[];
   onChange: (value: T) => void;
   placeholder?: string;
   disabled?: boolean;
@@ -313,8 +313,8 @@ export function SettingsInput({
       placeholder={placeholder}
       disabled={disabled}
       className={cn(
-        'w-full bg-secondary border rounded-sm px-base py-half text-sm text-high',
-        'placeholder:text-low placeholder:opacity-80 focus:outline-none focus:ring-1 focus:ring-brand',
+        'w-full bg-secondary border rounded-lg px-base py-half text-sm text-high',
+        'placeholder:text-low placeholder:opacity-80 focus:outline-none focus:ring',
         error ? 'border-error' : 'border-border',
         disabled && 'opacity-50 cursor-not-allowed'
       )}
@@ -346,8 +346,8 @@ export function SettingsTextarea({
       disabled={disabled}
       rows={rows}
       className={cn(
-        'w-full bg-secondary border border-border rounded-sm px-base py-half text-sm text-high',
-        'placeholder:text-low placeholder:opacity-80 focus:outline-none focus:ring-1 focus:ring-brand',
+        'w-full bg-secondary border border-border rounded-lg px-base py-half text-sm text-high',
+        'placeholder:text-low placeholder:opacity-80 focus:outline-none focus:ring',
         'resize-y',
         monospace && 'font-mono',
         disabled && 'opacity-50 cursor-not-allowed'

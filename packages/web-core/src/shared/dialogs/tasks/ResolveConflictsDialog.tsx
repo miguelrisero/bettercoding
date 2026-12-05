@@ -282,20 +282,20 @@ const ResolveConflictsDialogImpl = create<ResolveConflictsDialogProps>(
           <div className="space-y-4">
             {/* Conflict summary */}
             <div className="rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
-              <p className="font-medium text-warning-foreground dark:text-warning">
+              <p className="font-medium text-warning">
                 {t('resolveConflicts.dialog.filesWithConflicts', {
                   count: conflictedFiles.length,
                 })}
               </p>
               {conflictedFiles.length > 0 && (
-                <ul className="mt-2 space-y-1 text-xs text-warning-foreground/80 dark:text-warning/80">
+                <ul className="mt-2 space-y-1 text-xs text-warning/80">
                   {conflictedFiles.slice(0, 5).map((file) => (
                     <li key={file} className="truncate">
                       {file}
                     </li>
                   ))}
                   {conflictedFiles.length > 5 && (
-                    <li className="text-warning-foreground/60 dark:text-warning/60">
+                    <li className="text-warning/60">
                       {t('resolveConflicts.dialog.andMore', {
                         count: conflictedFiles.length - 5,
                       })}

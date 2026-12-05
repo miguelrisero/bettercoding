@@ -2,8 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { isEqual } from 'lodash';
-import { GitBranchIcon, PlusIcon, SpinnerIcon } from '@phosphor-icons/react';
-import { Loader2 } from 'lucide-react';
+import { GitBranchIcon, PlusIcon, LoaderCircleIcon } from 'lucide-react';
 import { create, useModal } from '@ebay/nice-modal-react';
 import { useMachineRepoBranches } from '@/shared/hooks/useRepoBranches';
 import { useScriptPlaceholders } from '@/shared/hooks/useScriptPlaceholders';
@@ -353,10 +352,7 @@ export function ReposSettingsSection({
   if (reposLoading) {
     return (
       <div className="flex items-center justify-center py-8 gap-2">
-        <SpinnerIcon
-          className="size-icon-lg animate-spin text-brand"
-          weight="bold"
-        />
+        <LoaderCircleIcon className="size-icon-lg animate-spin text-brand" />
         <span className="text-normal">{t('settings.repos.loading')}</span>
       </div>
     );
@@ -430,7 +426,7 @@ export function ReposSettingsSection({
               </DropdownMenuContent>
             </DropdownMenu>
             <PrimaryButton variant="default" onClick={handleAddRepo}>
-              <PlusIcon className="size-icon-sm" weight="bold" />
+              <PlusIcon className="size-icon-sm" />
               {t('common:buttons.add')}
             </PrimaryButton>
           </div>
@@ -545,7 +541,7 @@ export function ReposSettingsSection({
                   disabled={removing}
                 >
                   {removing && (
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    <LoaderCircleIcon className="mr-2 h-4 w-4 animate-spin" />
                   )}
                   {t('settings.repos.remove.button')}
                 </Button>

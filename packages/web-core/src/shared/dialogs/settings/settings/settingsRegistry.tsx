@@ -1,12 +1,12 @@
 import {
-  GearIcon,
+  SettingsIcon,
   GitBranchIcon,
-  BuildingsIcon,
+  Building2Icon,
   CpuIcon,
   PlugIcon,
-  BroadcastIcon,
-} from '@phosphor-icons/react';
-import type { Icon } from '@phosphor-icons/react';
+  RadioIcon,
+  type LucideIcon,
+} from 'lucide-react';
 import { GeneralSettingsSection } from './GeneralSettingsSection';
 import { ReposSettingsSection } from './ReposSettingsSection';
 import { OrganizationsSettingsSection } from './OrganizationsSettingsSection';
@@ -35,17 +35,17 @@ export type SettingsSectionInitialState = {
 
 export interface SettingsSectionDefinition {
   id: SettingsSectionType;
-  icon: Icon;
+  icon: LucideIcon;
   group: SettingsSectionGroup;
 }
 
 export const SETTINGS_SECTION_DEFINITIONS: SettingsSectionDefinition[] = [
-  { id: 'general', icon: GearIcon, group: 'host' },
+  { id: 'general', icon: SettingsIcon, group: 'host' },
   { id: 'repos', icon: GitBranchIcon, group: 'host' },
   { id: 'agents', icon: CpuIcon, group: 'host' },
   { id: 'mcp', icon: PlugIcon, group: 'host' },
-  { id: 'organizations', icon: BuildingsIcon, group: 'universal' },
-  { id: 'relay', icon: BroadcastIcon, group: 'universal' },
+  { id: 'organizations', icon: Building2Icon, group: 'universal' },
+  { id: 'relay', icon: RadioIcon, group: 'universal' },
 ];
 
 export function isHostSpecificSettingsSection(

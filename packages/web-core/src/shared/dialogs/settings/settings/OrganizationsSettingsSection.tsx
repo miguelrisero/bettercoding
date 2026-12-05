@@ -2,14 +2,14 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import {
-  SpinnerIcon,
+  LoaderCircleIcon,
   PlusIcon,
   UserPlusIcon,
-  TrashIcon,
-  SignInIcon,
-  ArrowSquareOutIcon,
+  Trash2Icon,
+  LogInIcon,
+  ExternalLinkIcon,
   InfoIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { useUserOrganizations } from '@/shared/hooks/useUserOrganizations';
 import { useOrganizationSelection } from '@/shared/hooks/useOrganizationSelection';
 import { useOrganizationMembers } from '@/shared/hooks/useOrganizationMembers';
@@ -249,10 +249,7 @@ export function OrganizationsSettingsSection() {
   if (!isLoaded || orgsLoading) {
     return (
       <div className="flex items-center justify-center py-8 gap-2">
-        <SpinnerIcon
-          className="size-icon-lg animate-spin text-brand"
-          weight="bold"
-        />
+        <LoaderCircleIcon className="size-icon-lg animate-spin text-brand" />
         <span className="text-normal">
           {t('settings.loadingOrganizations')}
         </span>
@@ -276,7 +273,7 @@ export function OrganizationsSettingsSection() {
           value={t('loginRequired.action')}
           onClick={() => void OAuthDialog.show({})}
         >
-          <SignInIcon className="size-icon-xs mr-1" weight="bold" />
+          <LogInIcon className="size-icon-xs mr-1" />
         </PrimaryButton>
       </div>
     );
@@ -326,7 +323,7 @@ export function OrganizationsSettingsSection() {
             onClick={handleCreateOrganization}
             disabled={createOrganization.isPending}
           >
-            <PlusIcon className="size-icon-xs mr-1" weight="bold" />
+            <PlusIcon className="size-icon-xs mr-1" />
           </PrimaryButton>
         }
       >
@@ -377,7 +374,7 @@ export function OrganizationsSettingsSection() {
           >
             {loadingInvitations ? (
               <div className="flex items-center justify-center py-4 gap-2">
-                <SpinnerIcon className="size-icon-sm animate-spin" />
+                <LoaderCircleIcon className="size-icon-sm animate-spin" />
                 <span className="text-sm text-low">
                   {t('invitationList.loading')}
                 </span>
@@ -411,7 +408,7 @@ export function OrganizationsSettingsSection() {
                 value={t('memberList.inviteButton')}
                 onClick={handleInviteMember}
               >
-                <UserPlusIcon className="size-icon-xs mr-1" weight="bold" />
+                <UserPlusIcon className="size-icon-xs mr-1" />
               </PrimaryButton>
             ) : undefined
           }
@@ -419,10 +416,7 @@ export function OrganizationsSettingsSection() {
           {isPersonalOrg && (
             <div className="bg-info/10 border border-info/50 rounded-sm p-4 mb-4">
               <div className="flex items-start gap-3">
-                <InfoIcon
-                  className="size-icon-sm text-info flex-shrink-0 mt-0.5"
-                  weight="bold"
-                />
+                <InfoIcon className="size-icon-sm text-info flex-shrink-0 mt-0.5" />
                 <div className="flex-1">
                   <p className="text-sm font-medium text-high">
                     {t('personalOrg.cannotInvite')}
@@ -437,7 +431,7 @@ export function OrganizationsSettingsSection() {
                     className="mt-3"
                     disabled={createOrganization.isPending}
                   >
-                    <PlusIcon className="size-icon-xs mr-1" weight="bold" />
+                    <PlusIcon className="size-icon-xs mr-1" />
                   </PrimaryButton>
                 </div>
               </div>
@@ -445,7 +439,7 @@ export function OrganizationsSettingsSection() {
           )}
           {loadingMembers ? (
             <div className="flex items-center justify-center py-4 gap-2">
-              <SpinnerIcon className="size-icon-sm animate-spin" />
+              <LoaderCircleIcon className="size-icon-sm animate-spin" />
               <span className="text-sm text-low">
                 {t('memberList.loading')}
               </span>
@@ -492,9 +486,9 @@ export function OrganizationsSettingsSection() {
               )}
             >
               {isOpeningBilling ? (
-                <SpinnerIcon className="size-icon-xs animate-spin" />
+                <LoaderCircleIcon className="size-icon-xs animate-spin" />
               ) : (
-                <ArrowSquareOutIcon className="size-icon-xs" weight="bold" />
+                <ExternalLinkIcon className="size-icon-xs" />
               )}
               {t('billing.manageButton')}
             </button>
@@ -527,9 +521,9 @@ export function OrganizationsSettingsSection() {
               )}
             >
               {deleteOrganization.isPending ? (
-                <SpinnerIcon className="size-icon-xs animate-spin" />
+                <LoaderCircleIcon className="size-icon-xs animate-spin" />
               ) : (
-                <TrashIcon className="size-icon-xs" weight="bold" />
+                <Trash2Icon className="size-icon-xs" />
               )}
               {t('common:buttons.delete')}
             </button>

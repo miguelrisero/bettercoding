@@ -10,7 +10,7 @@ import {
 } from './KeyboardDialog';
 import { Button } from './Button';
 import NiceModal, { useModal } from '@ebay/nice-modal-react';
-import { FolderSimpleIcon, SpinnerIcon } from '@phosphor-icons/react';
+import { FolderIcon, LoaderCircleIcon } from 'lucide-react';
 import { defineModal } from '../lib/modals';
 
 export interface CreateRepoDialogProps {
@@ -100,7 +100,7 @@ const CreateRepoDialogImpl = NiceModal.create<CreateRepoDialogProps>(
                 onChange={(e) => setName(e.target.value)}
                 placeholder={t('git.createRepo.form.namePlaceholder')}
                 disabled={isSubmitting}
-                className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex h-9 w-full rounded-lg border bg-transparent px-3 py-1 text-sm transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-low focus-visible:outline-none focus-visible:ring disabled:cursor-not-allowed disabled:opacity-40"
               />
             </div>
 
@@ -116,7 +116,7 @@ const CreateRepoDialogImpl = NiceModal.create<CreateRepoDialogProps>(
                   onChange={(e) => setParentPath(e.target.value)}
                   placeholder={t('git.createRepo.form.locationPlaceholder')}
                   disabled={isSubmitting}
-                  className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                  className="flex h-9 w-full rounded-lg border bg-transparent px-3 py-1 text-sm transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-low focus-visible:outline-none focus-visible:ring disabled:cursor-not-allowed disabled:opacity-40"
                 />
                 <Button
                   type="button"
@@ -125,7 +125,7 @@ const CreateRepoDialogImpl = NiceModal.create<CreateRepoDialogProps>(
                   onClick={handleBrowseForPath}
                   disabled={isSubmitting || !onBrowseForPath}
                 >
-                  <FolderSimpleIcon className="h-4 w-4" weight="fill" />
+                  <FolderIcon className="h-4 w-4" />
                 </Button>
               </div>
             </div>
@@ -148,7 +148,7 @@ const CreateRepoDialogImpl = NiceModal.create<CreateRepoDialogProps>(
             >
               {isSubmitting ? (
                 <>
-                  <SpinnerIcon className="h-4 w-4 animate-spin mr-2" />
+                  <LoaderCircleIcon className="h-4 w-4 animate-spin mr-2" />
                   {t('git.createRepo.states.creating')}
                 </>
               ) : (

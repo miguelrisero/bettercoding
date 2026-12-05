@@ -1,9 +1,6 @@
 import { type ElementType, type ReactNode, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  CaretDownIcon,
-  FileIcon as DefaultFileIcon,
-} from '@phosphor-icons/react';
+import { ChevronDownIcon, FileIcon as DefaultFileIcon } from 'lucide-react';
 import { FileDiff, PatchDiff } from '@pierre/diffs/react';
 import {
   parseDiffFromFile,
@@ -316,7 +313,7 @@ export function DiffViewCard({
           )}
         </div>
         {onToggle && (
-          <CaretDownIcon
+          <ChevronDownIcon
             className={cn(
               'size-icon-xs shrink-0 text-low transition-transform',
               !expanded && '-rotate-90'

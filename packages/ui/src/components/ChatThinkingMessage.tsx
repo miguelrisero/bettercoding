@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { ChatDotsIcon } from '@phosphor-icons/react';
+import { MessageSquareMoreIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 
 export interface ChatThinkingMessageRenderProps {
@@ -25,7 +25,7 @@ export function ChatThinkingMessage({
     <div
       className={cn('flex items-start gap-base text-sm text-low', className)}
     >
-      <ChatDotsIcon className="shrink-0 size-icon-base pt-0.5" />
+      <MessageSquareMoreIcon className="shrink-0 size-icon-base pt-0.5" />
       {renderMarkdown({
         content,
         workspaceId: workspaceId,

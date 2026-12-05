@@ -1,7 +1,6 @@
 import type { ReactNode } from 'react';
 import { useEffect, useState } from 'react';
-import type { Icon } from '@phosphor-icons/react';
-import { CaretDownIcon } from '@phosphor-icons/react';
+import { ChevronDownIcon, type LucideIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 
 const STORAGE_KEY_PREFIX = 'vibe.ui.collapsible.';
@@ -23,7 +22,7 @@ function getInitialExpanded(
 }
 
 export type SectionAction = {
-  icon: Icon;
+  icon: LucideIcon;
   onClick: () => void;
   isActive?: boolean;
   ariaLabel?: string;
@@ -92,8 +91,7 @@ export function CollapsibleSectionHeader({
             >
               {title}
             </span>
-            <CaretDownIcon
-              weight="fill"
+            <ChevronDownIcon
               className={cn(
                 'size-icon-xs shrink-0 text-low transition-transform',
                 !expanded && '-rotate-90'
@@ -126,7 +124,7 @@ export function CollapsibleSectionHeader({
                   action.isActive ? 'text-brand' : 'text-low'
                 )}
               >
-                <ActionIcon className="size-icon-xs" weight="bold" />
+                <ActionIcon className="size-icon-xs" />
               </button>
             );
           })}

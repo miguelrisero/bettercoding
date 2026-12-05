@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CaretRightIcon, SpinnerIcon } from '@phosphor-icons/react';
+import { ChevronRightIcon, LoaderCircleIcon } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import {
@@ -261,7 +261,7 @@ function RebaseDialogContent({
 
         {isInitialLoading ? (
           <div className="flex items-center justify-center py-8">
-            <SpinnerIcon className="h-6 w-6 animate-spin text-muted-foreground" />
+            <LoaderCircleIcon className="h-6 w-6 animate-spin text-muted-foreground" />
           </div>
         ) : (
           <div className="space-y-4">
@@ -283,7 +283,7 @@ function RebaseDialogContent({
                 onClick={() => setShowAdvanced((prev) => !prev)}
                 className="flex w-full items-center gap-2 text-left text-sm text-muted-foreground transition-colors hover:text-foreground"
               >
-                <CaretRightIcon
+                <ChevronRightIcon
                   className={`h-3 w-3 transition-transform ${showAdvanced ? 'rotate-90' : ''}`}
                 />
                 <span>{t('rebase.dialog.advanced')}</span>

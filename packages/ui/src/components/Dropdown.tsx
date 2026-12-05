@@ -1,12 +1,12 @@
 import * as React from 'react';
 import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu';
 import {
-  CaretDownIcon,
-  CaretRightIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CheckIcon,
-  MagnifyingGlassIcon,
-  type Icon,
-} from '@phosphor-icons/react';
+  SearchIcon,
+  type LucideIcon,
+} from 'lucide-react';
 
 import { cn } from '../lib/cn';
 
@@ -26,16 +26,16 @@ const DropdownMenuTrigger = DropdownMenuPrimitive.Trigger;
 // Styled trigger button with icon/label/caret - use for default styled triggers
 interface DropdownMenuTriggerButtonProps
   extends React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Trigger> {
-  icon?: Icon;
+  icon?: LucideIcon;
   label?: string;
   showCaret?: boolean;
   size?: 'default' | 'sm';
 }
 
 export const dropdownMenuTriggerButtonClassName =
-  'flex items-center gap-half bg-secondary border border-border rounded-sm px-base py-half ' +
-  'focus:outline-none focus-visible:ring-1 focus-visible:ring-brand ' +
-  'disabled:opacity-50 disabled:cursor-not-allowed min-w-0';
+  'flex items-center gap-half bg-secondary border border-border rounded-lg px-base py-half ' +
+  'focus:outline-none focus-visible:ring ' +
+  'disabled:opacity-40 disabled:cursor-not-allowed min-w-0';
 
 const sizeClasses = {
   default: '',
@@ -67,9 +67,7 @@ const DropdownMenuTriggerButton = React.forwardRef<
       )}
       {...props}
     >
-      {IconComponent && (
-        <IconComponent className="size-icon-xs text-normal" weight="bold" />
-      )}
+      {IconComponent && <IconComponent className="size-icon-xs text-normal" />}
       {label && (
         <span
           className={cn(
@@ -82,10 +80,7 @@ const DropdownMenuTriggerButton = React.forwardRef<
       )}
       {children}
       {showCaret && (
-        <CaretDownIcon
-          className="size-icon-2xs text-normal flex-shrink-0"
-          weight="bold"
-        />
+        <ChevronDownIcon className="size-icon-2xs text-normal flex-shrink-0" />
       )}
     </DropdownMenuPrimitive.Trigger>
   )
@@ -101,14 +96,14 @@ const DropdownMenuSubTrigger = React.forwardRef<
     className={cn(
       'flex cursor-pointer select-none items-center gap-base px-base py-half mx-half rounded-sm',
       'text-sm text-high outline-none',
-      'focus:bg-secondary data-[state=open]:bg-secondary',
+      'focus:bg-panel data-[state=open]:bg-panel',
       '[&_svg]:pointer-events-none [&_svg]:size-icon-xs [&_svg]:shrink-0',
       className
     )}
     {...props}
   >
     {children}
-    <CaretRightIcon className="ml-auto" weight="bold" />
+    <ChevronRightIcon className="ml-auto" />
   </DropdownMenuPrimitive.SubTrigger>
 ));
 DropdownMenuSubTrigger.displayName =
@@ -124,7 +119,7 @@ const DropdownMenuSubContent = React.forwardRef<
         ref={ref}
         className={cn(
           'z-[10000] min-w-[8rem] overflow-hidden',
-          'bg-panel border border-border rounded-sm py-half shadow-md',
+          'bg-primary border border-border rounded-xl py-half shadow-float',
           'data-[state=open]:animate-in',
           'data-[state=open]:fade-in-0',
           'data-[state=open]:zoom-in-95',
@@ -153,7 +148,7 @@ const DropdownMenuContent = React.forwardRef<
         className={cn(
           'z-[10000] min-w-[8rem] overflow-y-auto overflow-x-hidden',
           'max-h-[var(--radix-dropdown-menu-content-available-height)]',
-          'bg-panel border border-border rounded-sm py-half shadow-md',
+          'bg-primary border border-border rounded-xl py-half shadow-float',
           'data-[state=open]:animate-in',
           'data-[state=open]:fade-in-0',
           'data-[state=open]:zoom-in-95',
@@ -171,7 +166,7 @@ DropdownMenuContent.displayName = DropdownMenuPrimitive.Content.displayName;
 
 interface DropdownMenuItemProps
   extends React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Item> {
-  icon?: Icon;
+  icon?: LucideIcon;
   badge?: React.ReactNode;
   variant?: 'default' | 'destructive';
   /** When true, prevents hover from stealing focus (useful for searchable dropdowns) */
@@ -201,7 +196,7 @@ const DropdownMenuItem = React.forwardRef<
       className={cn(
         'relative flex cursor-pointer select-none items-center gap-base',
         'px-base py-half mx-half rounded-sm outline-none transition-colors',
-        'focus:bg-secondary',
+        'focus:bg-panel',
         'data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
         '[&_svg]:pointer-events-none [&_svg]:size-icon-xs [&_svg]:shrink-0',
         variant === 'default' && 'text-high',
@@ -226,7 +221,7 @@ const DropdownMenuItem = React.forwardRef<
       }
       {...props}
     >
-      {IconComponent && <IconComponent weight="bold" />}
+      {IconComponent && <IconComponent />}
       <span className="flex-1 text-sm truncate">{children}</span>
       {badge && <span className="text-sm text-high text-right">{badge}</span>}
     </DropdownMenuPrimitive.Item>
@@ -243,7 +238,7 @@ const DropdownMenuCheckboxItem = React.forwardRef<
     className={cn(
       'relative flex cursor-pointer select-none items-center gap-base',
       'py-half px-base mx-half rounded-sm text-sm text-high',
-      'outline-none transition-colors focus:bg-secondary',
+      'outline-none transition-colors focus:bg-panel',
       'data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
       className
     )}
@@ -252,7 +247,7 @@ const DropdownMenuCheckboxItem = React.forwardRef<
   >
     <span className="flex-1">{children}</span>
     <DropdownMenuPrimitive.ItemIndicator>
-      <CheckIcon className="size-icon-xs text-brand shrink-0" weight="bold" />
+      <CheckIcon className="size-icon-xs text-brand shrink-0" />
     </DropdownMenuPrimitive.ItemIndicator>
   </DropdownMenuPrimitive.CheckboxItem>
 ));
@@ -268,7 +263,7 @@ const DropdownMenuRadioItem = React.forwardRef<
     className={cn(
       'relative flex cursor-pointer select-none items-center',
       'py-half pl-double pr-base mx-half rounded-sm text-sm text-high',
-      'outline-none transition-colors focus:bg-secondary',
+      'outline-none transition-colors focus:bg-panel',
       'data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
       className
     )}
@@ -339,7 +334,7 @@ const DropdownMenuSearchInput = React.forwardRef<
 
   return (
     <div className="flex items-center gap-base px-plusfifty py-base">
-      <MagnifyingGlassIcon className="size-icon-xs text-low" weight="bold" />
+      <SearchIcon className="size-icon-xs text-low" />
       <input
         ref={ref}
         type="text"

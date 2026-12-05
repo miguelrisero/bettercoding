@@ -1,5 +1,5 @@
 import { cn } from '../lib/cn';
-import { GitPullRequestIcon } from '@phosphor-icons/react';
+import { GitPullRequestIcon } from 'lucide-react';
 
 export type PrBadgeStatus = 'open' | 'merged' | 'closed';
 
@@ -27,7 +27,7 @@ export function PrBadge({ number, url, status, className }: PrBadgeProps) {
         className
       )}
     >
-      <GitPullRequestIcon className="size-icon-2xs" weight="bold" />
+      <GitPullRequestIcon className="size-icon-2xs" />
       <span>#{number}</span>
     </a>
   );

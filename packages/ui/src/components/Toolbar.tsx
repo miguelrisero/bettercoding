@@ -1,12 +1,12 @@
 import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from 'react';
 import {
-  type Icon,
-  SortAscendingIcon,
-  SortDescendingIcon,
+  ArrowUpNarrowWideIcon,
+  ArrowDownWideNarrowIcon,
   CalendarIcon,
   UserIcon,
   TagIcon,
-} from '@phosphor-icons/react';
+  type LucideIcon,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 import {
@@ -32,7 +32,7 @@ function Toolbar({ children, className, ...props }: ToolbarProps) {
 
 interface ToolbarIconButtonProps
   extends ButtonHTMLAttributes<HTMLButtonElement> {
-  icon: Icon;
+  icon: LucideIcon;
 }
 
 function ToolbarIconButton({
@@ -58,7 +58,7 @@ function ToolbarIconButton({
 
 interface ToolbarDropdownProps {
   label: string;
-  icon?: Icon;
+  icon?: LucideIcon;
   children?: ReactNode;
   className?: string;
   disabled?: boolean;
@@ -85,10 +85,10 @@ function ToolbarDropdown({
         {children ?? (
           <>
             <DropdownMenuLabel>{t('toolbar.sortBy')}</DropdownMenuLabel>
-            <DropdownMenuItem icon={SortAscendingIcon}>
+            <DropdownMenuItem icon={ArrowUpNarrowWideIcon}>
               {t('sorting.ascending')}
             </DropdownMenuItem>
-            <DropdownMenuItem icon={SortDescendingIcon}>
+            <DropdownMenuItem icon={ArrowDownWideNarrowIcon}>
               {t('sorting.descending')}
             </DropdownMenuItem>
             <DropdownMenuSeparator />

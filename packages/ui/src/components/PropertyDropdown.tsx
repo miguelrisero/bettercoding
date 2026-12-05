@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { cn } from '../lib/cn';
-import { CaretDownIcon, CheckIcon, type Icon } from '@phosphor-icons/react';
+import { ChevronDownIcon, CheckIcon, type LucideIcon } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -18,7 +18,7 @@ export interface PropertyDropdownProps<T extends string = string> {
   value: T;
   options: PropertyDropdownOption<T>[];
   onChange: (value: T) => void;
-  icon?: Icon;
+  icon?: LucideIcon;
   label?: string;
   disabled?: boolean;
   /** Show only icon without label, value, or caret */
@@ -55,19 +55,17 @@ export function PropertyDropdown<T extends string = string>({
           )}
         >
           {iconOnly && IconComponent ? (
-            <IconComponent className="size-icon-xs" weight="bold" />
+            <IconComponent className="size-icon-xs" />
           ) : IconComponent ? (
             <>
-              <IconComponent className="size-icon-xs" weight="bold" />
+              <IconComponent className="size-icon-xs" />
               {label && <span>{label}:</span>}
               <span>{selectedOption?.label}</span>
             </>
           ) : (
             (selectedOption?.renderOption?.() ?? selectedOption?.label)
           )}
-          {!iconOnly && (
-            <CaretDownIcon className="size-icon-2xs text-low" weight="bold" />
-          )}
+          {!iconOnly && <ChevronDownIcon className="size-icon-2xs text-low" />}
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start">
@@ -77,7 +75,7 @@ export function PropertyDropdown<T extends string = string>({
             onClick={() => onChange(option.value)}
             badge={
               option.value === value ? (
-                <CheckIcon className="size-icon-xs text-brand" weight="bold" />
+                <CheckIcon className="size-icon-xs text-brand" />
               ) : undefined
             }
           >

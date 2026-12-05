@@ -1,6 +1,6 @@
 import type { Ref } from 'react';
 import { useTranslation } from 'react-i18next';
-import { BrainIcon, CaretDownIcon, CheckIcon } from '@phosphor-icons/react';
+import { BrainIcon, ChevronDownIcon, CheckIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import {
   DropdownMenu,
@@ -74,9 +74,9 @@ function ReasoningDropdown({
             'focus:outline-none focus-visible:ring-1 focus-visible:ring-brand'
           )}
         >
-          <BrainIcon className="size-icon-xs" weight="fill" />
+          <BrainIcon className="size-icon-xs" />
           <span className="truncate max-w-[90px]">{selectedLabel}</span>
-          <CaretDownIcon className="size-icon-2xs" />
+          <ChevronDownIcon className="size-icon-2xs" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
@@ -296,12 +296,11 @@ export function ModelList({
                     <span
                       className={cn(
                         'inline-flex items-center justify-center',
-                        'size-5 rounded-sm bg-border/80 text-normal',
-                        'dark:bg-secondary/70'
+                        'size-5 rounded-sm bg-border/80 text-normal'
                       )}
                       title="Reasoning supported"
                     >
-                      <BrainIcon className="size-icon-xs" weight="fill" />
+                      <BrainIcon className="size-icon-xs" />
                     </span>
                   ) : null}
                 </div>

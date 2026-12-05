@@ -1,7 +1,7 @@
 import { useMemo, useCallback, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { XIcon, GearIcon } from '@phosphor-icons/react';
+import { XIcon, SettingsIcon } from 'lucide-react';
 import { create, useModal } from '@ebay/nice-modal-react';
 import { defineModal, type NoProps } from '@/shared/lib/modals';
 
@@ -157,7 +157,7 @@ function ShortcutRow({ item }: { item: ShortcutItem }) {
         )}
         {item.useHintKey && (
           <Tooltip content={t('shortcuts.configurableHint')} side="top">
-            <GearIcon className="size-icon-xs text-low cursor-help" />
+            <SettingsIcon className="size-icon-xs text-low cursor-help" />
           </Tooltip>
         )}
       </span>
@@ -231,7 +231,7 @@ const KeyboardShortcutsDialogImpl = create<NoProps>(() => {
         <div
           className={cn(
             'w-[700px] max-h-[80vh]',
-            'bg-panel/95 backdrop-blur-sm rounded-sm border border-border/50 shadow-lg',
+            'bg-primary/95 backdrop-blur-sm rounded-2xl border border-border/50 shadow-float',
             'animate-in fade-in-0 slide-in-from-bottom-4 duration-200',
             'flex flex-col overflow-hidden'
           )}
@@ -245,7 +245,7 @@ const KeyboardShortcutsDialogImpl = create<NoProps>(() => {
               onClick={handleClose}
               className="p-1 rounded-sm hover:bg-secondary text-low hover:text-normal"
             >
-              <XIcon className="size-icon-sm" weight="bold" />
+              <XIcon className="size-icon-sm" />
             </button>
           </div>
           {/* Content */}

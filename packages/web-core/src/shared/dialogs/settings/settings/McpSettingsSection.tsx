@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { PlusIcon } from '@phosphor-icons/react';
+import { PlusIcon } from 'lucide-react';
 import type { BaseCodingAgent, ExecutorProfile } from 'shared/types';
 import { McpConfig } from 'shared/types';
 import { useUserSystem } from '@/shared/hooks/useUserSystem';
@@ -401,10 +401,7 @@ export function McpSettingsSection() {
                               {description}
                             </div>
                           </div>
-                          <PlusIcon
-                            className="size-icon-xs text-low shrink-0"
-                            weight="bold"
-                          />
+                          <PlusIcon className="size-icon-xs text-low shrink-0" />
                         </button>
                       );
                     })}

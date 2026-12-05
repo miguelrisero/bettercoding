@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { TerminalIcon, GearSixIcon } from '@phosphor-icons/react';
+import { TerminalIcon, SettingsIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 
 export type ScriptPlaceholderType = 'setup' | 'cleanup';
@@ -47,7 +47,7 @@ export function ChatScriptPlaceholder({
           onClick={onConfigure}
           className="shrink-0 flex items-center gap-1 px-2 py-1 text-xs text-brand hover:text-brand-hover hover:bg-secondary rounded transition-colors"
         >
-          <GearSixIcon className="size-icon-xs" />
+          <SettingsIcon className="size-icon-xs" />
           <span>{t('conversation.scriptPlaceholder.configure')}</span>
         </button>
       )}

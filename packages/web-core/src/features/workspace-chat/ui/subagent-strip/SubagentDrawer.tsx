@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CaretDownIcon } from '@phosphor-icons/react';
+import { ChevronDownIcon } from 'lucide-react';
 
 import {
   ChatSubagentEntry,
@@ -126,7 +126,7 @@ export function SubagentOverflow({
           aria-expanded={open}
         >
           {label}
-          <CaretDownIcon
+          <ChevronDownIcon
             aria-hidden
             className={cn(
               'size-icon-xs shrink-0 transition-transform duration-150',

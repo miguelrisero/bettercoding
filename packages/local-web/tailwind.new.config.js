@@ -10,7 +10,6 @@ const sizes = {
 }
 
 const lineHeightMultiplier = 1.5;
-const radiusMultiplier = 0.25;
 const iconMultiplier = 1.25;
 const chatMaxWidth = '48rem';
 
@@ -84,7 +83,19 @@ module.exports = {
         `,
       },
       ringColor: {
-        DEFAULT: 'hsl(var(--brand))',
+        DEFAULT: 'hsl(var(--ring))',
+      },
+      ringOpacity: {
+        DEFAULT: '1',
+      },
+      boxShadow: {
+        // Patricia has one shadow, for things that float
+        sm: 'var(--shadow-float)',
+        DEFAULT: 'var(--shadow-float)',
+        md: 'var(--shadow-float)',
+        lg: 'var(--shadow-float)',
+        xl: 'var(--shadow-float)',
+        float: 'var(--shadow-float)',
       },
       fontSize: {
         xs: [getSize('xs'), { lineHeight: getSize('xs', lineHeightMultiplier) }],      // 8px
@@ -115,12 +126,23 @@ module.exports = {
         'brand-secondary': "hsl(var(--brand-secondary))",
         error: "hsl(var(--error))",
         success: "hsl(var(--success))",
+        warning: "hsl(var(--warning))",
+        info: "hsl(var(--info))",
         merged: "hsl(var(--merged))",
         attention: "hsl(var(--attention))",
         "on-attention": "hsl(var(--text-on-attention))",
         // Text on accent
         'on-brand': "hsl(var(--text-on-brand))",
-        // shadcn-style colors (used by @apply in CSS base layer)
+        // shadcn-style colors
+        destructive: "hsl(var(--destructive))",
+        'destructive-foreground': "hsl(var(--destructive-foreground))",
+        muted: "hsl(var(--muted))",
+        'muted-foreground': "hsl(var(--muted-foreground))",
+        accent: "hsl(var(--accent))",
+        'accent-foreground': "hsl(var(--accent-foreground))",
+        input: "hsl(var(--input))",
+        ring: "hsl(var(--ring))",
+        'primary-foreground': "hsl(var(--text-normal))",
         background: "hsl(var(--bg-primary))",
         foreground: "hsl(var(--text-normal))",
         border: "hsl(var(--border))",
@@ -130,9 +152,13 @@ module.exports = {
         border: "hsl(var(--border))",
       },
       borderRadius: {
-        lg: getSize('lg', radiusMultiplier),
-        md: getSize('sm', radiusMultiplier),
-        sm: getSize('xs', radiusMultiplier),
+        // Patricia radii: tags 8, small controls 10, controls 12, cards 16, dialogs 24
+        sm: '8px',
+        DEFAULT: '8px',
+        md: '10px',
+        lg: '12px',
+        xl: '16px',
+        '2xl': '24px',
       },
       borderWidth: {
         base: getSize('base'),
@@ -141,6 +167,7 @@ module.exports = {
       fontFamily: {
         'app-sans': ['var(--app-sans)'],
         'app-mono': ['var(--app-mono)'],
+        'app-heading': ['var(--app-heading)'],
       },
       keyframes: {
         "accordion-down": {

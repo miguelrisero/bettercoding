@@ -19,11 +19,11 @@ import {
   PlayIcon,
   CircleIcon,
   GitPullRequestIcon,
-  PushPinIcon,
-  DotsThreeIcon,
+  PinIcon,
+  EllipsisIcon,
   ArchiveIcon,
   ArrowLeftIcon,
-} from "@phosphor-icons/react";
+} from "lucide-react";
 import { RunningDots } from "@bettercoding/ui/components/RunningDots";
 
 export const Route = createFileRoute("/hosts/$hostId/workspaces")({
@@ -138,7 +138,7 @@ function MobileWorkspacesList() {
                         {workspace.hasRunningDevServer && (
                           <PlayIcon
                             className="size-icon-xs text-brand shrink-0"
-                            weight="fill"
+                            fill="currentColor"
                           />
                         )}
 
@@ -146,17 +146,14 @@ function MobileWorkspacesList() {
                         {!workspace.isRunning && isFailed && (
                           <TriangleIcon
                             className="size-icon-xs text-error shrink-0"
-                            weight="fill"
+                            fill="currentColor"
                           />
                         )}
 
                         {/* Running dots OR hand icon for pending approval */}
                         {workspace.isRunning &&
                           (workspace.hasPendingApproval ? (
-                            <HandIcon
-                              className="size-icon-xs text-brand shrink-0"
-                              weight="fill"
-                            />
+                            <HandIcon className="size-icon-xs text-brand shrink-0" />
                           ) : (
                             <RunningDots />
                           ))}
@@ -167,30 +164,21 @@ function MobileWorkspacesList() {
                           !isFailed && (
                             <CircleIcon
                               className="size-icon-xs text-brand shrink-0"
-                              weight="fill"
+                              fill="currentColor"
                             />
                           )}
 
                         {/* PR status icon */}
                         {workspace.prStatus === "open" && (
-                          <GitPullRequestIcon
-                            className="size-icon-xs text-success shrink-0"
-                            weight="fill"
-                          />
+                          <GitPullRequestIcon className="size-icon-xs text-success shrink-0" />
                         )}
                         {workspace.prStatus === "merged" && (
-                          <GitPullRequestIcon
-                            className="size-icon-xs text-merged shrink-0"
-                            weight="fill"
-                          />
+                          <GitPullRequestIcon className="size-icon-xs text-merged shrink-0" />
                         )}
 
                         {/* Pin icon */}
                         {workspace.isPinned && (
-                          <PushPinIcon
-                            className="size-icon-xs text-brand shrink-0"
-                            weight="fill"
-                          />
+                          <PinIcon className="size-icon-xs text-brand shrink-0" />
                         )}
                       </span>
 
@@ -217,7 +205,7 @@ function MobileWorkspacesList() {
                     className="shrink-0 p-1.5 rounded-sm text-low hover:text-normal hover:bg-tertiary active:bg-tertiary"
                     aria-label="Workspace actions"
                   >
-                    <DotsThreeIcon className="size-5" weight="bold" />
+                    <EllipsisIcon className="size-5" />
                   </button>
                 </div>
               );

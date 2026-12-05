@@ -1,10 +1,10 @@
 import type { KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  CaretDownIcon,
-  ArrowSquareUpRightIcon,
+  ChevronDownIcon,
+  SquareArrowUpRightIcon,
   FileIcon as DefaultFileIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 import { ToolStatusDot, type ToolStatusLike } from './ToolStatusDot';
 
@@ -126,7 +126,7 @@ export function ChatFileEntry({
                 className="shrink-0 p-0.5 rounded hover:bg-muted text-low hover:text-normal transition-colors"
                 title={t('conversation.viewInChangesPanel')}
               >
-                <ArrowSquareUpRightIcon className="size-icon-xs" />
+                <SquareArrowUpRightIcon className="size-icon-xs" />
               </button>
             )}
             {hasStats && (
@@ -142,7 +142,7 @@ export function ChatFileEntry({
             )}
           </div>
           {!isVSCode && onToggle && (
-            <CaretDownIcon
+            <ChevronDownIcon
               className={cn(
                 'size-icon-xs shrink-0 text-low transition-transform',
                 !expanded && '-rotate-90'
@@ -194,7 +194,7 @@ export function ChatFileEntry({
             className="shrink-0 p-0.5 rounded hover:bg-muted text-low hover:text-normal transition-colors"
             title={t('conversation.viewInChangesPanel')}
           >
-            <ArrowSquareUpRightIcon className="size-icon-xs" />
+            <SquareArrowUpRightIcon className="size-icon-xs" />
           </button>
         )}
         {hasStats && (
@@ -210,7 +210,7 @@ export function ChatFileEntry({
         )}
       </div>
       {!isVSCode && onToggle && (
-        <CaretDownIcon
+        <ChevronDownIcon
           className={cn(
             'size-icon-xs shrink-0 text-low transition-transform',
             !expanded && '-rotate-90'

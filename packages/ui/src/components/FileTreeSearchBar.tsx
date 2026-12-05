@@ -1,4 +1,4 @@
-import { ArrowsInSimpleIcon, ArrowsOutSimpleIcon } from '@phosphor-icons/react';
+import { Minimize2Icon, Maximize2Icon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { InputField } from './InputField';
 
@@ -18,7 +18,7 @@ export function FileTreeSearchBar({
   className,
 }: FileTreeSearchBarProps) {
   const { t } = useTranslation(['tasks', 'common']);
-  const ExpandIcon = isAllExpanded ? ArrowsInSimpleIcon : ArrowsOutSimpleIcon;
+  const ExpandIcon = isAllExpanded ? Minimize2Icon : Maximize2Icon;
 
   return (
     <InputField

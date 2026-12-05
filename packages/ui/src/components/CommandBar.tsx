@@ -1,15 +1,15 @@
 import {
   ArrowDownIcon,
-  ArrowFatLineUpIcon,
+  ArrowBigUpDashIcon,
   ArrowUpIcon,
-  CaretLeftIcon,
+  ChevronLeftIcon,
   CopyIcon,
   FolderIcon,
   GitBranchIcon,
   MinusIcon,
   PlusIcon,
-} from '@phosphor-icons/react';
-import type { Icon } from '@phosphor-icons/react';
+  type LucideIcon,
+} from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useDeferredValue, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -27,7 +27,7 @@ type PriorityId = 'urgent' | 'high' | 'medium' | 'low';
 
 export interface CommandBarAction {
   id: string;
-  icon: Icon | string;
+  icon: LucideIcon | string;
   shortcut?: string;
   variant?: 'default' | 'destructive' | string;
   keywords?: string[];
@@ -60,7 +60,7 @@ interface PageItem<TPageId extends string = string> {
   type: 'page';
   pageId: TPageId;
   label: string;
-  icon: Icon;
+  icon: LucideIcon;
 }
 
 interface RepoItem {
@@ -142,13 +142,15 @@ interface CommandBarProps<
 
 const BRANCH_SEARCH_RESULT_LIMIT = 300;
 
-const PRIORITY_CONFIG: Record<PriorityId, { icon: Icon; colorClass: string }> =
-  {
-    urgent: { icon: ArrowFatLineUpIcon, colorClass: 'text-error' },
-    high: { icon: ArrowUpIcon, colorClass: 'text-brand' },
-    medium: { icon: MinusIcon, colorClass: 'text-low' },
-    low: { icon: ArrowDownIcon, colorClass: 'text-success' },
-  };
+const PRIORITY_CONFIG: Record<
+  PriorityId,
+  { icon: LucideIcon; colorClass: string }
+> = {
+  urgent: { icon: ArrowBigUpDashIcon, colorClass: 'text-error' },
+  high: { icon: ArrowUpIcon, colorClass: 'text-brand' },
+  medium: { icon: MinusIcon, colorClass: 'text-low' },
+  low: { icon: ArrowDownIcon, colorClass: 'text-success' },
+};
 
 function getPriorityConfig(priorityId: string | null | undefined) {
   if (!priorityId) return null;
@@ -162,19 +164,19 @@ function ActionItemIcon({
   icon,
   renderSpecialActionIcon,
 }: {
-  icon: Icon | string;
+  icon: LucideIcon | string;
   renderSpecialActionIcon?: (iconName: string) => ReactNode;
 }) {
   if (typeof icon === 'string') {
     if (icon === 'copy-icon') {
-      return <CopyIcon className="h-4 w-4" weight="regular" />;
+      return <CopyIcon className="h-4 w-4" />;
     }
     const customIcon = renderSpecialActionIcon?.(icon);
     return customIcon ? <>{customIcon}</> : null;
   }
 
   const IconComponent = icon;
-  return <IconComponent className="h-4 w-4" weight="regular" />;
+  return <IconComponent className="h-4 w-4" />;
 }
 
 export function CommandBar<
@@ -256,7 +258,7 @@ export function CommandBar<
         {canGoBack && !search && (
           <CommandGroup>
             <CommandItem value="__back__" onSelect={onGoBack}>
-              <CaretLeftIcon className="h-4 w-4" weight="bold" />
+              <ChevronLeftIcon className="h-4 w-4" />
               <span>{t('commandBar.back')}</span>
             </CommandItem>
           </CommandGroup>
@@ -272,7 +274,7 @@ export function CommandBar<
                     value={item.pageId}
                     onSelect={() => onSelect(item)}
                   >
-                    <IconComponent className="h-4 w-4" weight="regular" />
+                    <IconComponent className="h-4 w-4" />
                     <span>{item.label}</span>
                   </CommandItem>
                 );
@@ -285,7 +287,7 @@ export function CommandBar<
                     value={`${item.repo.id} ${item.repo.display_name}`}
                     onSelect={() => onSelect(item)}
                   >
-                    <FolderIcon className="h-4 w-4" weight="regular" />
+                    <FolderIcon className="h-4 w-4" />
                     <span>{item.repo.display_name}</span>
                   </CommandItem>
                 );
@@ -298,7 +300,7 @@ export function CommandBar<
                     value={item.branch.name}
                     onSelect={() => onSelect(item)}
                   >
-                    <GitBranchIcon className="h-4 w-4" weight="regular" />
+                    <GitBranchIcon className="h-4 w-4" />
                     <span>{item.branch.name}</span>
                     {item.branch.isCurrent && (
                       <span className="ml-auto text-xs capitalize text-low">
@@ -337,7 +339,6 @@ export function CommandBar<
                     {IconComponent && (
                       <IconComponent
                         className={`h-4 w-4 ${config?.colorClass}`}
-                        weight="bold"
                       />
                     )}
                     <span>{item.priority.name}</span>
@@ -352,10 +353,7 @@ export function CommandBar<
                     value="create new issue"
                     onSelect={() => onSelect(item)}
                   >
-                    <PlusIcon
-                      className="h-4 w-4 shrink-0 text-brand"
-                      weight="bold"
-                    />
+                    <PlusIcon className="h-4 w-4 shrink-0 text-brand" />
                     <span>{t('kanban.createNewIssue')}</span>
                   </CommandItem>
                 );
@@ -376,7 +374,6 @@ export function CommandBar<
                     {PriorityIconComponent && (
                       <PriorityIconComponent
                         className={`h-4 w-4 shrink-0 ${config?.colorClass}`}
-                        weight="bold"
                       />
                     )}
                     <span className="font-mono text-low shrink-0">

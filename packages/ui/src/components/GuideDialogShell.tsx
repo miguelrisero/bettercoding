@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { CaretLeftIcon, XIcon } from '@phosphor-icons/react';
+import { ChevronLeftIcon, XIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 
 export interface GuideDialogTopic {
@@ -52,12 +52,12 @@ export function GuideDialogShell({
         <div
           className={cn(
             'h-full w-full flex overflow-hidden',
-            'bg-panel/95 backdrop-blur-sm shadow-lg',
+            'bg-primary/95 backdrop-blur-sm shadow-float',
             'animate-in fade-in-0 slide-in-from-bottom-4 duration-200',
             // Mobile: full screen, no rounded corners
             'rounded-none border-0',
             // Desktop: fixed size with rounded corners
-            'md:w-[800px] md:h-[600px] md:rounded-sm md:border md:border-border/50',
+            'md:w-[800px] md:h-[600px] md:rounded-2xl md:border md:border-border/50',
             className
           )}
         >
@@ -79,7 +79,7 @@ export function GuideDialogShell({
                 onClick={onClose}
                 className="p-1 rounded-sm hover:bg-secondary text-low hover:text-normal"
               >
-                <XIcon className="h-4 w-4" weight="bold" />
+                <XIcon className="h-4 w-4" />
               </button>
             </div>
             <nav className="flex-1 p-3 flex flex-col gap-1 overflow-y-auto md:pt-3">
@@ -118,14 +118,14 @@ export function GuideDialogShell({
                 onClick={() => setMobileShowContent(false)}
                 className="p-1 rounded-sm hover:bg-secondary text-low hover:text-normal"
               >
-                <CaretLeftIcon className="h-4 w-4" weight="bold" />
+                <ChevronLeftIcon className="h-4 w-4" />
               </button>
               <span className="text-sm font-medium text-high">Back</span>
               <button
                 onClick={onClose}
                 className="ml-auto p-1 rounded-sm hover:bg-secondary text-low hover:text-normal"
               >
-                <XIcon className="h-4 w-4" weight="bold" />
+                <XIcon className="h-4 w-4" />
               </button>
             </div>
             {/* Desktop close button */}
