@@ -33,7 +33,8 @@ import { installTerminalTouchSelection } from './terminalTouchSelection';
  */
 export function installTerminalTouchLayers(
   terminal: Terminal,
-  sendRaw: (data: string) => void
+  sendRaw: (data: string) => void,
+  isFileLinkPress: () => boolean
 ): void {
   if (isTouchDevice()) {
     // A gesture-sent key counts as the ctrl latch's "one keystroke", same as
@@ -59,9 +60,9 @@ export function installTerminalTouchLayers(
     // Keyboard-open ergonomics: focusing the terminal on a touch device pops
     // the system keyboard — jump to the prompt so it isn't hidden in
     // scrollback while the viewport shrinks around it.
-    terminal.textarea?.addEventListener('focus', () =>
-      terminal.scrollToBottom()
-    );
+    terminal.textarea?.addEventListener('focus', () => {
+      if (!isFileLinkPress()) terminal.scrollToBottom();
+    });
 
     // Route the OS paste callout / hardware Cmd+V through the provenance
     // marker too — xterm's internal textarea paste handler would otherwise

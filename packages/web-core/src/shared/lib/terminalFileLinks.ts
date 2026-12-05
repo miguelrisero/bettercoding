@@ -1,5 +1,6 @@
 import type { ILink, ILinkProvider, Terminal } from '@xterm/xterm';
 import { getTerminalMobileState } from './terminalMobileState';
+import { touchToCell } from './terminalTouchSelection';
 import {
   requestWorkspaceFilePreview,
   type WorkspaceFileScope,
@@ -30,9 +31,9 @@ export function registerTerminalFileLinks(
       linkifier._lastBufferCell = undefined;
       linkifier._activeLine = -1;
     });
-  terminal.registerLinkProvider(
-    createTerminalFileLinkProvider(terminal, getScope)
-  );
+  const provider = createTerminalFileLinkProvider(terminal, getScope);
+  terminal.registerLinkProvider(provider);
+  return provider.isFileLinkPress;
 }
 
 function relativeFilePath(text: string, root: string): string | undefined {
@@ -95,7 +96,10 @@ function readWrappedLine(terminal: Terminal, y: number) {
 export function createTerminalFileLinkProvider(
   terminal: Terminal,
   getScope: () => TerminalFileLinkScope | undefined
-): ILinkProvider {
+): ILinkProvider & { isFileLinkPress: () => boolean } {
+  let hovered:
+    | { scope: TerminalFileLinkScope; range: ILink['range'] }
+    | undefined;
   let press: MouseEvent | undefined;
   let dragged = false;
   let dragRelease: MouseEvent | undefined;
@@ -134,8 +138,59 @@ export function createTerminalFileLinkProvider(
     capture
   );
 
+  const canUseLink = (scope: TerminalFileLinkScope, event: MouseEvent) =>
+    event.button === 0 &&
+    !event.altKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.shiftKey &&
+    !terminal.hasSelection() &&
+    !getTerminalMobileState(terminal).selectMode &&
+    scope === getScope();
   let latestRequest = 0;
   return {
+    isFileLinkPress() {
+      // xterm focuses inside mousedown; currentTarget clears when dispatch ends.
+      if (
+        !press ||
+        press.currentTarget !== element ||
+        !hovered ||
+        !canUseLink(hovered.scope, press)
+      ) {
+        return false;
+      }
+      const buffer = terminal.buffer.active;
+      if (buffer.viewportY === buffer.baseY) return false;
+
+      const rect = element
+        ?.querySelector('.xterm-screen')
+        ?.getBoundingClientRect();
+      const { clientX, clientY } = press;
+      if (
+        !rect ||
+        clientX < rect.left ||
+        clientX >= rect.right ||
+        clientY < rect.top ||
+        clientY >= rect.bottom
+      ) {
+        return false;
+      }
+      const cell = touchToCell(
+        clientX,
+        clientY,
+        rect,
+        terminal.cols,
+        terminal.rows
+      );
+      if (!cell) return false;
+      const { start, end } = hovered.range;
+      const y = cell.row + buffer.viewportY + 1;
+      const x = cell.col + 1;
+      return (
+        (y > start.y || (y === start.y && x >= start.x)) &&
+        (y < end.y || (y === end.y && x <= end.x))
+      );
+    },
     provideLinks(y, callback) {
       const scope = getScope();
       const root = scope?.root;
@@ -153,21 +208,19 @@ export function createTerminalFileLinkProvider(
         const end = line.ends[match.index + text.length];
         if (!path || !start || !end || start.y > y || end.y < y) continue;
 
+        const range = { start, end };
         links.push({
           text,
-          range: { start, end },
+          range,
+          hover: () => (hovered = { scope, range }),
+          leave: () => {
+            if (hovered?.range === range) hovered = undefined;
+          },
           activate: async (event) => {
             if (
-              event.button !== 0 ||
               event === dragRelease ||
               event.defaultPrevented ||
-              event.altKey ||
-              event.ctrlKey ||
-              event.metaKey ||
-              event.shiftKey ||
-              terminal.hasSelection() ||
-              getTerminalMobileState(terminal).selectMode ||
-              scope !== getScope()
+              !canUseLink(scope, event)
             )
               return;
 

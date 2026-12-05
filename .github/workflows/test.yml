@@ -215,7 +215,7 @@ jobs:
           pnpm --dir packages/local-web exec node test-fixtures/input-file-links/build.mjs
           node scripts/test-input-file-links-browser.mjs
 
-      - name: Test reopening a wrapped terminal file link in Chromium
+      - name: Test wrapped terminal file links in Chromium and WebKit
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/input-file-link-playwright/browsers
           INPUT_FILE_LINK_PLAYWRIGHT: ${{ runner.temp }}/input-file-link-playwright/node_modules/playwright/index.mjs

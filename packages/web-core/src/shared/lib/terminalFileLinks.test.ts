@@ -43,6 +43,7 @@ async function display(text: string, cols = 80, element?: EventTarget) {
   return {
     terminal,
     links,
+    isFileLinkPress: provider.isFileLinkPress,
     openFile,
     setScope: (patch: Partial<TerminalFileLinkScope>) =>
       (scope = { ...initialScope, ...patch }),
@@ -171,6 +172,56 @@ describe('terminal workspace file links', () => {
       expect(openFile).toHaveBeenCalledExactlyOnceWith('repo/README.md');
     }
   );
+
+  it('limits the focus exception to the current press inside the scoped link', async () => {
+    const rect = {
+      left: 0,
+      top: 0,
+      right: 320,
+      bottom: 80,
+      width: 320,
+      height: 80,
+    };
+    const element = Object.assign(new EventTarget(), {
+      querySelector: () => ({ getBoundingClientRect: () => rect }),
+    });
+    const { terminal, links, setScope, isFileLinkPress } = await display(
+      `${absolutePlan} plain${'\r\noutput'.repeat(10)}`,
+      32,
+      element
+    );
+    expect(terminal.buffer.active.baseY).toBeGreaterThan(0);
+    // The unopened xterm has a buffer but no DOM viewport to scroll.
+    vi.spyOn(terminal.buffer.active, 'viewportY', 'get').mockReturnValue(0);
+
+    const [link] = links(2);
+    link.hover?.(click(), link.text);
+    let hit = false;
+    element.addEventListener('mousedown', (event) => {
+      // Node clears currentTarget between listeners on the same EventTarget.
+      const target = vi
+        .spyOn(event, 'currentTarget', 'get')
+        .mockReturnValue(element);
+      hit = isFileLinkPress();
+      target.mockRestore();
+    });
+    const pressAt = (clientX: number) => {
+      element.dispatchEvent(
+        Object.assign(new Event('mousedown'), {
+          button: 0,
+          clientX,
+          clientY: 15,
+        })
+      );
+      expect(isFileLinkPress()).toBe(false);
+      return hit;
+    };
+
+    expect(pressAt(215)).toBe(true); // Last cell of the wrapped link.
+    expect(pressAt(225)).toBe(false); // Same row, outside the link range.
+    setScope({ workspaceId: 'other' });
+    expect(pressAt(215)).toBe(false);
+  });
 
   it('opens the workspace-relative path after an empty 200 response', async () => {
     const { links, openFile } = await display(absolutePlan, 32);

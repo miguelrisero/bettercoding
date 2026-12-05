@@ -7,7 +7,9 @@ assert.ok(
   playwrightPath,
   'Set INPUT_FILE_LINK_PLAYWRIGHT to the Playwright entry'
 );
-const { chromium } = await import(pathToFileURL(playwrightPath).href);
+const { chromium, devices, webkit } = await import(
+  pathToFileURL(playwrightPath).href
+);
 const root = new URL('../packages/web-core/', import.meta.url);
 const fixture = '/test-fixtures/terminal-file-links/index.html';
 const origin = 'http://terminal-file-links.test';
@@ -40,17 +42,37 @@ const contentTypes = {
   js: 'text/javascript',
   css: 'text/css',
 };
-const browser = await chromium.launch({
-  executablePath: process.env.TERMINAL_FILE_LINK_CHROMIUM,
-});
-try {
-  for (const hasTouch of [false, true]) {
-    const mode = hasTouch ? 'phone' : 'desktop';
-    const context = await browser.newContext({
-      viewport: { width: hasTouch ? 390 : 1200, height: 665 },
-      hasTouch,
-      isMobile: hasTouch,
-    });
+const glyphPoint = (row, text) =>
+  row.evaluate((element, text) => {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const index = node.textContent.indexOf(text);
+      if (index < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, index);
+      range.setEnd(node, index + 1);
+      const rect = range.getBoundingClientRect();
+      return [rect.x + rect.width / 2, rect.y + rect.height / 2];
+    }
+    throw new Error(`Missing glyph for ${text}`);
+  }, text);
+
+const profiles = [
+  ['Chromium desktop', { viewport: { width: 1200, height: 665 } }],
+  [
+    'Chromium phone',
+    { viewport: { width: 390, height: 665 }, hasTouch: true, isMobile: true },
+  ],
+  ['iPhone 13 WebKit scrollback', devices['iPhone 13'], true],
+];
+for (const [mode, options, scrollback = false] of profiles) {
+  const browser = scrollback
+    ? await webkit.launch()
+    : await chromium.launch({
+        executablePath: process.env.TERMINAL_FILE_LINK_CHROMIUM,
+      });
+  try {
+    const context = await browser.newContext(options);
     context.setDefaultTimeout(5000);
     try {
       const requests = [];
@@ -67,6 +89,7 @@ try {
             (method === 'HEAD' || method === 'GET')
           ) {
             return route.fulfill({
+              status: method === 'HEAD' ? 200 : 206,
               contentType: 'text/plain',
               body: method === 'GET' ? preview : '',
             });
@@ -82,29 +105,45 @@ try {
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
-      await page.goto(origin + fixture);
+      await page.goto(origin + fixture + (scrollback ? '?scrollback' : ''));
       const screen = page.locator('.xterm-screen');
       const mountedScreen = await screen.elementHandle();
       const rows = screen.locator('.xterm-rows > div');
-      await rows
-        .nth(1)
-        .getByText('terminal-plan.md', { exact: false })
-        .waitFor();
+      const textarea = page.locator('.xterm-helper-textarea');
+      const showScrollback = async () => {
+        await textarea.evaluate((element) => element.blur());
+        await page.locator('.xterm-viewport').evaluate((viewport) => {
+          viewport.scrollTop = 0;
+          viewport.dispatchEvent(new Event('scroll'));
+        });
+        await rows
+          .nth(1)
+          .getByText('terminal-plan.md', { exact: false })
+          .waitFor();
+        assert.equal(
+          await textarea.evaluate((el) => document.activeElement === el),
+          false
+        );
+      };
+      if (scrollback) {
+        await rows.getByText('prompt', { exact: true }).waitFor();
+        await showScrollback();
+      }
+      if (!scrollback) {
+        await rows
+          .nth(1)
+          .getByText('terminal-plan.md', { exact: false })
+          .waitFor();
+      }
       assert.equal(
         await rows.nth(0).textContent(),
         '/workspace/repo/.scratch/wrapped'
       );
-      const [x, y] = await rows.nth(1).evaluate((row) => {
-        const firstGlyph = row.querySelector('span').firstChild;
-        const range = document.createRange();
-        range.setStart(firstGlyph, 0);
-        range.setEnd(firstGlyph, 1);
-        const rect = range.getBoundingClientRect();
-        return [rect.x + rect.width / 2, rect.y + rect.height / 2];
-      });
+      const [x, y] = await glyphPoint(rows.nth(1), 'terminal-plan.md');
       const dialog = page.getByRole('dialog', { name: 'File preview' });
       assert.deepEqual(requests, []);
       for (let attempt = 1; attempt <= 2; attempt++) {
+        if (scrollback) await showScrollback();
         assert.ok(
           await screen.evaluate(
             (element, [first, x, y]) =>
@@ -114,7 +153,7 @@ try {
           )
         );
         // Return directly to the same glyph after closing the dialog.
-        if (hasTouch) await page.touchscreen.tap(x, y);
+        if (options.hasTouch) await page.touchscreen.tap(x, y);
         else await page.mouse.click(x, y);
         await dialog
           .getByText(preview, { exact: true })
@@ -133,18 +172,30 @@ try {
           ]).flat()
         );
         const close = dialog.getByRole('button', { name: 'Close preview' });
-        if (hasTouch) await close.tap();
+        if (options.hasTouch) await close.tap();
         else await close.click();
         await dialog.waitFor({ state: 'hidden' });
       }
+      if (scrollback) {
+        await showScrollback();
+        const plainPoint = await glyphPoint(rows.nth(1), 'plain');
+        await page.touchscreen.tap(...plainPoint);
+        assert.equal(
+          await textarea.evaluate((el) => document.activeElement === el),
+          true
+        );
+        await rows.getByText('prompt', { exact: true }).waitFor();
+        assert.equal(requests.length, 4);
+        console.log(
+          `${mode}: a tap outside the file range focused the prompt`
+        );
+      }
       assert.deepEqual(errors, []);
-      console.log(
-        `Chromium ${mode}: the same wrapped glyph opened the file twice`
-      );
+      console.log(`${mode}: two file opens, one preview pair per tap`);
     } finally {
       await context.close();
     }
+  } finally {
+    await browser.close();
   }
-} finally {
-  await browser.close();
 }
