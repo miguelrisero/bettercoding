@@ -142,7 +142,7 @@ module.exports = {
         'accent-foreground': "hsl(var(--accent-foreground))",
         input: "hsl(var(--input))",
         ring: "hsl(var(--ring))",
-        'primary-foreground': "hsl(var(--primary-foreground))",
+        'primary-foreground': "hsl(var(--text-normal))",
         background: "hsl(var(--bg-primary))",
         foreground: "hsl(var(--text-normal))",
         border: "hsl(var(--border))",

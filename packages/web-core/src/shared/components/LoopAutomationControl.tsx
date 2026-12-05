@@ -280,7 +280,7 @@ export function LoopAutomationControl({
                   size="xs"
                   onClick={handleSave}
                   disabled={updatePolicy.isPending}
-                  className="bg-brand text-on-brand border-transparent hover:bg-brand-hover focus-visible:ring-brand"
+                  className="bg-brand text-on-brand border-transparent hover:bg-brand-hover focus-visible:ring-on-brand"
                 >
                   {updatePolicy.isPending
                     ? t('loopAutomation.saving')

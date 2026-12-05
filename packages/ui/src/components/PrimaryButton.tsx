@@ -22,9 +22,9 @@ export function PrimaryButton({
 }: PrimaryButtonProps) {
   const variantStyles =
     variant === 'default'
-      ? 'bg-brand enabled:hover:bg-brand-hover text-on-brand'
+      ? 'bg-brand enabled:hover:bg-brand-hover text-on-brand focus-visible:ring-on-brand'
       : variant === 'secondary'
-        ? 'bg-primary ring-1 ring-inset ring-border enabled:hover:bg-secondary text-normal'
+        ? 'bg-primary ring-1 ring-inset ring-border enabled:hover:bg-secondary text-normal focus-visible:ring-ring'
         : 'bg-secondary enabled:hover:bg-panel text-normal';
 
   return (

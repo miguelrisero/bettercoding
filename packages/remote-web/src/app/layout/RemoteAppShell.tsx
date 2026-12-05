@@ -215,7 +215,7 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
                 <button
                   type="button"
                   onClick={handlePairHostClick}
-                  className="flex items-center justify-center w-10 h-10 rounded-lg bg-primary text-muted hover:text-normal hover:bg-tertiary cursor-pointer"
+                  className="flex items-center justify-center w-10 h-10 rounded-lg bg-primary text-low hover:text-normal hover:bg-tertiary cursor-pointer"
                   aria-label="Pair a remote device"
                 >
                   <LinkIcon className="size-icon-base" />
