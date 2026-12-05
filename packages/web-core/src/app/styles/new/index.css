@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..700&family=IBM+Plex+Sans:ital,wght@0,100..700;1,100..700&family=IBM+Plex+Mono:ital,wght@0,100..700;1,100..700&family=JetBrains+Mono:wght@400..700&family=Noto+Emoji:wght@300..700&family=Roboto:wght@500&family=Schibsted+Grotesk:wght@400..700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Onest:wght@400..700&family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=IBM+Plex+Mono:ital,wght@0,100..700;1,100..700&family=Noto+Emoji:wght@300..700&family=Roboto:wght@500&display=swap');
 
 @tailwind base;
 @tailwind components;
@@ -9,43 +9,43 @@ html {
   overscroll-behavior: none;
 }
 
-/* 1) THEME TOKENS */
+/* 1) THEME TOKENS — Patricia Design System (Figma "Design System · v2 · Clean look") */
 @layer base {
-  /* Daylight */
+  /* Light: ink on white and canvas, lime as the signature */
   :root {
     color-scheme: light;
-    --_background: 220 15.8% 96.3%;
-    --_foreground: 220 16.7% 7.1%;
-    --_primary: 220 16.7% 7.1%;
+    --_background: 72 23.8% 95.9%; /* canvas #f6f7f2 */
+    --_foreground: 197.3 76.6% 15.1%; /* ink #093344 */
+    --_primary: 197.3 76.6% 15.1%;
     --_primary-foreground: 0 0% 100%;
-    --_secondary: 220 15.8% 96.3%;
-    --_secondary-foreground: 218.8 10.3% 32.4%;
-    --_muted: 210 20% 94.1%;
-    --_muted-foreground: 218.8 8.1% 41.4%;
-    --_accent: 210 20% 94.1%;
-    --_accent-foreground: 220 16.7% 7.1%;
-    --_destructive: 0 59% 57%;
+    --_secondary: 72 23.8% 95.9%;
+    --_secondary-foreground: 197.3 76.6% 15.1%;
+    --_muted: 180 4% 95.1%; /* paper #f2f3f3 */
+    --_muted-foreground: 180 2.8% 42%; /* muted #686e6e */
+    --_accent: 180 5.6% 92.9%; /* soft pill #eceeee */
+    --_accent-foreground: 197.3 76.6% 15.1%;
+    --_destructive: 9.9 58.6% 44.5%; /* error #b4452f */
     --_destructive-foreground: 0 0% 100%;
-    --_border: 218.2 16.9% 87.3%;
-    --_input: 220 15.8% 96.3%;
-    --_ring: 220 16.7% 7.1%;
-    --_radius: 0.125rem;
+    --_border: 180 2% 90%; /* hairline #e5e6e6 */
+    --_input: 180 6.7% 97.1%; /* paper 2 #f7f8f8 */
+    --_ring: 74.6 77.4% 63.5%; /* lime deep #c7ea5a */
+    --_radius: 0.75rem; /* radius/control 12 */
 
     /* Status (light) */
-    --_success: 117 38% 50%;
-    --_success-foreground: 117 38% 20%;
-    --_warning: 32 95% 44%;
-    --_warning-foreground: 32 95% 14%;
-    --_info: 217 91% 60%;
-    --_info-foreground: 0 0% 5%;
-    --_neutral: 0 0% 92%;
-    --_neutral-foreground: 0 0% 5%;
+    --_success: 144.1 63.4% 30%; /* #1c7d43 */
+    --_success-foreground: 144.1 63.4% 20%;
+    --_warning: 33.6 86.7% 32.4%; /* #9a5b0b */
+    --_warning-foreground: 33.6 86.7% 20%;
+    --_info: 208.1 75.7% 37.1%; /* #1763a6 */
+    --_info-foreground: 197.3 76.6% 15.1%;
+    --_neutral: 180 5.6% 92.9%;
+    --_neutral-foreground: 197.3 76.6% 15.1%;
 
     /* Console (light) */
     --_console-background: 0 0% 100%;
-    --_console-foreground: 0 0% 5%;
-    --_console-success: 117 38% 50%;
-    --_console-error: 0 59% 57%;
+    --_console-foreground: 197.3 76.6% 15.1%;
+    --_console-success: 144.1 63.4% 30%;
+    --_console-error: 9.9 58.6% 44.5%;
 
     /* Syntax highlighting (light) */
     --_syntax-keyword: #d73a49;
@@ -59,14 +59,14 @@ html {
     --_syntax-deleted: #b31d28;
 
     /* Text (light) */
-    --text-high: 220 16.7% 7.1%;
-    --text-normal: 218.8 10.3% 32.4%;
-    --text-low: 218.8 8.1% 41.4%;
+    --text-high: 198.2 80.5% 8%; /* ink deep #041b25 */
+    --text-normal: 197.3 76.6% 15.1%; /* ink #093344 */
+    --text-low: 200.7 13.9% 41%; /* body #5a6d77 */
 
     /* Background (light) - with VS Code overrides */
-    --_bg-primary-default: 0 0% 100%;
-    --_bg-secondary-default: 220 15.8% 96.3%;
-    --_bg-panel-default: 210 20% 94.1%;
+    --_bg-primary-default: 0 0% 100%; /* white */
+    --_bg-secondary-default: 72 23.8% 95.9%; /* canvas */
+    --_bg-panel-default: 180 5.6% 92.9%; /* soft pill */
     --bg-primary: var(--vscode-editor-background, var(--_bg-primary-default));
     --bg-secondary: var(
       --vscode-editorWidget-background,
@@ -74,56 +74,56 @@ html {
     );
     --bg-panel: var(--vscode-input-background, var(--_bg-panel-default));
 
-    /* Accent (light) */
-    --brand: 220 16.7% 7.1%;
-    --brand-hover: 217.1 18.9% 21.8%;
-    --brand-secondary: 218.8 21% 15.9%;
-    --error: 0 59% 57%;
-    --success: 117 38% 50%;
-    --merged: 271 81% 46%;
+    /* Accent (light): ink is the main action colour */
+    --brand: 197.3 76.6% 15.1%; /* ink */
+    --brand-hover: 198.2 80.5% 8%; /* ink deep */
+    --brand-secondary: 195.4 71.4% 19.2%; /* nav active #0e4254 */
+    --error: 9.9 58.6% 44.5%;
+    --success: 144.1 63.4% 30%;
+    --merged: 193.6 35.3% 46.7%; /* chart 2 #4d8ea1 */
 
+    --app-sans: 'Onest', 'Noto Emoji', sans-serif;
+    --app-mono: 'IBM Plex Mono', monospace;
+    --app-heading: 'Bricolage Grotesque', 'Onest', sans-serif;
+    --attention: 74.9 100% 75.5%; /* lime #e0ff82 */
+    --text-on-attention: 197.3 76.6% 15.1%;
     /* Text on accent */
-    --app-sans: 'Schibsted Grotesk', 'IBM Plex Sans', 'Noto Emoji', sans-serif;
-    --app-mono: 'JetBrains Mono', 'IBM Plex Mono', monospace;
-    --attention: 67.1 87.6% 62.2%;
-    --text-on-attention: var(--text-high);
     --text-on-brand: 0 0% 100%;
+    --shadow-float: 0 20px 60px rgb(9 51 68 / 12%);
   }
 
-  /* Graphite */
+  /* Dark: the ink surfaces of the design, lime as the main action */
   .dark {
     color-scheme: dark;
-    --app-sans: 'Geist', 'IBM Plex Sans', 'Noto Emoji', sans-serif;
-    --app-mono: 'Geist Mono', 'IBM Plex Mono', monospace;
-    --attention: 214 38% 20%;
-    --text-on-attention: 215 100% 75%;
+    --attention: 74.9 100% 75.5%; /* lime */
+    --text-on-attention: 197.3 76.6% 15.1%;
 
     /* Internal variables (dark) - needed for public tokens */
-    --_background: 0 0% 7.1%;
-    --_foreground: 0 0% 92.9%;
-    --_primary: 215 100% 75%;
-    --_primary-foreground: 215 58% 10%;
-    --_secondary: 0 0% 9.4%;
-    --_secondary-foreground: 0 0% 77%;
-    --_muted: 0 0% 12.2%;
-    --_muted-foreground: 0 0% 64%;
-    --_accent: 0 0% 16%;
-    --_accent-foreground: 0 0% 92.9%;
-    --_destructive: 0 59% 57%;
-    --_destructive-foreground: 0 0% 96%;
-    --_border: 0 0% 22%;
-    --_input: 0 0% 12.2%;
-    --_ring: 215 100% 75%;
+    --_background: 198.2 80.5% 8%; /* ink deep #041b25 */
+    --_foreground: 0 0% 100%;
+    --_primary: 74.9 100% 75.5%; /* lime */
+    --_primary-foreground: 197.3 76.6% 15.1%; /* ink */
+    --_secondary: 197.3 76.6% 15.1%; /* ink #093344 */
+    --_secondary-foreground: 198.5 23.6% 89.2%;
+    --_muted: 195.4 71.4% 19.2%; /* nav active #0e4254 */
+    --_muted-foreground: 198.5 19.1% 73.3%; /* on ink #aec0c8 */
+    --_accent: 195.4 71.4% 19.2%;
+    --_accent-foreground: 0 0% 100%;
+    --_destructive: 11.2 80.4% 70%;
+    --_destructive-foreground: 197.3 76.6% 15.1%;
+    --_border: 197.3 40.6% 25.1%;
+    --_input: 197.3 76.6% 15.1%;
+    --_ring: 74.6 77.4% 63.5%;
 
     /* Status (dark) */
-    --_success: 117 38% 50%;
-    --_success-foreground: 117 38% 90%;
-    --_warning: 32.2 95% 44.1%;
-    --_warning-foreground: 32.2 95% 90%;
-    --_info: 217.2 91.2% 59.8%;
-    --_info-foreground: 217.2 91.2% 90%;
-    --_neutral: 0 0% 20%;
-    --_neutral-foreground: 0 0% 90%;
+    --_success: 145 50% 62.4%;
+    --_success-foreground: 145 50% 90%;
+    --_warning: 34.4 83.3% 64.7%;
+    --_warning-foreground: 34.4 83.3% 90%;
+    --_info: 208.9 74.7% 70.6%;
+    --_info-foreground: 208.9 74.7% 90%;
+    --_neutral: 195.4 71.4% 19.2%;
+    --_neutral-foreground: 198.5 23.6% 89.2%;
 
     /* Text (dark) */
     --text-high: var(--_foreground);
@@ -143,19 +143,20 @@ html {
 
     /* Accent (dark) */
     --brand: var(--_primary);
-    --brand-hover: 215 100% 83%;
-    --brand-secondary: 215 76% 65%;
-    --error: 0 76% 69%;
-    --success: 117 38% 62%;
-    --merged: 271 81% 76%;
+    --brand-hover: 74.6 77.4% 63.5%; /* lime deep */
+    --brand-secondary: 74.6 77.4% 63.5%;
+    --error: 11.2 80.4% 70%;
+    --success: 145 50% 62.4%;
+    --merged: 193 39.9% 66.1%;
 
     /* Text on accent */
     --text-on-brand: var(--_primary-foreground);
+    --shadow-float: 0 20px 60px rgb(0 0 0 / 40%);
     /* Console (dark) */
-    --_console-background: 0 0% 5.1%;
-    --_console-foreground: 210 40% 98%;
-    --_console-success: 138.5 76.5% 47.7%;
-    --_console-error: 0 84.2% 60.2%;
+    --_console-background: 198.2 80.5% 8%;
+    --_console-foreground: 198.5 23.6% 89.2%;
+    --_console-success: 145 50% 62.4%;
+    --_console-error: 11.2 80.4% 70%;
 
     /* Syntax highlighting (dark) */
     --_syntax-keyword: #ff7b72;
@@ -263,7 +264,7 @@ html {
     /* Allotment */
     --separator-border: hsl(var(--border));
     --focus-border: hsl(var(--brand));
-    --agent-mark-plate: hsl(220 16.7% 7.1%);
+    --agent-mark-plate: hsl(197.3 76.6% 15.1%);
   }
 }
 
@@ -285,6 +286,11 @@ html {
 
   *:focus {
     @apply ring-inset;
+  }
+
+  h1,
+  h2 {
+    @apply font-app-heading;
   }
 
   .agent-mark {
@@ -499,12 +505,7 @@ html {
   /* Background colors for PWA safe-area */
   html,
   body {
-    background-color: #f2f2f2;
-  }
-
-  html.dark body,
-  html.dark {
-    background-color: #212121;
+    background-color: hsl(var(--bg-secondary));
   }
 }
 
