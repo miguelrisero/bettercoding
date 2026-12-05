@@ -651,6 +651,7 @@ export function WorkspacesLayout() {
           <div
             className="h-full"
             style={{
+              paddingTop: PANEL_GUTTER,
               paddingLeft: panelGutterLeft,
               paddingRight: PANEL_GUTTER,
               paddingBottom: PANEL_GUTTER,

@@ -60,7 +60,7 @@ export function NotificationsPage() {
   const isMobile = useIsMobile();
   if (isMobile) return <NotificationsContent />;
   return (
-    <div className="h-full" style={{ padding: PANEL_GUTTER, paddingTop: 0 }}>
+    <div className="h-full" style={{ padding: PANEL_GUTTER }}>
       <div className="surface-panel h-full">
         <NotificationsContent />
       </div>
