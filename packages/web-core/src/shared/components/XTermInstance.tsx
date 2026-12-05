@@ -298,7 +298,7 @@ export function XTermInstance({
       terminal.loadAddon(fitAddon);
       terminal.loadAddon(webLinksAddon);
       terminal.open(container);
-      const isFileLinkPress = registerTerminalFileLinks(terminal, () =>
+      const fileLinks = registerTerminalFileLinks(terminal, () =>
         fileLinkScopes.get(terminal)
       );
 
@@ -413,7 +413,7 @@ export function XTermInstance({
       installTerminalTouchLayers(
         terminal,
         (data) => getTerminalConnection(tabId)?.send(data),
-        isFileLinkPress
+        fileLinks
       );
     }
 

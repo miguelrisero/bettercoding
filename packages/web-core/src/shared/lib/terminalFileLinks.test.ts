@@ -16,7 +16,12 @@ const root = '/workspaces/selected';
 const relativePlan = 'repo/.scratch/plan.md';
 const absolutePlan = '/workspaces/selected/repo/.scratch/nested/long-plan.md';
 
-async function display(text: string, cols = 80, element?: EventTarget) {
+async function display(
+  text: string,
+  cols = 80,
+  element?: EventTarget,
+  getCoords?: (event: MouseEvent) => [number, number]
+) {
   const terminal = new Terminal({ cols, rows: 8 });
   if (element) {
     vi.spyOn(terminal, 'element', 'get').mockReturnValue(
@@ -34,7 +39,11 @@ async function display(text: string, cols = 80, element?: EventTarget) {
     openFile,
   };
   let scope = initialScope;
-  const provider = createTerminalFileLinkProvider(terminal, () => scope);
+  const provider = createTerminalFileLinkProvider(
+    terminal,
+    () => scope,
+    getCoords
+  );
   const links = (row = 1): ILink[] => {
     let result: ILink[] | undefined;
     provider.provideLinks(row, (found) => (result = found));
@@ -174,21 +183,12 @@ describe('terminal workspace file links', () => {
   );
 
   it('limits the focus exception to the current press inside the scoped link', async () => {
-    const rect = {
-      left: 0,
-      top: 0,
-      right: 320,
-      bottom: 80,
-      width: 320,
-      height: 80,
-    };
-    const element = Object.assign(new EventTarget(), {
-      querySelector: () => ({ getBoundingClientRect: () => rect }),
-    });
+    const element = new EventTarget();
     const { terminal, links, setScope, isFileLinkPress } = await display(
       `${absolutePlan} plain${'\r\noutput'.repeat(10)}`,
       32,
-      element
+      element,
+      (event) => [Math.ceil(event.clientX / 10), 2]
     );
     expect(terminal.buffer.active.baseY).toBeGreaterThan(0);
     // The unopened xterm has a buffer but no DOM viewport to scroll.

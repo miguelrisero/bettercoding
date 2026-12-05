@@ -5,7 +5,13 @@ import { registerTerminalFileLinks } from '@/shared/lib/terminalFileLinks';
 import { installTerminalTouchLayers } from '@/shared/lib/terminalTouchLayers';
 import { requestWorkspaceFilePreview } from '@/shared/lib/workspaceFilePreviewRequest';
 
-const terminal = new Terminal({ cols: 32, rows: 4 });
+const params = new URLSearchParams(location.search);
+const terminal = new Terminal({
+  cols: 32,
+  rows: 4,
+  // Use integral cells for the exact mouse coordinate in the edge case.
+  ...(params.has('edge') ? { fontSize: 10, fontFamily: 'monospace' } : {}),
+});
 terminal.loadAddon(new WebLinksAddon());
 terminal.open(document.querySelector('#terminal'));
 
@@ -23,11 +29,36 @@ const scope = {
     viewer.showModal();
   },
 };
-const isFileLinkPress = registerTerminalFileLinks(terminal, () => scope);
-installTerminalTouchLayers(terminal, () => {}, isFileLinkPress);
-const path = '/workspace/repo/.scratch/wrapped-terminal-plan.md';
+const fileLinks = registerTerminalFileLinks(terminal, () => scope);
+installTerminalTouchLayers(terminal, () => {}, fileLinks);
+const path = params.has('missing')
+  ? '/workspace/repo/.scratch/wrapped-terminal-miss.md'
+  : '/workspace/repo/.scratch/wrapped-terminal-plan.md';
+const mouseReports = [];
+terminal.onData((data) => mouseReports.push(data));
+window.terminalFixture = {
+  mouseReports,
+  redraw: (afterWrite) =>
+    new Promise((done) => {
+      terminal.write('\x1b[2;1H\x1b[2Kplain', () => {
+        afterWrite(terminal.buffer.active.getLine(2).translateToString(true));
+        done();
+      });
+    }),
+  cellRight: (col) => {
+    const width = terminal._core._renderService.dimensions.css.cell.width;
+    terminal.element.querySelector('.xterm-screen').style.width =
+      `${width * terminal.cols}px`;
+    return width * col;
+  },
+  viewportY: () => terminal.buffer.active.viewportY,
+  scrollOnUserInput: () => terminal.options.scrollOnUserInput,
+};
 terminal.write(
-  new URLSearchParams(location.search).has('scrollback')
-    ? `${path} plain${'\r\noutput'.repeat(7)}\r\nprompt`
-    : path
+  (params.has('sgr') ? '\x1b[?1002h\x1b[?1006h' : '') +
+    (params.has('redraw')
+      ? `earlier\r\n${path} plain\r\noutput\r\nprompt`
+      : params.has('scrollback')
+        ? `${path} plain${'\r\noutput'.repeat(7)}\r\nprompt`
+        : path)
 );

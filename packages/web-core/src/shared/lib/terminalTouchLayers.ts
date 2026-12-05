@@ -34,7 +34,10 @@ import { installTerminalTouchSelection } from './terminalTouchSelection';
 export function installTerminalTouchLayers(
   terminal: Terminal,
   sendRaw: (data: string) => void,
-  isFileLinkPress: () => boolean
+  fileLinks: {
+    isFileLinkPress: () => boolean;
+    isPlainRelease: (event: MouseEvent) => boolean;
+  }
 ): void {
   if (isTouchDevice()) {
     // A gesture-sent key counts as the ctrl latch's "one keystroke", same as
@@ -60,8 +63,25 @@ export function installTerminalTouchLayers(
     // Keyboard-open ergonomics: focusing the terminal on a touch device pops
     // the system keyboard — jump to the prompt so it isn't hidden in
     // scrollback while the viewport shrinks around it.
+    let heldScrollbackFocus = false;
     terminal.textarea?.addEventListener('focus', () => {
-      if (!isFileLinkPress()) terminal.scrollToBottom();
+      heldScrollbackFocus = fileLinks.isFileLinkPress();
+      if (!heldScrollbackFocus) terminal.scrollToBottom();
+    });
+    terminal.textarea?.addEventListener('blur', () => {
+      heldScrollbackFocus = false;
+    });
+    terminal.element?.addEventListener('mouseup', (event) => {
+      // The textarea is already focused after a file press, even if HEAD failed.
+      if (
+        heldScrollbackFocus &&
+        fileLinks.isPlainRelease(event) &&
+        !terminal.hasSelection() &&
+        !getTerminalMobileState(terminal).selectMode
+      ) {
+        heldScrollbackFocus = false;
+        terminal.scrollToBottom();
+      }
     });
 
     // Route the OS paste callout / hardware Cmd+V through the provenance
