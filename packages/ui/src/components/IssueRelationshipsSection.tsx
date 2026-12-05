@@ -1,7 +1,7 @@
 'use client';
 
 import { useTranslation } from 'react-i18next';
-import { XIcon } from '@phosphor-icons/react';
+import { XIcon } from 'lucide-react';
 import { CollapsibleSectionHeader } from './CollapsibleSectionHeader';
 import {
   RelationshipBadge,
@@ -70,7 +70,7 @@ export function IssueRelationshipsSection({
                   className="p-half rounded-sm text-low hover:text-error hover:bg-error/10 transition-colors opacity-0 group-hover:opacity-100"
                   aria-label="Remove relationship"
                 >
-                  <XIcon className="size-icon-2xs" weight="bold" />
+                  <XIcon className="size-icon-2xs" />
                 </button>
               )}
             </div>

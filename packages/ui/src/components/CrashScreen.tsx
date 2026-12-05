@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { WarningIcon, ArrowClockwiseIcon } from '@phosphor-icons/react';
+import { TriangleAlertIcon, RotateCwIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 export interface CrashScreenProps {
@@ -23,7 +23,7 @@ export function CrashScreen({
   return (
     <div className="flex h-screen w-screen items-center justify-center bg-primary p-double font-app-sans">
       <div className="flex max-w-md flex-col items-center gap-double text-center">
-        <WarningIcon className="size-12 text-error" weight="fill" />
+        <TriangleAlertIcon className="size-12 text-error" />
 
         <div className="flex flex-col gap-half">
           <h1 className="text-xl font-semibold text-high">
@@ -37,7 +37,7 @@ export function CrashScreen({
           onClick={() => (onReload ?? (() => window.location.reload()))()}
           className="flex items-center gap-half rounded-md bg-brand px-double py-base text-base font-medium text-on-brand hover:bg-brand/90 transition-colors"
         >
-          <ArrowClockwiseIcon className="size-icon-base" weight="bold" />
+          <RotateCwIcon className="size-icon-base" />
           {t('crashScreen.reload')}
         </button>
 

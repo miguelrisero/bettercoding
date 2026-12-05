@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckIcon, XIcon } from '@phosphor-icons/react';
+import { CheckIcon, XIcon } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import {
@@ -10,6 +10,7 @@ import { usePostHog } from 'posthog-js/react';
 import { useUserSystem } from '@/shared/hooks/useUserSystem';
 import { OAuthSignInButton } from '@bettercoding/ui/components/OAuthButtons';
 import { PrimaryButton } from '@bettercoding/ui/components/PrimaryButton';
+import { BrandLogo } from '@bettercoding/ui/components/BrandLogo';
 import { oauthApi, type AuthMethodsResponse } from '@/shared/lib/api';
 import { isTauriApp } from '@/shared/lib/platform';
 import { useAppNavigation } from '@/shared/hooks/useAppNavigation';
@@ -232,9 +233,7 @@ export function OnboardingSignInPage() {
         <div className="rounded-sm border border-border bg-secondary p-double space-y-double">
           <header className="space-y-double text-center">
             <div className="flex justify-center">
-              <span className="font-app-mono text-xl font-semibold tracking-tight text-high select-none">
-                Better<span className="text-brand">Coding</span>
-              </span>
+              <BrandLogo className="text-xl" />
             </div>
             {!isLoggedIn && (
               <p className="text-sm text-low">
@@ -360,20 +359,14 @@ export function OnboardingSignInPage() {
                         <td className="px-base py-half align-top border-l border-border text-center">
                           {row.signedIn ? (
                             <>
-                              <CheckIcon
-                                className="size-icon-xs text-success inline"
-                                weight="bold"
-                              />
+                              <CheckIcon className="size-icon-xs text-success inline" />
                               <span className="sr-only">
                                 {t('onboardingSignIn.yes')}
                               </span>
                             </>
                           ) : (
                             <>
-                              <XIcon
-                                className="size-icon-xs text-warning inline"
-                                weight="bold"
-                              />
+                              <XIcon className="size-icon-xs text-warning inline" />
                               <span className="sr-only">
                                 {t('onboardingSignIn.no')}
                               </span>
@@ -383,20 +376,14 @@ export function OnboardingSignInPage() {
                         <td className="px-base py-half align-top border-l border-border text-center">
                           {row.skip ? (
                             <>
-                              <CheckIcon
-                                className="size-icon-xs text-success inline"
-                                weight="bold"
-                              />
+                              <CheckIcon className="size-icon-xs text-success inline" />
                               <span className="sr-only">
                                 {t('onboardingSignIn.yes')}
                               </span>
                             </>
                           ) : (
                             <>
-                              <XIcon
-                                className="size-icon-xs text-warning inline"
-                                weight="bold"
-                              />
+                              <XIcon className="size-icon-xs text-warning inline" />
                               <span className="sr-only">
                                 {t('onboardingSignIn.no')}
                               </span>

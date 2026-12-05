@@ -1,12 +1,12 @@
 import {
-  PushPinIcon,
+  PinIcon,
   HandIcon,
   TriangleIcon,
   PlayIcon,
   CircleIcon,
   GitPullRequestIcon,
-  DotsThreeIcon,
-} from '@phosphor-icons/react';
+  EllipsisIcon,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 import { RunningDots } from './RunningDots';
@@ -107,21 +107,11 @@ export function WorkspaceSummary({
   return (
     <div
       className={cn(
-        'group relative rounded-sm transition-colors duration-100 overflow-hidden',
-        isActive && 'is-active bg-brand/10 dark:bg-panel',
-        needsAttention &&
-          'dark:ring-1 dark:ring-inset dark:ring-on-attention/35',
-        needsAttention && !isActive && 'dark:bg-secondary',
+        'group relative rounded-md transition-colors duration-100 overflow-hidden',
+        isActive && 'is-active bg-panel',
         className
       )}
     >
-      {/* Selection indicator - colored rail on the left */}
-      <div
-        className={cn(
-          'absolute left-0 top-0 bottom-0 w-1 rounded-r-sm transition-colors duration-100',
-          isActive ? 'bg-brand dark:bg-normal' : 'bg-transparent'
-        )}
-      />
       <button
         type="button"
         onClick={onClick}
@@ -167,7 +157,7 @@ export function WorkspaceSummary({
             {hasRunningDevServer && (
               <PlayIcon
                 className="size-icon-xs text-brand shrink-0"
-                weight="fill"
+                fill="currentColor"
               />
             )}
 
@@ -175,7 +165,7 @@ export function WorkspaceSummary({
             {!isRunning && isFailed && (
               <TriangleIcon
                 className="size-icon-xs text-error shrink-0"
-                weight="fill"
+                fill="currentColor"
               />
             )}
 
@@ -196,10 +186,7 @@ export function WorkspaceSummary({
             {!statusTag &&
               isRunning &&
               (hasPendingApproval ? (
-                <HandIcon
-                  className="size-icon-xs text-brand shrink-0"
-                  weight="fill"
-                />
+                <HandIcon className="size-icon-xs text-brand shrink-0" />
               ) : (
                 <RunningDots />
               ))}
@@ -208,30 +195,21 @@ export function WorkspaceSummary({
             {!statusTag && hasUnseenActivity && !isRunning && !isFailed && (
               <CircleIcon
                 className="size-icon-xs text-brand shrink-0"
-                weight="fill"
+                fill="currentColor"
               />
             )}
 
             {/* PR status icon */}
             {prStatus === 'open' && (
-              <GitPullRequestIcon
-                className="size-icon-xs text-success shrink-0"
-                weight="fill"
-              />
+              <GitPullRequestIcon className="size-icon-xs text-success shrink-0" />
             )}
             {prStatus === 'merged' && (
-              <GitPullRequestIcon
-                className="size-icon-xs text-merged shrink-0"
-                weight="fill"
-              />
+              <GitPullRequestIcon className="size-icon-xs text-merged shrink-0" />
             )}
 
             {/* Pin icon */}
             {isPinned && (
-              <PushPinIcon
-                className="size-icon-xs text-brand shrink-0"
-                weight="fill"
-              />
+              <PinIcon className="size-icon-xs text-brand shrink-0" />
             )}
 
             {/* Time elapsed OR "Draft" label (when not running) */}
@@ -257,13 +235,13 @@ export function WorkspaceSummary({
       {/* Right-side hover action - more options only */}
       {workspaceId && onOpenWorkspaceActions && (
         <div className="absolute right-0 top-0 bottom-0 flex items-center sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
-          {/* Gradient fade from transparent to the row surface (dropped on active rows, which are brand-tinted) */}
+          {/* Gradient fade from transparent to the row surface (dropped on active rows, which sit on the panel fill) */}
           <div className="h-full w-6 pointer-events-none bg-gradient-to-r from-transparent to-secondary group-[.is-active]:bg-none" />
           {/* Single action button */}
           <div
             className={cn(
               'flex items-center pr-base h-full',
-              isActive ? 'bg-brand/10 dark:bg-panel' : 'bg-secondary'
+              isActive ? 'bg-panel' : 'bg-secondary'
             )}
           >
             <button
@@ -272,7 +250,7 @@ export function WorkspaceSummary({
               className="p-1.5 rounded-sm text-low hover:text-normal hover:bg-panel"
               title={t('workspaces.more')}
             >
-              <DotsThreeIcon className="size-5" weight="bold" />
+              <EllipsisIcon className="size-5" />
             </button>
           </div>
         </div>

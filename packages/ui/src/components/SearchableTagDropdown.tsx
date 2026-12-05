@@ -2,7 +2,7 @@ import type { RefObject } from 'react';
 import { Virtuoso, VirtuosoHandle } from 'react-virtuoso';
 import { cn } from '../lib/cn';
 import { useTranslation } from 'react-i18next';
-import { PlusIcon, CheckIcon } from '@phosphor-icons/react';
+import { PlusIcon, CheckIcon } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -180,10 +180,7 @@ export function SearchableTagDropdown({
                           />
                           <span className="flex-1 truncate">{tag.name}</span>
                           {isSelected && (
-                            <CheckIcon
-                              className="size-icon-sm text-brand shrink-0"
-                              weight="bold"
-                            />
+                            <CheckIcon className="size-icon-sm text-brand shrink-0" />
                           )}
                         </button>
                       );
@@ -201,7 +198,7 @@ export function SearchableTagDropdown({
                         createOptionHighlighted && 'bg-secondary'
                       )}
                     >
-                      <PlusIcon className="size-icon-sm" weight="bold" />
+                      <PlusIcon className="size-icon-sm" />
                       <span>
                         {t('kanban.createTag')} &quot;{searchTerm}&quot;
                       </span>

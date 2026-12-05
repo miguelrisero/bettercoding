@@ -2,12 +2,12 @@
 
 import { useTranslation } from 'react-i18next';
 import {
-  ArrowsLeftRightIcon,
-  ArrowFatLineUpIcon,
+  ArrowLeftRightIcon,
+  ArrowBigUpDashIcon,
   UsersIcon,
-  TrashIcon,
+  Trash2Icon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Tooltip } from './Tooltip';
 
@@ -37,7 +37,7 @@ function BulkActionButton({
             : 'text-high hover:bg-secondary'
         )}
       >
-        <IconComponent className="size-icon-xs" weight="bold" />
+        <IconComponent className="size-icon-xs" />
         <span>{label}</span>
       </button>
     </Tooltip>
@@ -65,7 +65,7 @@ export function BulkActionBar({
 
   return (
     <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50">
-      <div className="flex items-center gap-half bg-primary border border-secondary rounded-lg shadow-[0_4px_24px_rgba(0,0,0,0.3)] px-base py-half">
+      <div className="flex items-center gap-half bg-primary border border-secondary rounded-xl shadow-float px-base py-half">
         <span className="text-sm font-medium text-high whitespace-nowrap px-half">
           {t('kanban.bulkSelectedCount', {
             count: selectedCount,
@@ -76,12 +76,12 @@ export function BulkActionBar({
         <div className="h-4 w-px bg-border" />
 
         <BulkActionButton
-          icon={ArrowsLeftRightIcon}
+          icon={ArrowLeftRightIcon}
           label={t('kanban.bulkChangeStatus', { defaultValue: 'Status' })}
           onClick={onChangeStatus}
         />
         <BulkActionButton
-          icon={ArrowFatLineUpIcon}
+          icon={ArrowBigUpDashIcon}
           label={t('kanban.bulkChangePriority', { defaultValue: 'Priority' })}
           onClick={onChangePriority}
         />
@@ -94,7 +94,7 @@ export function BulkActionBar({
         <div className="h-4 w-px bg-border" />
 
         <BulkActionButton
-          icon={TrashIcon}
+          icon={Trash2Icon}
           label={t('kanban.bulkDelete', { defaultValue: 'Delete' })}
           onClick={onDelete}
           variant="destructive"
@@ -115,7 +115,7 @@ export function BulkActionBar({
               defaultValue: 'Clear selection',
             })}
           >
-            <XIcon className="size-icon-xs" weight="bold" />
+            <XIcon className="size-icon-xs" />
           </button>
         </Tooltip>
       </div>

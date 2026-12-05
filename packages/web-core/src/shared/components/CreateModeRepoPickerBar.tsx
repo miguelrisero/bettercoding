@@ -1,13 +1,13 @@
 import { useCallback, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  ClockCounterClockwiseIcon,
+  HistoryIcon,
   GitBranchIcon,
-  MagnifyingGlassIcon,
+  SearchIcon,
   PlusIcon,
-  SpinnerIcon,
+  LoaderCircleIcon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { Repo } from 'shared/types';
 import type { BranchItem, RepoItem } from '@/shared/types/selectionItems';
@@ -275,9 +275,9 @@ export function CreateModeRepoPickerBar({
                       title="Change branch"
                     >
                       {isChangingBranch ? (
-                        <SpinnerIcon className="size-icon-xs animate-spin" />
+                        <LoaderCircleIcon className="size-icon-xs animate-spin" />
                       ) : (
-                        <GitBranchIcon className="size-icon-xs" weight="bold" />
+                        <GitBranchIcon className="size-icon-xs" />
                       )}
                       <span className="max-w-[200px] truncate">{branch}</span>
                     </button>
@@ -290,7 +290,7 @@ export function CreateModeRepoPickerBar({
                       title={`Remove ${repoDisplayName}`}
                       className={cn(repoRowButtonClassName, 'hover:text-error')}
                     >
-                      <XIcon className="size-icon-xs" weight="bold" />
+                      <XIcon className="size-icon-xs" />
                     </button>
                   </div>
                 );
@@ -312,12 +312,9 @@ export function CreateModeRepoPickerBar({
             )}
           >
             {pendingAction === 'choose' ? (
-              <SpinnerIcon className="size-icon-xs animate-spin" />
+              <LoaderCircleIcon className="size-icon-xs animate-spin" />
             ) : (
-              <ClockCounterClockwiseIcon
-                className="size-icon-xs"
-                weight="bold"
-              />
+              <HistoryIcon className="size-icon-xs" />
             )}
             <span>{t('createMode.repoPicker.actions.recent')}</span>
           </button>
@@ -328,9 +325,9 @@ export function CreateModeRepoPickerBar({
             className={inlineControlButtonClassName}
           >
             {pendingAction === 'browse' ? (
-              <SpinnerIcon className="size-icon-xs animate-spin" />
+              <LoaderCircleIcon className="size-icon-xs animate-spin" />
             ) : (
-              <MagnifyingGlassIcon className="size-icon-xs" weight="bold" />
+              <SearchIcon className="size-icon-xs" />
             )}
             <span>{t('createMode.repoPicker.actions.browse')}</span>
           </button>
@@ -341,9 +338,9 @@ export function CreateModeRepoPickerBar({
             className={inlineControlButtonClassName}
           >
             {pendingAction === 'create' ? (
-              <SpinnerIcon className="size-icon-xs animate-spin" />
+              <LoaderCircleIcon className="size-icon-xs animate-spin" />
             ) : (
-              <PlusIcon className="size-icon-xs" weight="bold" />
+              <PlusIcon className="size-icon-xs" />
             )}
             <span>{t('createMode.repoPicker.actions.create')}</span>
           </button>
@@ -389,7 +386,7 @@ export function CreateModeRepoPickerBar({
             className="shrink-0 text-low hover:text-normal"
             aria-label={t('createMode.repoPicker.setupHintDismiss')}
           >
-            <XIcon className="size-icon-2xs" weight="bold" />
+            <XIcon className="size-icon-2xs" />
           </button>
         </div>
       )}

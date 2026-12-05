@@ -1,11 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cloneDeep, isEqual, merge } from 'lodash';
-import {
-  FolderSimpleIcon,
-  SpeakerHighIcon,
-  SpinnerIcon,
-} from '@phosphor-icons/react';
+import { FolderIcon, Volume2Icon, LoaderCircleIcon } from 'lucide-react';
 import { FolderPickerDialog } from '@/shared/dialogs/shared/FolderPickerDialog';
 import {
   type BaseCodingAgent,
@@ -214,10 +210,7 @@ export function GeneralSettingsSection() {
   if (loading) {
     return (
       <div className="flex items-center justify-center py-8 gap-2">
-        <SpinnerIcon
-          className="size-icon-lg animate-spin text-brand"
-          weight="bold"
-        />
+        <LoaderCircleIcon className="size-icon-lg animate-spin text-brand" />
         <span className="text-normal">{t('settings.general.loading')}</span>
       </div>
     );
@@ -586,7 +579,7 @@ export function GeneralSettingsSection() {
               variant="tertiary"
               onClick={handleBrowseWorkspaceDir}
             >
-              <FolderSimpleIcon className="size-icon-sm" weight="bold" />
+              <FolderIcon className="size-icon-sm" />
               {t('settings.general.git.workspaceDir.browse')}
             </PrimaryButton>
           </div>
@@ -746,7 +739,7 @@ export function GeneralSettingsSection() {
                 />
               </div>
               <IconButton
-                icon={SpeakerHighIcon}
+                icon={Volume2Icon}
                 onClick={() => previewSound(draft.notifications.sound_file)}
                 aria-label="Preview sound"
                 title="Preview sound"

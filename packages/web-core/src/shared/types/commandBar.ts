@@ -1,4 +1,4 @@
-import type { Icon } from '@phosphor-icons/react';
+import type { LucideIcon } from 'lucide-react';
 import type { Issue } from 'shared/remote-types';
 import type { ActionDefinition, ActionVisibilityContext } from './actions';
 import type {
@@ -19,7 +19,7 @@ export type PageId =
 // Items that can appear inside a group
 export type CommandBarGroupItem =
   | { type: 'action'; action: ActionDefinition }
-  | { type: 'page'; pageId: PageId; label: string; icon: Icon }
+  | { type: 'page'; pageId: PageId; label: string; icon: LucideIcon }
   | { type: 'childPages'; id: PageId };
 
 // Group container with label and nested items
@@ -35,7 +35,7 @@ export type CommandBarItem = CommandBarGroup;
 // Resolved types (after childPages expansion)
 export type ResolvedGroupItem =
   | { type: 'action'; action: ActionDefinition }
-  | { type: 'page'; pageId: PageId; label: string; icon: Icon }
+  | { type: 'page'; pageId: PageId; label: string; icon: LucideIcon }
   | { type: 'repo'; repo: RepoItem }
   | { type: 'status'; status: StatusItem }
   | { type: 'priority'; priority: PriorityItem }

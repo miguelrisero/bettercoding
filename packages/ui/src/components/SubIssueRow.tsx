@@ -3,11 +3,11 @@
 import { Draggable } from '@hello-pangea/dnd';
 import {
   CircleDashedIcon,
-  DotsSixVerticalIcon,
-  DotsThreeIcon,
-  LinkBreakIcon,
-  TrashIcon,
-} from '@phosphor-icons/react';
+  GripVerticalIcon,
+  EllipsisIcon,
+  UnlinkIcon,
+  Trash2Icon,
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 import { PriorityIcon, type PriorityLevel } from './PriorityIcon';
 import { StatusDot } from './StatusDot';
@@ -106,10 +106,7 @@ export function SubIssueRow({
             className="cursor-grab shrink-0"
             onClick={(e) => e.stopPropagation()}
           >
-            <DotsSixVerticalIcon
-              className="size-icon-xs text-low"
-              weight="bold"
-            />
+            <GripVerticalIcon className="size-icon-xs text-low" />
           </div>
 
           {/* Left side: Priority, ID, Status, Title */}
@@ -122,10 +119,7 @@ export function SubIssueRow({
               >
                 <PriorityIcon priority={priority} />
                 {!priority && (
-                  <CircleDashedIcon
-                    className="size-icon-xs text-low"
-                    weight="bold"
-                  />
+                  <CircleDashedIcon className="size-icon-xs text-low" />
                 )}
               </button>
             ) : (
@@ -164,7 +158,7 @@ export function SubIssueRow({
                     aria-label="Sub-issue actions"
                     title="Sub-issue actions"
                   >
-                    <DotsThreeIcon className="size-icon-xs" weight="bold" />
+                    <EllipsisIcon className="size-icon-xs" />
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
@@ -175,7 +169,7 @@ export function SubIssueRow({
                         onMarkIndependentClick(e);
                       }}
                     >
-                      <LinkBreakIcon className="size-icon-xs" />
+                      <UnlinkIcon className="size-icon-xs" />
                       {t('kanban.markIndependentIssue')}
                     </DropdownMenuItem>
                   )}
@@ -187,7 +181,7 @@ export function SubIssueRow({
                       }}
                       className="text-destructive focus:text-destructive"
                     >
-                      <TrashIcon className="size-icon-xs" />
+                      <Trash2Icon className="size-icon-xs" />
                       {t('buttons.delete')}
                     </DropdownMenuItem>
                   )}

@@ -1,5 +1,5 @@
 import { cn } from '../lib/cn';
-import { SpinnerIcon } from '@phosphor-icons/react';
+import { LoaderCircleIcon } from 'lucide-react';
 import { GitHubDark } from 'developer-icons';
 import { useTranslation } from 'react-i18next';
 import { GoogleLogo } from './GoogleLogo';
@@ -57,10 +57,7 @@ export function OAuthSignInButton({
       <span className="grid w-full grid-cols-[20px_minmax(0,1fr)_20px] items-center gap-[10px]">
         <span className="flex h-5 w-5 items-center justify-center">
           {loading ? (
-            <SpinnerIcon
-              className="size-4 animate-spin text-[#1f1f1f]"
-              weight="bold"
-            />
+            <LoaderCircleIcon className="size-4 animate-spin text-[#1f1f1f]" />
           ) : (
             <ProviderIcon />
           )}

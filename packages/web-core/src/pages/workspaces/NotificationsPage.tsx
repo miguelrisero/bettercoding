@@ -1,6 +1,6 @@
 import { useCallback } from 'react';
 import { useRouter } from '@tanstack/react-router';
-import { BellIcon, CheckIcon, ChecksIcon } from '@phosphor-icons/react';
+import { BellIcon, CheckIcon, CheckCheckIcon } from 'lucide-react';
 import { UserAvatar } from '@bettercoding/ui/components/UserAvatar';
 import { useNotifications } from '@/shared/hooks/useNotifications';
 import { useNotificationMembers } from '@/shared/hooks/useNotificationMembers';
@@ -110,7 +110,7 @@ export function NotificationsPage() {
             onClick={handleMarkAllSeen}
             className="flex items-center gap-1 px-base py-half text-sm text-low hover:text-normal transition-colors cursor-pointer"
           >
-            <ChecksIcon size={16} />
+            <CheckCheckIcon size={16} />
             Mark all as read
           </button>
         )}
@@ -119,7 +119,7 @@ export function NotificationsPage() {
       <div className="flex-1 overflow-y-auto">
         {groupedNotifications.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full gap-2 text-low">
-            <BellIcon size={32} weight="light" />
+            <BellIcon size={32} />
             <p className="text-base">No notifications yet</p>
           </div>
         ) : (
@@ -182,7 +182,7 @@ export function NotificationsPage() {
                     aria-label="Mark notification as read"
                     title="Mark as read"
                   >
-                    <CheckIcon size={14} weight="bold" />
+                    <CheckIcon size={14} />
                     <span className="hidden sm:inline">Mark as read</span>
                   </button>
                 )}

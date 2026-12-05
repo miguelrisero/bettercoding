@@ -10,7 +10,7 @@ import {
   KEY_ESCAPE_COMMAND,
   COMMAND_PRIORITY_NORMAL,
 } from 'lexical';
-import { TerminalIcon } from '@phosphor-icons/react';
+import { TerminalIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useTypeaheadOpen } from './TypeaheadOpenContext';
 import { TypeaheadMenu } from './TypeaheadMenu';
@@ -147,7 +147,7 @@ export function SlashCommandTypeaheadPlugin({
             onClickOutside={closeTypeahead}
           >
             <TypeaheadMenu.Header>
-              <TerminalIcon className="size-icon-xs" weight="bold" />
+              <TerminalIcon className="size-icon-xs" />
               {t('typeahead.commands')}
             </TypeaheadMenu.Header>
 

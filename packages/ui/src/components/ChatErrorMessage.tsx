@@ -1,4 +1,4 @@
-import { WarningCircleIcon } from '@phosphor-icons/react';
+import { CircleAlertIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 
 interface ChatErrorMessageProps {
@@ -23,7 +23,7 @@ export function ChatErrorMessage({
       onClick={onToggle}
       role="button"
     >
-      <WarningCircleIcon className="shrink-0 size-icon-base pt-0.5" />
+      <CircleAlertIcon className="shrink-0 size-icon-base pt-0.5" />
       <span
         className={cn(
           !expanded && 'truncate',

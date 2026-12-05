@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { SpinnerIcon } from '@phosphor-icons/react';
+import { LoaderCircleIcon } from 'lucide-react';
 import { useAppNavigation } from '@/shared/hooks/useAppNavigation';
 
 export function WorkspacesLanding() {
@@ -13,7 +13,7 @@ export function WorkspacesLanding() {
 
   return (
     <div className="flex h-full flex-1 items-center justify-center bg-primary">
-      <SpinnerIcon className="size-6 animate-spin text-low" />
+      <LoaderCircleIcon className="size-6 animate-spin text-low" />
     </div>
   );
 }

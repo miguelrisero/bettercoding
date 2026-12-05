@@ -12,6 +12,7 @@ import {
   type NavbarSectionItem,
 } from '@bettercoding/ui/components/Navbar';
 import { Tooltip } from '@bettercoding/ui/components/Tooltip';
+import { BrandLogo } from '@bettercoding/ui/components/BrandLogo';
 import { AppBarUserPopoverContainer } from './AppBarUserPopoverContainer';
 import { AppBarNotificationBellContainer } from '@/pages/workspaces/AppBarNotificationBellContainer';
 import { useUserSystem } from '@/shared/hooks/useUserSystem';
@@ -19,7 +20,7 @@ import { useAppUpdateStore } from '@/shared/stores/useAppUpdateStore';
 import { useAuth } from '@/shared/hooks/auth/useAuth';
 import { isTauriMac } from '@/shared/lib/platform';
 import { Actions, NavbarActionGroups } from '@/shared/actions';
-import { TerminalWindowIcon } from '@phosphor-icons/react';
+import { SquareTerminalIcon } from 'lucide-react';
 import {
   NavbarDivider,
   type ActionDefinition,
@@ -224,10 +225,10 @@ export function NavbarContainer({
       <button
         type="button"
         onClick={() => appNavigation.goToWorkspaces()}
-        className="font-app-mono text-sm font-semibold tracking-tight text-high hover:opacity-80 transition-opacity cursor-pointer select-none whitespace-nowrap"
-        aria-label="BetterCoding — home"
+        className="flex items-center text-lg cursor-pointer transition-opacity hover:opacity-80"
+        aria-label="Patricia Coding — home"
       >
-        Better<span className="text-brand">Coding</span>
+        <BrandLogo />
       </button>
     ),
     [appNavigation]
@@ -274,16 +275,13 @@ export function NavbarContainer({
         type="button"
         className={
           cliActive
-            ? 'flex size-11 items-center justify-center text-brand'
+            ? 'flex size-11 items-center justify-center rounded-md bg-panel text-high'
             : 'flex size-11 items-center justify-center text-low hover:text-normal'
         }
         onClick={() => handleExecuteAction(Actions.ToggleCliMode)}
         aria-label={getActionTooltip(Actions.ToggleCliMode, actionCtx)}
       >
-        <TerminalWindowIcon
-          className="size-icon-sm"
-          weight={cliActive ? 'fill' : 'regular'}
-        />
+        <SquareTerminalIcon className="size-icon-sm" />
       </button>
     );
   }, [mobileMode, actionCtx, handleExecuteAction]);

@@ -1,10 +1,10 @@
 import * as React from 'react';
-import type { Icon } from '@phosphor-icons/react';
+import type { LucideIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Tooltip } from './Tooltip';
 
 interface AppBarButtonProps {
-  icon?: Icon;
+  icon?: LucideIcon;
   label: string;
   isActive?: boolean;
   onClick?: () => void;
@@ -35,9 +35,7 @@ export function AppBarButton({
       )}
       aria-label={label}
     >
-      {IconComponent && (
-        <IconComponent className="size-icon-base" weight="bold" />
-      )}
+      {IconComponent && <IconComponent className="size-icon-base" />}
       {children}
     </button>
   );

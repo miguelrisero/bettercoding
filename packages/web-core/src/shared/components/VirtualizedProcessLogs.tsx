@@ -8,7 +8,7 @@ import {
   VirtuosoMessageListMethods,
   VirtuosoMessageListProps,
 } from '@virtuoso.dev/message-list';
-import { WarningCircleIcon } from '@phosphor-icons/react/dist/ssr';
+import { CircleAlertIcon } from 'lucide-react';
 import RawLogText from '@/shared/components/RawLogText';
 import {
   INITIAL_TOP_ITEM,
@@ -142,7 +142,7 @@ export function VirtualizedProcessLogs({
     return (
       <div className="h-full flex items-center justify-center">
         <p className="text-center text-destructive text-sm">
-          <WarningCircleIcon className="size-icon-base inline mr-2" />
+          <CircleAlertIcon className="size-icon-base inline mr-2" />
           {error}
         </p>
       </div>

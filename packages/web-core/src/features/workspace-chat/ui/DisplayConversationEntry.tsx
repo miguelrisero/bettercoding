@@ -62,12 +62,12 @@ import type {
   AggregatedThinkingGroup,
 } from '@/shared/hooks/useConversationHistory/types';
 import {
-  CaretDownIcon,
+  ChevronDownIcon,
   FileTextIcon,
-  ListMagnifyingGlassIcon,
+  TextSearchIcon,
   GlobeIcon,
-  PencilSimpleIcon,
-} from '@phosphor-icons/react';
+  PencilIcon,
+} from 'lucide-react';
 
 type Props = {
   expansionKey: string;
@@ -841,7 +841,7 @@ function UserAnsweredQuestionsEntry({
           onClick={() => toggle()}
           className="flex items-center gap-1 text-xs opacity-70 w-full cursor-pointer"
         >
-          <CaretDownIcon
+          <ChevronDownIcon
             className={cn(
               'size-3 transition-transform',
               !expanded && '-rotate-90'
@@ -1247,7 +1247,7 @@ function AggregatedGroupEntry({ group }: { group: AggregatedPatchGroup }) {
       case 'file_read':
         return { label: 'Read', icon: FileTextIcon, unit: 'file' };
       case 'search':
-        return { label: 'Search', icon: ListMagnifyingGlassIcon, unit: 'file' };
+        return { label: 'Search', icon: TextSearchIcon, unit: 'file' };
       case 'web_fetch':
         return { label: 'Fetched', icon: GlobeIcon, unit: 'URL' };
       case 'command_run_read':
@@ -1255,11 +1255,11 @@ function AggregatedGroupEntry({ group }: { group: AggregatedPatchGroup }) {
       case 'command_run_search':
         return {
           label: 'Search',
-          icon: ListMagnifyingGlassIcon,
+          icon: TextSearchIcon,
           unit: 'command',
         };
       case 'command_run_edit':
-        return { label: 'Edit', icon: PencilSimpleIcon, unit: 'command' };
+        return { label: 'Edit', icon: PencilIcon, unit: 'command' };
       case 'command_run_fetch':
         return { label: 'Fetch', icon: GlobeIcon, unit: 'command' };
     }

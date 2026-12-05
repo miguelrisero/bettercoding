@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CheckIcon, type Icon } from '@phosphor-icons/react';
+import { CheckIcon, type LucideIcon } from 'lucide-react';
 import { cn } from '@/shared/lib/utils';
 import { Tooltip } from '@bettercoding/ui/components/Tooltip';
 
@@ -9,7 +9,7 @@ interface CopyButtonProps {
   disabled: boolean;
   iconSize: string;
   /** Icon to show before copying */
-  icon: Icon;
+  icon: LucideIcon;
 }
 
 /**
@@ -46,14 +46,13 @@ export function CopyButton({
     <button
       className={cn(
         'flex items-center justify-center transition-colors',
-        'drop-shadow-[2px_2px_4px_rgba(121,121,121,0.25)]',
         'text-low group-hover:text-normal'
       )}
       aria-label={tooltip}
       onClick={handleClick}
       disabled={disabled}
     >
-      <IconComponent className={cn(iconSize, iconClassName)} weight="bold" />
+      <IconComponent className={cn(iconSize, iconClassName)} />
     </button>
   );
 

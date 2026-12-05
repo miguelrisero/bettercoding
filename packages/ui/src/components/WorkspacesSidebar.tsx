@@ -4,11 +4,11 @@ import {
   PlusIcon,
   ArrowLeftIcon,
   ArchiveIcon,
-  DotsThreeIcon,
-  StackIcon,
-  SpinnerIcon,
-  TrashIcon,
-} from '@phosphor-icons/react';
+  EllipsisIcon,
+  LayersIcon,
+  LoaderCircleIcon,
+  Trash2Icon,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ArchiveBucket, BulkDeleteTarget } from 'shared/types';
 import { cn } from '../lib/cn';
@@ -179,7 +179,7 @@ export function WorkspacesSidebarReopenTag({
       aria-label={ariaLabel ?? 'Preview workspaces sidebar'}
       title={ariaLabel ?? 'Preview workspaces sidebar'}
       className={cn(
-        'group inline-flex h-24 w-4 items-center justify-center rounded-md border border-border bg-secondary/95 shadow-sm transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 cursor-e-resize',
+        'group inline-flex h-24 w-4 items-center justify-center rounded-md border border-border bg-secondary/95 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 cursor-e-resize',
         active ? 'bg-panel text-normal' : 'text-low hover:text-normal',
         className
       )}
@@ -365,7 +365,7 @@ export function WorkspacesSidebar({
 
   const headerActions: SectionAction[] = [
     {
-      icon: StackIcon,
+      icon: LayersIcon,
       onClick: () => onToggleLayoutMode?.(),
       isActive: layoutMode === 'accordion',
       ariaLabel: t('common:workspaces.toggleLayout', {
@@ -454,7 +454,7 @@ export function WorkspacesSidebar({
         {isLoading ? (
           <div className="flex h-full min-h-[220px] items-center justify-center px-base">
             <div className="flex items-center justify-center text-low">
-              <SpinnerIcon className="size-6 animate-spin" weight="bold" />
+              <LoaderCircleIcon className="size-6 animate-spin" />
             </div>
           </div>
         ) : showArchive ? (
@@ -494,7 +494,7 @@ export function WorkspacesSidebar({
                               className="inline-flex size-10 cursor-not-allowed items-center justify-center text-low opacity-40"
                               aria-label={bulkArchiveActionsDisabledLabel}
                             >
-                              <DotsThreeIcon className="size-5" weight="bold" />
+                              <EllipsisIcon className="size-5" />
                             </button>
                           </span>
                         ) : (
@@ -511,10 +511,7 @@ export function WorkspacesSidebar({
                                   }
                                 )}
                               >
-                                <DotsThreeIcon
-                                  className="size-5"
-                                  weight="bold"
-                                />
+                                <EllipsisIcon className="size-5" />
                               </button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
@@ -529,7 +526,7 @@ export function WorkspacesSidebar({
                                   })
                                 }
                               >
-                                <TrashIcon />
+                                <Trash2Icon />
                                 {t('common:workspaces.removeArchiveBucket', {
                                   defaultValue: 'Remove all in this bucket',
                                 })}

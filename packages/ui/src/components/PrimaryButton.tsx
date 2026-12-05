@@ -1,9 +1,9 @@
-import { SpinnerIcon, type Icon } from '@phosphor-icons/react';
+import { LoaderCircleIcon, type LucideIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 
 interface PrimaryButtonProps {
   variant?: 'default' | 'secondary' | 'tertiary';
-  actionIcon?: Icon | 'spinner';
+  actionIcon?: LucideIcon | 'spinner';
   value?: string;
   onClick?: () => void;
   disabled?: boolean;
@@ -20,18 +20,18 @@ export function PrimaryButton({
   children,
   className,
 }: PrimaryButtonProps) {
-  const variantStyles = disabled
-    ? 'cursor-not-allowed bg-panel'
-    : variant === 'default'
-      ? 'bg-brand hover:bg-brand-hover text-on-brand'
+  const variantStyles =
+    variant === 'default'
+      ? 'bg-brand enabled:hover:bg-brand-hover text-on-brand focus-visible:ring-on-brand'
       : variant === 'secondary'
-        ? 'bg-brand-secondary hover:bg-brand-hover text-on-brand'
-        : 'bg-panel hover:bg-secondary text-normal';
+        ? 'bg-primary ring-1 ring-inset ring-border enabled:hover:bg-secondary text-normal focus-visible:ring-ring'
+        : 'bg-secondary enabled:hover:bg-panel text-normal';
 
   return (
     <button
       className={cn(
-        'rounded-sm px-base py-half text-cta min-h-cta flex gap-half items-center dark:rounded-full',
+        'rounded-lg px-base py-half text-cta min-h-cta flex gap-half items-center',
+        'focus-visible:outline-none focus-visible:ring disabled:cursor-not-allowed disabled:opacity-40',
         variantStyles,
         className
       )}
@@ -42,9 +42,9 @@ export function PrimaryButton({
       {children}
       {ActionIcon ? (
         ActionIcon === 'spinner' ? (
-          <SpinnerIcon className={'size-icon-sm animate-spin'} weight="bold" />
+          <LoaderCircleIcon className={'size-icon-sm animate-spin'} />
         ) : (
-          <ActionIcon className={'size-icon-xs'} weight="bold" />
+          <ActionIcon className={'size-icon-xs'} />
         )
       ) : null}
     </button>

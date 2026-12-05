@@ -1,14 +1,14 @@
 import type { Terminal } from '@xterm/xterm';
-import type { Icon } from '@phosphor-icons/react';
 import {
   ArrowDownIcon,
-  ArrowElbowDownLeftIcon,
+  CornerDownLeftIcon,
   ArrowLeftIcon,
-  ArrowLineLeftIcon,
-  ArrowLineRightIcon,
+  ArrowLeftToLineIcon,
+  ArrowRightToLineIcon,
   ArrowRightIcon,
   ArrowUpIcon,
-} from '@phosphor-icons/react';
+  type LucideIcon,
+} from 'lucide-react';
 
 import { cn } from '@/shared/lib/utils';
 import { useIsTouchDevice } from '@/shared/hooks/useIsMobile';
@@ -28,17 +28,17 @@ interface TerminalKeyBarProps {
 
 // Icons instead of key-glyph characters (⇥ ⇧⇥ ⏎): those codepoints are
 // missing from Android/Linux system fonts and render as tofu boxes; the
-// phosphor icons render identically everywhere. 'ctrl' is the latching
+// Lucide icons render identically everywhere. 'ctrl' is the latching
 // modifier button, rendered specially at its position in this list.
 const KEYS: ReadonlyArray<{
   key: BarKey | 'ctrl';
   label?: string;
-  Icon?: Icon;
+  Icon?: LucideIcon;
   aria: string;
 }> = [
   { key: 'esc', label: 'esc', aria: 'Escape' },
-  { key: 'tab', Icon: ArrowLineRightIcon, aria: 'Tab' },
-  { key: 'shift-tab', Icon: ArrowLineLeftIcon, aria: 'Shift+Tab' },
+  { key: 'tab', Icon: ArrowRightToLineIcon, aria: 'Tab' },
+  { key: 'shift-tab', Icon: ArrowLeftToLineIcon, aria: 'Shift+Tab' },
   { key: 'ctrl-c', label: '^C', aria: 'Control+C (interrupt)' },
   {
     key: 'ctrl',
@@ -49,7 +49,7 @@ const KEYS: ReadonlyArray<{
   { key: 'down', Icon: ArrowDownIcon, aria: 'Arrow down' },
   { key: 'up', Icon: ArrowUpIcon, aria: 'Arrow up' },
   { key: 'right', Icon: ArrowRightIcon, aria: 'Arrow right' },
-  { key: 'enter', Icon: ArrowElbowDownLeftIcon, aria: 'Enter' },
+  { key: 'enter', Icon: CornerDownLeftIcon, aria: 'Enter' },
 ];
 
 const KEY_CLASS =
@@ -108,11 +108,7 @@ export function TerminalKeyBar({ terminal, onSendKey }: TerminalKeyBarProps) {
         aria-pressed={isCtrl ? ctrlLatched : undefined}
         onClick={isCtrl ? toggleCtrl : () => sendKey(key)}
       >
-        {Icon ? (
-          <Icon className="size-icon-sm" weight="bold" aria-hidden="true" />
-        ) : (
-          label
-        )}
+        {Icon ? <Icon className="size-icon-sm" aria-hidden="true" /> : label}
       </button>
     );
   };

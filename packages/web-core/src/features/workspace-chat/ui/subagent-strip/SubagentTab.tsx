@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CheckCircleIcon, CpuIcon, XCircleIcon } from '@phosphor-icons/react';
+import { CircleCheckIcon, CpuIcon, CircleXIcon } from 'lucide-react';
 
 import { RunningDots } from '@bettercoding/ui/components/RunningDots';
 import { cn } from '@bettercoding/ui/lib/cn';
@@ -56,10 +56,9 @@ export function SubagentTab({ descriptor }: SubagentTabProps) {
         </>
       ) : descriptor.phase === 'error' ? (
         <>
-          <XCircleIcon
+          <CircleXIcon
             aria-hidden
             className="ml-auto size-icon-xs shrink-0 text-error"
-            weight="fill"
           />
           <span className="sr-only">
             {t('conversation.subagentStrip.failed')}
@@ -67,10 +66,9 @@ export function SubagentTab({ descriptor }: SubagentTabProps) {
         </>
       ) : (
         <>
-          <CheckCircleIcon
+          <CircleCheckIcon
             aria-hidden
             className="ml-auto size-icon-xs shrink-0 text-success"
-            weight="fill"
           />
           <span className="sr-only">
             {t('conversation.subagentStrip.completed')}

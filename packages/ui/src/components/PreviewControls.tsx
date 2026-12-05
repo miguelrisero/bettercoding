@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { ArrowSquareOutIcon, SpinnerIcon } from '@phosphor-icons/react';
+import { ExternalLinkIcon, LoaderCircleIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 
@@ -47,7 +47,7 @@ export function PreviewControls({
             className="flex items-center gap-half text-xs text-brand hover:text-brand-hover"
           >
             <span>{t('preview.logs.viewFull')}</span>
-            <ArrowSquareOutIcon className="size-icon-xs" />
+            <ExternalLinkIcon className="size-icon-xs" />
           </button>
         </div>
 
@@ -73,7 +73,7 @@ export function PreviewControls({
         <div className="flex-1 min-h-0 overflow-hidden">
           {isLoading && processTabs.length === 0 ? (
             <div className="h-full flex items-center justify-center text-low">
-              <SpinnerIcon className="size-icon-sm animate-spin" />
+              <LoaderCircleIcon className="size-icon-sm animate-spin" />
             </div>
           ) : processTabs.length > 0 ? (
             logsContent

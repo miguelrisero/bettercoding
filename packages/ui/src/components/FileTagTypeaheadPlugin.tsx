@@ -13,12 +13,7 @@ import {
   KEY_ESCAPE_COMMAND,
   COMMAND_PRIORITY_NORMAL,
 } from 'lexical';
-import {
-  TagIcon,
-  FileTextIcon,
-  GearIcon,
-  PlusIcon,
-} from '@phosphor-icons/react';
+import { TagIcon, FileTextIcon, SettingsIcon, PlusIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useTypeaheadOpen } from './TypeaheadOpenContext';
 import { TypeaheadMenu } from './TypeaheadMenu';
@@ -484,7 +479,7 @@ export function FileTagTypeaheadPlugin({
             onClickOutside={closeTypeahead}
           >
             <TypeaheadMenu.Header>
-              <TagIcon className="size-icon-xs" weight="bold" />
+              <TagIcon className="size-icon-xs" />
               {t('typeahead.tags')}
             </TypeaheadMenu.Header>
 
@@ -496,7 +491,7 @@ export function FileTagTypeaheadPlugin({
               <TypeaheadMenu.ScrollArea>
                 <TypeaheadMenu.Action onClick={() => void handleCreateTag()}>
                   <span className="flex items-center gap-half">
-                    <PlusIcon className="size-icon-xs" weight="bold" />
+                    <PlusIcon className="size-icon-xs" />
                     <span>{t('typeahead.createTag')}</span>
                   </span>
                 </TypeaheadMenu.Action>
@@ -513,10 +508,7 @@ export function FileTagTypeaheadPlugin({
                       onClick={() => selectOptionAndCleanUp(option)}
                     >
                       <div className="flex items-center gap-half font-medium">
-                        <TagIcon
-                          className="size-icon-xs shrink-0"
-                          weight="bold"
-                        />
+                        <TagIcon className="size-icon-xs shrink-0" />
                         <span>@{tag.tag_name}</span>
                       </div>
                       {tag.content && (
@@ -548,7 +540,7 @@ export function FileTagTypeaheadPlugin({
                         disabled={isChoosingRepo}
                       >
                         <span className="flex items-center gap-half">
-                          <GearIcon className="size-icon-xs" weight="bold" />
+                          <SettingsIcon className="size-icon-xs" />
                           <span>{repoCtaLabel}</span>
                         </span>
                       </TypeaheadMenu.Action>
@@ -566,10 +558,7 @@ export function FileTagTypeaheadPlugin({
                           onClick={() => selectOptionAndCleanUp(option)}
                         >
                           <div className="flex items-center gap-half font-medium truncate">
-                            <FileTextIcon
-                              className="size-icon-xs shrink-0"
-                              weight="bold"
-                            />
+                            <FileTextIcon className="size-icon-xs shrink-0" />
                             <span>{file.name}</span>
                           </div>
                           <div className="text-xs text-low truncate">

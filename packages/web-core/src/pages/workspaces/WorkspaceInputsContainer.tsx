@@ -3,13 +3,13 @@ import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
-  ArrowClockwiseIcon,
-  CaretLeftIcon,
-  CaretRightIcon,
+  RotateCwIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CheckIcon,
-  DotsThreeIcon,
+  EllipsisIcon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import type {
   AnswerDisposition,
   AnswerInput,
@@ -74,10 +74,9 @@ import {
 
 import { fromUtcControl, toUtcControl } from './inputSchedule';
 
-const focusRing =
-  'focus:outline-none focus-visible:ring-2 focus-visible:ring-brand';
+const focusRing = 'focus:outline-none focus-visible:ring';
 const iconButton = `inline-flex items-center justify-center size-9 shrink-0 rounded-md text-low hover:text-high hover:bg-secondary disabled:opacity-40 disabled:pointer-events-none touch-target ${focusRing}`;
-const selectControl = `min-h-9 rounded border px-half ${focusRing}`;
+const selectControl = `min-h-9 rounded-lg border px-half ${focusRing}`;
 const quietButton = `text-sm text-low hover:text-high underline-offset-2 hover:underline disabled:opacity-50 touch-target ${focusRing}`;
 // Transient browser activation can last about five seconds.
 const PARENT_ACTIVATION_WINDOW_MS = 5000;
@@ -220,7 +219,7 @@ export function WorkspaceInputsContainer({
           Your decision pages will appear here.
         </p>
       )}
-      <ul className="-mx-half dark:space-y-half">
+      <ul className="-mx-half">
         {(list.data
           ? showDone
             ? list.data.inputs
@@ -229,7 +228,7 @@ export function WorkspaceInputsContainer({
         ).map((detail) => (
           <li key={detail.input.id}>
             <button
-              className={`w-full text-left rounded-md px-half py-base hover:bg-secondary dark:border dark:bg-secondary dark:px-base dark:hover:bg-panel ${focusRing}`}
+              className={`w-full text-left rounded-md px-half py-base hover:bg-panel ${focusRing}`}
               onClick={() => {
                 window.location.hash = `input=${detail.input.id}`;
               }}
@@ -409,7 +408,7 @@ export function WorkspaceInputViewer({ workspaceId }: { workspaceId: string }) {
                 }
               : undefined
           }
-          className="new-design fixed inset-0 md:inset-6 z-50 bg-primary text-normal flex flex-col min-h-0 md:rounded-lg md:border shadow-xl overflow-hidden focus:outline-none"
+          className="new-design fixed inset-0 md:inset-6 z-50 bg-primary text-normal flex flex-col min-h-0 md:rounded-2xl md:border shadow-float overflow-hidden focus:outline-none"
         >
           <p role="status" className="sr-only">
             {notice}
@@ -468,8 +467,8 @@ function InputsDone() {
               )}
             />
           ))}
-          <div className="input-done-check absolute inset-0 grid place-items-center rounded-full bg-success text-white dark:bg-green-700">
-            <CheckIcon className="size-9" weight="bold" />
+          <div className="input-done-check absolute inset-0 grid place-items-center rounded-full bg-success text-primary">
+            <CheckIcon className="size-9" />
           </div>
         </div>
         <Dialog.Title className="text-xl font-semibold text-high">
@@ -660,7 +659,7 @@ function InputViewer({
               )}
               {notice && (
                 <span className="inline-flex items-center gap-1 text-success">
-                  <CheckIcon className="size-3.5" weight="bold" />
+                  <CheckIcon className="size-3.5" />
                   {notice}
                 </span>
               )}
@@ -680,7 +679,7 @@ function InputViewer({
                   disabled={busy}
                   onClick={() => step(-1)}
                 >
-                  <CaretLeftIcon className="size-4" />
+                  <ChevronLeftIcon className="size-4" />
                 </button>
               )}
               <span className="flex-1 select-none px-half py-half text-center text-sm text-low tabular-nums whitespace-nowrap">
@@ -696,7 +695,7 @@ function InputViewer({
                   disabled={busy}
                   onClick={() => step(1)}
                 >
-                  <CaretRightIcon className="size-4" />
+                  <ChevronRightIcon className="size-4" />
                 </button>
               )}
             </nav>
@@ -714,7 +713,7 @@ function InputViewer({
                 );
             }}
           >
-            <ArrowClockwiseIcon
+            <RotateCwIcon
               className={cn('size-4', detail.isFetching && 'animate-spin')}
             />
           </button>
@@ -1355,10 +1354,8 @@ function InputBody({
                       <label
                         key={choice.id}
                         className={cn(
-                          'flex items-start gap-base rounded-md border p-base cursor-pointer transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-brand',
-                          checked
-                            ? 'border-brand bg-secondary dark:bg-panel'
-                            : 'hover:bg-secondary dark:bg-secondary dark:hover:bg-panel'
+                          'flex items-start gap-base rounded-md border p-base cursor-pointer transition-colors has-[:focus-visible]:ring',
+                          checked ? 'border-brand bg-panel' : 'hover:bg-panel'
                         )}
                       >
                         <input
@@ -1376,7 +1373,7 @@ function InputBody({
                         <span className="min-w-0 flex-1 text-high leading-snug">
                           {label}
                           {recommended && (
-                            <span className="mt-1 flex w-fit items-center gap-1 rounded-full bg-brand px-2 py-px text-xs font-medium text-on-brand dark:bg-attention dark:text-on-attention">
+                            <span className="mt-1 flex w-fit items-center gap-1 rounded-full bg-brand px-2 py-px text-xs font-medium text-on-brand">
                               Recommended
                             </span>
                           )}
@@ -1403,7 +1400,7 @@ function InputBody({
                   Reply
                 </span>
                 <textarea
-                  className={`block w-full min-h-28 rounded-md border bg-secondary p-base text-base text-high resize-y dark:border-low ${focusRing}`}
+                  className={`block w-full min-h-28 rounded-lg border bg-secondary p-base text-base text-high resize-y ${focusRing}`}
                   disabled={busy}
                   value={draft.text ?? ''}
                   onChange={(e) => {
@@ -1540,14 +1537,14 @@ function InputBody({
                   <p className="text-sm text-low">No answer yet</p>
                 )}
               <button
-                className={`w-full min-h-11 rounded-md bg-brand hover:bg-brand-hover text-on-brand font-medium disabled:opacity-50 dark:rounded-full ${focusRing} focus-visible:ring-offset-2`}
+                className={`w-full min-h-11 rounded-lg bg-brand enabled:hover:bg-brand-hover text-on-brand font-medium disabled:opacity-40 ${focusRing} focus-visible:ring-on-brand focus-visible:ring-offset-2`}
                 disabled={!canSubmit}
                 onClick={() => void submit('close')}
               >
                 Submit and close
               </button>
               <button
-                className={`w-full min-h-11 rounded-md border text-high hover:bg-secondary disabled:opacity-50 dark:rounded-full dark:bg-secondary dark:hover:bg-panel ${focusRing}`}
+                className={`w-full min-h-11 rounded-lg border bg-primary text-high enabled:hover:bg-secondary disabled:opacity-40 ${focusRing}`}
                 disabled={!canSubmit}
                 onClick={() => void submit('keep_open')}
               >
@@ -1628,7 +1625,7 @@ function InputBody({
                     aria-label="Input actions"
                     className={iconButton}
                   >
-                    <DotsThreeIcon className="size-5" weight="bold" />
+                    <EllipsisIcon className="size-5" />
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="new-design">

@@ -1,10 +1,6 @@
 import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  GithubLogoIcon,
-  ArrowSquareOutIcon,
-  ChatsCircleIcon,
-} from '@phosphor-icons/react';
+import { GithubIcon, ExternalLinkIcon, MessagesSquareIcon } from 'lucide-react';
 import { CommentCard } from '@bettercoding/ui/components/CommentCard';
 import { formatRelativeTime } from '@/shared/lib/date';
 import type { NormalizedGitHubComment } from '@/shared/hooks/useWorkspaceContext';
@@ -25,7 +21,7 @@ export const GitHubCommentRenderer = memo(function GitHubCommentRenderer({
 
   const header = (
     <div className="flex items-center gap-half text-sm">
-      <GithubLogoIcon className="size-icon-sm text-low" weight="fill" />
+      <GithubIcon className="size-icon-sm text-low" />
       <span className="font-medium text-normal">@{comment.author}</span>
       <span className="text-low">{formatRelativeTime(comment.createdAt)}</span>
       <div className="flex items-center gap-half ml-auto">
@@ -37,7 +33,7 @@ export const GitHubCommentRenderer = memo(function GitHubCommentRenderer({
           }}
           title={t('comments.copyToReview')}
         >
-          <ChatsCircleIcon className="size-icon-xs" />
+          <MessagesSquareIcon className="size-icon-xs" />
         </button>
         {comment.url && (
           <a
@@ -47,7 +43,7 @@ export const GitHubCommentRenderer = memo(function GitHubCommentRenderer({
             className="text-low hover:text-normal"
             onClick={(e) => e.stopPropagation()}
           >
-            <ArrowSquareOutIcon className="size-icon-xs" />
+            <ExternalLinkIcon className="size-icon-xs" />
           </a>
         )}
       </div>

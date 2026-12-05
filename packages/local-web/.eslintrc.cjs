@@ -468,7 +468,7 @@ module.exports = {
       },
     },
     {
-      // ui-new components must use Phosphor icons (not Lucide) and avoid deprecated APIs
+      // ui-new components must use Lucide icons (not Phosphor) and avoid deprecated APIs
       files: ['src/components/ui-new/**/*.{ts,tsx}'],
       rules: {
         'deprecation/deprecation': 'error',
@@ -482,8 +482,8 @@ module.exports = {
                   'Do not import from @bettercoding/ui root. Use @bettercoding/ui/components/* subpaths.',
               },
               {
-                name: 'lucide-react',
-                message: 'Use @phosphor-icons/react instead of lucide-react in ui-new components.',
+                name: '@phosphor-icons/react',
+                message: 'Use lucide-react instead of @phosphor-icons/react in ui-new components.',
               },
             ],
           },

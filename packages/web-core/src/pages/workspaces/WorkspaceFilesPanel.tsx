@@ -2,20 +2,20 @@ import { useCallback, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useDropzone } from 'react-dropzone';
 import {
-  ArrowClockwiseIcon,
-  CaretRightIcon,
+  RotateCwIcon,
+  ChevronRightIcon,
   CheckIcon,
-  DownloadSimpleIcon,
+  DownloadIcon,
   FileIcon,
-  FileZipIcon,
-  FolderSimpleIcon,
+  FileArchiveIcon,
+  FolderIcon,
   HouseIcon,
   LinkIcon,
-  SpinnerIcon,
-  UploadSimpleIcon,
-  WarningIcon,
+  LoaderCircleIcon,
+  UploadIcon,
+  TriangleAlertIcon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { ApiError, workspaceFilesApi } from '@/shared/lib/api';
 import { cn, formatFileSize } from '@/shared/lib/utils';
 import type { WorkspaceFileEntry } from 'shared/types';
@@ -152,11 +152,11 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
           )}
           title="Workspace root"
         >
-          <HouseIcon className="size-icon-xs" weight="bold" />
+          <HouseIcon className="size-icon-xs" />
         </button>
         {crumbs.map((crumb, index) => (
           <span key={index} className="flex items-center gap-half min-w-0">
-            <CaretRightIcon className="size-icon-xs shrink-0" />
+            <ChevronRightIcon className="size-icon-xs shrink-0" />
             <button
               type="button"
               onClick={() => navigateTo(crumbTargetPath(index))}
@@ -176,9 +176,8 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
           className="ml-auto shrink-0 hover:text-normal touch-target"
           title="Refresh"
         >
-          <ArrowClockwiseIcon
+          <RotateCwIcon
             className={cn('size-icon-xs', isFetching && 'animate-spin')}
-            weight="bold"
           />
         </button>
       </div>
@@ -221,9 +220,9 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
           title="Upload files"
         >
           {isUploading ? (
-            <SpinnerIcon className="size-icon-xs animate-spin" />
+            <LoaderCircleIcon className="size-icon-xs animate-spin" />
           ) : (
-            <UploadSimpleIcon className="size-icon-xs" weight="bold" />
+            <UploadIcon className="size-icon-xs" />
           )}
           <span>Upload</span>
         </button>
@@ -232,7 +231,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
       {/* Conflict / error banners */}
       {conflict && (
         <div className="flex items-center gap-half px-base py-half border-b bg-panel text-normal">
-          <WarningIcon className="size-icon-xs shrink-0 text-brand" />
+          <TriangleAlertIcon className="size-icon-xs shrink-0 text-brand" />
           <span className="flex-1 truncate">File exists — replace?</span>
           <button
             type="button"
@@ -240,7 +239,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
             disabled={isUploading}
             className="flex items-center gap-half text-brand hover:opacity-80 disabled:opacity-50"
           >
-            <CheckIcon className="size-icon-xs" weight="bold" />
+            <CheckIcon className="size-icon-xs" />
             Replace
           </button>
           <button
@@ -248,21 +247,21 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
             onClick={() => setConflict(null)}
             className="flex items-center gap-half text-low hover:text-normal"
           >
-            <XIcon className="size-icon-xs" weight="bold" />
+            <XIcon className="size-icon-xs" />
             Cancel
           </button>
         </div>
       )}
       {uploadError && (
         <div className="flex items-center gap-half px-base py-half border-b text-error">
-          <WarningIcon className="size-icon-xs shrink-0" />
+          <TriangleAlertIcon className="size-icon-xs shrink-0" />
           <span className="flex-1 truncate">{uploadError}</span>
           <button
             type="button"
             onClick={() => setUploadError(null)}
             className="hover:opacity-80"
           >
-            <XIcon className="size-icon-xs" weight="bold" />
+            <XIcon className="size-icon-xs" />
           </button>
         </div>
       )}
@@ -271,7 +270,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
       <div className="flex-1 min-h-0 overflow-y-auto">
         {isLoading ? (
           <div className="flex items-center justify-center py-double">
-            <SpinnerIcon className="size-icon-sm animate-spin text-low" />
+            <LoaderCircleIcon className="size-icon-sm animate-spin text-low" />
           </div>
         ) : isError ? (
           <div className="px-base py-base text-error text-sm">
@@ -313,7 +312,7 @@ export function WorkspaceFilesPanel({ workspaceId }: WorkspaceFilesPanelProps) {
           className="flex items-center gap-half text-low hover:text-normal"
           title="Download this folder as a .zip"
         >
-          <FileZipIcon className="size-icon-xs" weight="bold" />
+          <FileArchiveIcon className="size-icon-xs" />
           <span>Download folder as .zip</span>
         </a>
       </div>
@@ -336,7 +335,7 @@ interface FileRowProps {
 }
 
 function FileRow({ workspaceId, entry, onOpenDir, onOpenFile }: FileRowProps) {
-  const Icon = entry.is_dir ? FolderSimpleIcon : FileIcon;
+  const Icon = entry.is_dir ? FolderIcon : FileIcon;
 
   return (
     <li className="group flex items-center gap-half px-base py-half hover:bg-panel">
@@ -347,7 +346,7 @@ function FileRow({ workspaceId, entry, onOpenDir, onOpenFile }: FileRowProps) {
           className="flex items-center gap-half min-w-0 flex-1 text-normal [@media(hover:none)]:min-h-11"
           title={entry.name}
         >
-          <Icon className="size-icon-xs shrink-0 text-low" weight="bold" />
+          <Icon className="size-icon-xs shrink-0 text-low" />
           <span className="truncate">{entry.name}</span>
           {entry.is_symlink && (
             <LinkIcon className="size-icon-xs shrink-0 text-low" />
@@ -375,7 +374,7 @@ function FileRow({ workspaceId, entry, onOpenDir, onOpenFile }: FileRowProps) {
           className="flex items-center gap-half min-w-0 flex-1 text-normal rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand focus-visible:ring-inset [@media(hover:none)]:min-h-11"
           title={entry.name}
         >
-          <Icon className="size-icon-xs shrink-0 text-low" weight="bold" />
+          <Icon className="size-icon-xs shrink-0 text-low" />
           <span className="truncate">{entry.name}</span>
           {entry.is_symlink && (
             <LinkIcon className="size-icon-xs shrink-0 text-low" />
@@ -397,7 +396,7 @@ function FileRow({ workspaceId, entry, onOpenDir, onOpenFile }: FileRowProps) {
           className="shrink-0 text-low opacity-0 [@media(hover:none)]:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:text-normal focus-visible:text-normal"
           title={`Download ${entry.name}`}
         >
-          <DownloadSimpleIcon className="size-icon-xs" weight="bold" />
+          <DownloadIcon className="size-icon-xs" />
         </a>
       )}
     </li>

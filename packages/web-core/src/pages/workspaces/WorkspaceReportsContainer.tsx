@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { ReportTab, ReportTabs } from 'shared/types';
 import * as Dialog from '@radix-ui/react-dialog';
-import { ArrowsOutSimpleIcon, XIcon } from '@phosphor-icons/react';
+import { Maximize2Icon, XIcon } from 'lucide-react';
 import { useHostId } from '@/shared/providers/HostIdProvider';
 import { useJsonPatchWsStream } from '@/shared/hooks/useJsonPatchWsStream';
 import { formatRelativeTime } from '@/shared/lib/date';
@@ -256,13 +256,13 @@ function Reports({
                           title="Expand reports"
                           className={`flex min-h-8 items-center gap-1 rounded px-half hover:bg-primary hover:text-high ${focusRing}`}
                         >
-                          <ArrowsOutSimpleIcon aria-hidden className="size-4" />
+                          <Maximize2Icon aria-hidden className="size-4" />
                           Expand
                         </button>
                       </Dialog.Trigger>
                       <Dialog.Portal>
                         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/60" />
-                        <Dialog.Content className="new-design fixed inset-3 z-50 flex min-h-0 flex-col gap-base overflow-hidden rounded-lg border bg-primary p-base text-normal shadow-xl md:inset-12 md:p-double">
+                        <Dialog.Content className="new-design fixed inset-3 z-50 flex min-h-0 flex-col gap-base overflow-hidden rounded-2xl border bg-primary p-base text-normal shadow-xl md:inset-12 md:p-double">
                           <div className="flex shrink-0 items-start justify-between gap-base">
                             <Dialog.Title className="min-w-0 text-xl font-semibold text-high [overflow-wrap:anywhere]">
                               {item.title}

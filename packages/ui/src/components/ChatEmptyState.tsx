@@ -1,4 +1,4 @@
-import { ChatCircleDotsIcon } from '@phosphor-icons/react';
+import { MessageCircleMoreIcon } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 import { cn } from '../lib/cn';
@@ -30,7 +30,7 @@ export function ChatEmptyState({
       )}
     >
       <div className="flex size-12 items-center justify-center rounded-full border border-border/70 bg-panel text-low">
-        {icon ?? <ChatCircleDotsIcon className="size-6" />}
+        {icon ?? <MessageCircleMoreIcon className="size-6" />}
       </div>
       <p className="text-sm font-medium text-normal">{title}</p>
       {description ? <p className="text-sm text-low">{description}</p> : null}

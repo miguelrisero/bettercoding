@@ -11,7 +11,7 @@ import { WorkspaceInputsContainer } from './WorkspaceInputsContainer';
 import { WorkspaceReportsContainer } from './WorkspaceReportsContainer';
 import { useHostId } from '@/shared/providers/HostIdProvider';
 import { useDiffs } from '@/shared/stores/useWorkspaceDiffStore';
-import { ArrowsOutSimpleIcon } from '@phosphor-icons/react';
+import { Maximize2Icon } from 'lucide-react';
 import { useLogsPanel } from '@/shared/hooks/useLogsPanel';
 import type { RepoWithTargetBranch, Workspace } from 'shared/types';
 import {
@@ -135,7 +135,7 @@ export const RightSidebar = memo(function RightSidebar({
         visible: isTerminalVisible && !isTerminalExpanded,
         expanded: terminalExpanded,
         content: <TerminalPanelContainer />,
-        actions: [{ icon: ArrowsOutSimpleIcon, onClick: expandTerminal }],
+        actions: [{ icon: Maximize2Icon, onClick: expandTerminal }],
       },
       {
         title: 'Reports',

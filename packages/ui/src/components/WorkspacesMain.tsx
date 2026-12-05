@@ -1,6 +1,6 @@
 import type { ReactNode, RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowDownIcon, SpinnerIcon } from '@phosphor-icons/react';
+import { ArrowDownIcon, LoaderCircleIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 
 export interface WorkspacesMainWorkspace {
@@ -47,7 +47,7 @@ export function WorkspacesMain({
       {/* Conversation content - conditional based on loading/workspace state */}
       {isLoading ? (
         <div className="flex-1 flex items-center justify-center">
-          <SpinnerIcon className="size-6 animate-spin text-low" />
+          <LoaderCircleIcon className="size-6 animate-spin text-low" />
         </div>
       ) : !workspaceWithSession ? (
         <div className="flex-1 flex items-center justify-center">
@@ -57,7 +57,7 @@ export function WorkspacesMain({
         <>
           {showLoadingOverlay && (
             <div className="absolute inset-0 z-10 flex items-center justify-center bg-primary">
-              <SpinnerIcon className="size-6 animate-spin text-low" />
+              <LoaderCircleIcon className="size-6 animate-spin text-low" />
             </div>
           )}
           {conversationContent}
@@ -74,7 +74,7 @@ export function WorkspacesMain({
               aria-label="Scroll to bottom"
               title="Scroll to bottom"
             >
-              <ArrowDownIcon className="size-icon-base" weight="bold" />
+              <ArrowDownIcon className="size-icon-base" />
             </button>
           </div>
         </div>

@@ -11,11 +11,7 @@ import {
 import { Button } from './Button';
 import { Checkbox } from './Checkbox';
 import NiceModal, { useModal } from '@ebay/nice-modal-react';
-import {
-  WarningIcon,
-  GitBranchIcon,
-  LinkBreakIcon,
-} from '@phosphor-icons/react';
+import { TriangleAlertIcon, GitBranchIcon, UnlinkIcon } from 'lucide-react';
 import { defineModal } from '../lib/modals';
 
 export interface DeleteWorkspaceDialogProps {
@@ -64,7 +60,7 @@ const DeleteWorkspaceDialogImpl = NiceModal.create<DeleteWorkspaceDialogProps>(
         <DialogContent className="sm:max-w-[425px]">
           <DialogHeader>
             <div className="flex items-center gap-3">
-              <WarningIcon className="h-6 w-6 text-destructive" />
+              <TriangleAlertIcon className="h-6 w-6 text-destructive" />
               <DialogTitle>
                 {t('workspaces.deleteDialog.title', 'Delete Workspace')}
               </DialogTitle>
@@ -120,7 +116,7 @@ const DeleteWorkspaceDialogImpl = NiceModal.create<DeleteWorkspaceDialogProps>(
               >
                 <Checkbox checked={unlinkFromIssue} />
                 <span className="flex items-center gap-2">
-                  <LinkBreakIcon className="h-4 w-4" />
+                  <UnlinkIcon className="h-4 w-4" />
                   {t(
                     'workspaces.deleteDialog.unlinkFromIssueLabel',
                     'Also unlink from issue'

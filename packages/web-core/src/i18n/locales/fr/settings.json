@@ -87,7 +87,7 @@
           "host": {
             "label": "Hôte SSH distant (optionnel)",
             "placeholder": "ex: nom d'hôte ou adresse IP",
-            "helper": "Définissez ceci si BetterCoding fonctionne sur un serveur distant. Lorsque défini, cliquer sur \"Ouvrir dans l'éditeur\" générera une URL pour ouvrir votre éditeur via SSH au lieu de lancer une commande locale."
+            "helper": "Définissez ceci si Patricia Coding fonctionne sur un serveur distant. Lorsque défini, cliquer sur \"Ouvrir dans l'éditeur\" générera une URL pour ouvrir votre éditeur via SSH au lieu de lancer une commande locale."
           },
           "user": {
             "label": "Utilisateur SSH distant (optionnel)",
@@ -97,7 +97,7 @@
         },
         "autoInstallExtension": {
           "label": "Auto-install VS Code Extension",
-          "helper": "Automatically install the BetterCoding extension when opening a project in VS Code or Cursor. This runs in the background and has no effect if the extension is already installed."
+          "helper": "Automatically install the editor extension when opening a project in VS Code or Cursor. This runs in the background and has no effect if the extension is already installed."
         },
         "availability": {
           "checking": "Vérification de la disponibilité...",
@@ -221,7 +221,7 @@
       },
       "privacy": {
         "title": "Confidentialité",
-        "description": "Aidez à améliorer BetterCoding en partageant des données d'utilisation anonymes.",
+        "description": "Aidez à améliorer Patricia Coding en partageant des données d'utilisation anonymes.",
         "telemetry": {
           "label": "Activer la télémétrie",
           "helper": "Active le suivi anonyme des événements d'utilisation pour aider à améliorer l'application. Aucun prompt ou information de projet n'est collecté."
@@ -503,11 +503,11 @@
       },
       "remove": {
         "title": "Retirer le dépôt",
-        "description": "Dissocier ce dépôt de BetterCoding. Les fichiers sur le disque ne seront pas supprimés.",
+        "description": "Dissocier ce dépôt de Patricia Coding. Les fichiers sur le disque ne seront pas supprimés.",
         "button": "Retirer",
         "confirm": "Retirer le dépôt",
         "dialogTitle": "Retirer « {{name}} » ?",
-        "dialogDescription": "Cela dissociera le dépôt de BetterCoding. Vos fichiers sur le disque ne seront pas affectés. Vous pourrez le rajouter ultérieurement.",
+        "dialogDescription": "Cela dissociera le dépôt de Patricia Coding. Vos fichiers sur le disque ne seront pas affectés. Vous pourrez le rajouter ultérieurement.",
         "success": "Dépôt retiré avec succès.",
         "error": "Échec du retrait du dépôt."
       },

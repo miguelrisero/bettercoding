@@ -2,11 +2,11 @@
 
 import { cn } from '../lib/cn';
 import {
-  ArrowBendUpRightIcon,
-  ProhibitIcon,
-  ArrowsLeftRightIcon,
+  CornerUpRightIcon,
+  BanIcon,
+  ArrowLeftRightIcon,
   CopyIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 
 export type RelationshipDisplayType =
   | 'blocks'
@@ -24,9 +24,9 @@ export interface RelationshipBadgeProps {
 }
 
 const RELATIONSHIP_ICONS = {
-  blocks: ArrowBendUpRightIcon,
-  blocked_by: ProhibitIcon,
-  related: ArrowsLeftRightIcon,
+  blocks: CornerUpRightIcon,
+  blocked_by: BanIcon,
+  related: ArrowLeftRightIcon,
   duplicate_of: CopyIcon,
   duplicated_by: CopyIcon,
 } as const;
@@ -83,7 +83,7 @@ export function RelationshipBadge({
         className
       )}
     >
-      <Icon className="size-icon-xs" weight="bold" />
+      <Icon className="size-icon-xs" />
       <span>
         {compact ? relatedIssueDisplayId : `${label} ${relatedIssueDisplayId}`}
       </span>

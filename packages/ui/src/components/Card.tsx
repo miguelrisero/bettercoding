@@ -8,7 +8,7 @@ const Card = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn('bg-card text-card-foreground', className)}
+    className={cn('bg-primary text-normal', className)}
     {...props}
   />
 ));
@@ -45,11 +45,7 @@ const CardDescription = React.forwardRef<
   HTMLDivElement,
   React.HTMLAttributes<HTMLDivElement>
 >(({ className, ...props }, ref) => (
-  <div
-    ref={ref}
-    className={cn('text-sm text-muted-foreground', className)}
-    {...props}
-  />
+  <div ref={ref} className={cn('text-sm text-low', className)} {...props} />
 ));
 CardDescription.displayName = 'CardDescription';
 

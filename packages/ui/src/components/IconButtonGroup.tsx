@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { cn } from '../lib/cn';
-import type { Icon } from '@phosphor-icons/react';
+import type { LucideIcon } from 'lucide-react';
 import { Tooltip } from './Tooltip';
 
 interface ButtonGroupProps {
@@ -29,7 +29,7 @@ export function ButtonGroup({ children, className }: ButtonGroupProps) {
 export const IconButtonGroup = ButtonGroup;
 
 interface IconButtonGroupItemProps {
-  icon: Icon;
+  icon: LucideIcon;
   iconClassName?: string;
   onClick?: () => void;
   disabled?: boolean;
@@ -63,10 +63,7 @@ export function IconButtonGroupItem({
       disabled={disabled}
       aria-label={ariaLabel}
     >
-      <IconComponent
-        className={cn('size-icon-sm', iconClassName)}
-        weight="bold"
-      />
+      <IconComponent className={cn('size-icon-sm', iconClassName)} />
     </button>
   );
 
@@ -74,7 +71,7 @@ export function IconButtonGroupItem({
 }
 
 interface ButtonGroupItemProps {
-  icon?: Icon;
+  icon?: LucideIcon;
   iconClassName?: string;
   onClick?: () => void;
   disabled?: boolean;
@@ -124,7 +121,6 @@ export function ButtonGroupItem({
       {IconComponent && (
         <IconComponent
           className={cn('size-icon-sm', children && 'mr-half', iconClassName)}
-          weight="bold"
         />
       )}
       {children}

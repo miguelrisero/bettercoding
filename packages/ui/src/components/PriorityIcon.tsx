@@ -1,10 +1,10 @@
 import { cn } from '../lib/cn';
 import {
-  ArrowFatLineUpIcon,
+  ArrowBigUpDashIcon,
   ArrowUpIcon,
   ArrowDownIcon,
   MinusIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 
 export type PriorityLevel = 'urgent' | 'high' | 'medium' | 'low';
 
@@ -17,7 +17,7 @@ const priorityConfig: Record<
   PriorityLevel,
   { icon: typeof ArrowUpIcon; colorClass: string }
 > = {
-  urgent: { icon: ArrowFatLineUpIcon, colorClass: 'text-error' },
+  urgent: { icon: ArrowBigUpDashIcon, colorClass: 'text-error' },
   high: { icon: ArrowUpIcon, colorClass: 'text-brand' },
   medium: { icon: MinusIcon, colorClass: 'text-low' },
   low: { icon: ArrowDownIcon, colorClass: 'text-success' },
@@ -27,9 +27,6 @@ export const PriorityIcon = ({ priority, className }: PriorityIconProps) => {
   if (!priority) return null;
   const { icon: IconComponent, colorClass } = priorityConfig[priority];
   return (
-    <IconComponent
-      className={cn('size-icon-xs', colorClass, className)}
-      weight="bold"
-    />
+    <IconComponent className={cn('size-icon-xs', colorClass, className)} />
   );
 };

@@ -1,18 +1,18 @@
 import type { ButtonHTMLAttributes, ReactNode } from 'react';
-import type { Icon } from '@phosphor-icons/react';
 import {
-  Layout as LayoutIcon,
-  ChatsTeardrop as ChatsTeardropIcon,
-  GitDiff as GitDiffIcon,
-  Terminal as TerminalIcon,
-  Desktop as DesktopIcon,
-  GitFork as GitForkIcon,
-  FolderSimple as FolderIcon,
-  List as ListIcon,
-  Gear as GearIcon,
-  CaretLeft as CaretLeftIcon,
-  ArrowClockwise as ArrowClockwiseIcon,
-} from '@phosphor-icons/react';
+  LayoutPanelLeftIcon,
+  MessagesSquareIcon,
+  GitCompareIcon,
+  TerminalIcon,
+  MonitorIcon,
+  GitForkIcon,
+  FolderIcon,
+  MenuIcon,
+  SettingsIcon,
+  ChevronLeftIcon,
+  RotateCwIcon,
+  type LucideIcon,
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Tooltip } from './Tooltip';
 import {
@@ -26,7 +26,7 @@ import {
 export interface NavbarActionItem {
   type?: 'action';
   id: string;
-  icon: Icon;
+  icon: LucideIcon;
   isActive?: boolean;
   tooltip?: string;
   shortcut?: string;
@@ -50,7 +50,7 @@ function isDivider(item: NavbarSectionItem): item is NavbarDividerItem {
 // NavbarIconButton - inlined from primitives
 interface NavbarIconButtonProps
   extends ButtonHTMLAttributes<HTMLButtonElement> {
-  icon: Icon;
+  icon: LucideIcon;
   isActive?: boolean;
   tooltip?: string;
   shortcut?: string;
@@ -70,15 +70,12 @@ function NavbarIconButton({
       className={cn(
         'flex items-center justify-center rounded-sm',
         'text-low hover:text-normal',
-        isActive && 'text-normal',
+        isActive && 'bg-panel text-high',
         className
       )}
       {...props}
     >
-      <IconComponent
-        className="size-icon-base"
-        weight={isActive ? 'fill' : 'regular'}
-      />
+      <IconComponent className="size-icon-base" />
     </button>
   );
 
@@ -104,15 +101,19 @@ export type MobileTabId =
   | 'files'
   | 'inputs';
 
-export const MOBILE_TABS: { id: MobileTabId; icon: Icon; label: string }[] = [
-  { id: 'workspaces', icon: LayoutIcon, label: 'Wksps' },
-  { id: 'chat', icon: ChatsTeardropIcon, label: 'Chat' },
-  { id: 'changes', icon: GitDiffIcon, label: 'Diff' },
+export const MOBILE_TABS: {
+  id: MobileTabId;
+  icon: LucideIcon;
+  label: string;
+}[] = [
+  { id: 'workspaces', icon: LayoutPanelLeftIcon, label: 'Wksps' },
+  { id: 'chat', icon: MessagesSquareIcon, label: 'Chat' },
+  { id: 'changes', icon: GitCompareIcon, label: 'Diff' },
   { id: 'logs', icon: TerminalIcon, label: 'Logs' },
-  { id: 'preview', icon: DesktopIcon, label: 'Preview' },
+  { id: 'preview', icon: MonitorIcon, label: 'Preview' },
   { id: 'git', icon: GitForkIcon, label: 'Git' },
   { id: 'files', icon: FolderIcon, label: 'Files' },
-  { id: 'inputs', icon: ChatsTeardropIcon, label: 'Inputs' },
+  { id: 'inputs', icon: MessagesSquareIcon, label: 'Inputs' },
 ];
 
 export interface NavbarBreadcrumbItem {
@@ -187,7 +188,7 @@ export interface NavbarProps {
   onReload?: () => void;
   mobileActiveTab?: MobileTabId;
   onMobileTabChange?: (tab: MobileTabId) => void;
-  mobileTabs?: { id: MobileTabId; icon: Icon; label: string }[];
+  mobileTabs?: { id: MobileTabId; icon: LucideIcon; label: string }[];
   showMobileTabs?: boolean;
   mobileShowBack?: boolean;
 }
@@ -261,7 +262,7 @@ export function Navbar({
                 onClick={onNavigateBack}
                 aria-label="Back"
               >
-                <CaretLeftIcon className="size-icon-sm" />
+                <ChevronLeftIcon className="size-icon-sm" />
               </button>
             )}
             {leftSlot}
@@ -287,7 +288,7 @@ export function Navbar({
                 onClick={onReload}
                 aria-label="Reload"
               >
-                <ArrowClockwiseIcon className="size-icon-sm" />
+                <RotateCwIcon className="size-icon-sm" />
               </button>
             )}
             {onOpenSettings && (
@@ -297,7 +298,7 @@ export function Navbar({
                 onClick={onOpenSettings}
                 aria-label="Settings"
               >
-                <GearIcon className="size-icon-sm" />
+                <SettingsIcon className="size-icon-sm" />
               </button>
             )}
             {onOpenCommandBar && (
@@ -307,7 +308,7 @@ export function Navbar({
                 onClick={onOpenCommandBar}
                 aria-label="Command bar"
               >
-                <ListIcon className="size-icon-sm" />
+                <MenuIcon className="size-icon-sm" />
               </button>
             )}
             {mobileUserSlot && (
@@ -346,10 +347,7 @@ export function Navbar({
                   )}
                   onClick={() => onMobileTabChange?.(tab.id)}
                 >
-                  <TabIcon
-                    className="size-icon-base shrink-0"
-                    weight={isActive ? 'fill' : 'regular'}
-                  />
+                  <TabIcon className="size-icon-base shrink-0" />
                   <span className="max-w-full truncate">{tab.label}</span>
                 </button>
               );

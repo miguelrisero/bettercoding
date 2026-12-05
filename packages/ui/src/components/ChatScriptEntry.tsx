@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { TerminalIcon, WrenchIcon } from '@phosphor-icons/react';
+import { TerminalIcon, WrenchIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { ToolStatusDot, type ToolStatusLike } from './ToolStatusDot';
 

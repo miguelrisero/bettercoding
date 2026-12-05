@@ -10,11 +10,11 @@ import {
 } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  SpinnerIcon,
-  TerminalWindowIcon,
-  WarningIcon,
+  LoaderCircleIcon,
+  SquareTerminalIcon,
+  TriangleAlertIcon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -1025,7 +1025,7 @@ export const ConversationList = forwardRef<
                 aria-live="polite"
                 className="pointer-events-auto flex min-h-10 items-center gap-base rounded-sm border border-warning/50 bg-panel/95 pl-base text-sm text-normal shadow-sm backdrop-blur-sm"
               >
-                <WarningIcon
+                <TriangleAlertIcon
                   className="size-icon-base shrink-0 text-warning"
                   aria-hidden="true"
                 />
@@ -1038,11 +1038,7 @@ export const ConversationList = forwardRef<
                   aria-label={t('conversation.foreignWriter.dismiss')}
                   className="flex size-10 shrink-0 items-center justify-center rounded-sm text-low transition-colors hover:bg-secondary hover:text-normal focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand"
                 >
-                  <XIcon
-                    className="size-icon-sm"
-                    weight="bold"
-                    aria-hidden="true"
-                  />
+                  <XIcon className="size-icon-sm" aria-hidden="true" />
                 </button>
               </div>
             )}
@@ -1080,7 +1076,7 @@ export const ConversationList = forwardRef<
         )}
         {showLoader && (
           <div className="absolute inset-0 flex items-center justify-center z-10">
-            <SpinnerIcon className="size-6 animate-spin text-low" />
+            <LoaderCircleIcon className="size-6 animate-spin text-low" />
           </div>
         )}
         <div
@@ -1135,7 +1131,7 @@ export const ConversationList = forwardRef<
                 // surfaces that can actually open the terminal (see
                 // cliAvailable).
                 <ChatEmptyState
-                  icon={<TerminalWindowIcon className="size-6" />}
+                  icon={<SquareTerminalIcon className="size-6" />}
                   title={t('conversation.cliEmptyTitle', {
                     defaultValue: 'This workspace usually runs in the terminal',
                   })}

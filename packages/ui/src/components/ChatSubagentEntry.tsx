@@ -2,12 +2,12 @@ import type { KeyboardEvent, ReactNode } from 'react';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  CaretDownIcon,
+  ChevronDownIcon,
   CpuIcon,
-  CheckCircleIcon,
-  XCircleIcon,
-  CircleNotchIcon,
-} from '@phosphor-icons/react';
+  CircleCheckIcon,
+  CircleXIcon,
+  LoaderCircleIcon,
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 import type { ToolStatusLike } from './ToolStatusDot';
 
@@ -65,16 +65,14 @@ export function ChatSubagentEntry({
       statusType === 'created' || statusType === 'pending_approval';
 
     if (isSuccess) {
-      return (
-        <CheckCircleIcon className="size-icon-xs text-success" weight="fill" />
-      );
+      return <CircleCheckIcon className="size-icon-xs text-success" />;
     }
     if (isError) {
-      return <XCircleIcon className="size-icon-xs text-error" weight="fill" />;
+      return <CircleXIcon className="size-icon-xs text-error" />;
     }
     if (isPending) {
       return (
-        <CircleNotchIcon className="size-icon-xs text-low animate-spin motion-reduce:animate-none" />
+        <LoaderCircleIcon className="size-icon-xs text-low animate-spin motion-reduce:animate-none" />
       );
     }
     return null;
@@ -160,7 +158,7 @@ export function ChatSubagentEntry({
           </span>
         </div>
         {isInteractive && (
-          <CaretDownIcon
+          <ChevronDownIcon
             className={cn(
               'size-icon-xs shrink-0 text-low transition-transform',
               !expanded && '-rotate-90'

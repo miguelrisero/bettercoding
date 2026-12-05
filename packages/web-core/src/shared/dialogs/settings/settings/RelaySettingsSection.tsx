@@ -9,13 +9,13 @@ import { useTranslation } from 'react-i18next';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { cloneDeep, isEqual, merge } from 'lodash';
 import {
-  BroadcastIcon,
+  RadioIcon,
   CheckIcon,
   CopyIcon,
-  DesktopIcon,
-  SignInIcon,
-  SpinnerIcon,
-} from '@phosphor-icons/react';
+  MonitorIcon,
+  LogInIcon,
+  LoaderCircleIcon,
+} from 'lucide-react';
 import { OAuthDialog } from '@/shared/dialogs/global/OAuthDialog';
 import { useAppRuntime } from '@/shared/hooks/useAppRuntime';
 import { useUserSystem } from '@/shared/hooks/useUserSystem';
@@ -77,7 +77,7 @@ function RelayRoleChooser({
       <RelayRoleChoice
         role="host"
         selected={selectedRole === 'host'}
-        icon={<BroadcastIcon className="size-icon-sm" weight="bold" />}
+        icon={<RadioIcon className="size-icon-sm" />}
         label={t('settings.relay.host.label', 'Host')}
         description={t(
           'settings.relay.host.description',
@@ -88,7 +88,7 @@ function RelayRoleChooser({
       <RelayRoleChoice
         role="client"
         selected={selectedRole === 'client'}
-        icon={<DesktopIcon className="size-icon-sm" weight="bold" />}
+        icon={<MonitorIcon className="size-icon-sm" />}
         label={t('settings.relay.client.label', 'Client')}
         description={t(
           'settings.relay.client.panelDescription',
@@ -179,7 +179,7 @@ function SignInPrompt() {
         value={t('settings.remoteProjects.loginRequired.action', 'Sign in')}
         onClick={() => void OAuthDialog.show({})}
       >
-        <SignInIcon className="size-icon-xs mr-1" weight="bold" />
+        <LogInIcon className="size-icon-xs mr-1" />
       </PrimaryButton>
     </div>
   );
@@ -311,10 +311,7 @@ function LocalRelaySettingsSectionContent({
   if (loading) {
     return (
       <div className="flex items-center justify-center py-8 gap-2">
-        <SpinnerIcon
-          className="size-icon-lg animate-spin text-brand"
-          weight="bold"
-        />
+        <LoaderCircleIcon className="size-icon-lg animate-spin text-brand" />
         <span className="text-normal">{t('settings.general.loading')}</span>
       </div>
     );
@@ -442,12 +439,9 @@ function LocalRelaySettingsSectionContent({
                           )}
                         >
                           {enrollmentCodeCopied ? (
-                            <CheckIcon
-                              className="size-icon-sm text-success"
-                              weight="bold"
-                            />
+                            <CheckIcon className="size-icon-sm text-success" />
                           ) : (
-                            <CopyIcon className="size-icon-sm" weight="bold" />
+                            <CopyIcon className="size-icon-sm" />
                           )}
                         </button>
                       </div>
@@ -469,10 +463,7 @@ function LocalRelaySettingsSectionContent({
                         )}
                       </h4>
                       <div className="flex items-center gap-2 text-xs text-low">
-                        <SpinnerIcon
-                          className="size-icon-xs animate-spin"
-                          weight="bold"
-                        />
+                        <LoaderCircleIcon className="size-icon-xs animate-spin" />
                         <span>
                           {t(
                             'settings.relay.host.pairedClients.checking',
@@ -484,10 +475,7 @@ function LocalRelaySettingsSectionContent({
 
                     {pairedClientsLoading && (
                       <div className="flex items-center gap-2 text-sm text-low">
-                        <SpinnerIcon
-                          className="size-icon-sm animate-spin"
-                          weight="bold"
-                        />
+                        <LoaderCircleIcon className="size-icon-sm animate-spin" />
                         <span>
                           {t(
                             'settings.relay.host.pairedClients.loading',
@@ -576,7 +564,7 @@ function LocalRelaySettingsSectionContent({
                     )}
                     onClick={() => void OAuthDialog.show({})}
                   >
-                    <SignInIcon className="size-icon-xs mr-1" weight="bold" />
+                    <LogInIcon className="size-icon-xs mr-1" />
                   </PrimaryButton>
                 </div>
               )}

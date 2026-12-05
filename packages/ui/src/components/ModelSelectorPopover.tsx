@@ -1,6 +1,6 @@
 import type { ReactElement, Ref } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CaretDownIcon } from '@phosphor-icons/react';
+import { ChevronDownIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import {
   DropdownMenu,
@@ -211,12 +211,11 @@ function ProviderAccordion({
                   <span className="flex-1 text-left truncate">
                     {provider.name}
                   </span>
-                  <CaretDownIcon
+                  <ChevronDownIcon
                     className={cn(
                       'size-icon-2xs text-low transition-transform',
                       'group-data-[state=open]:rotate-180'
                     )}
-                    weight="bold"
                   />
                 </AccordionTrigger>
                 <AccordionContent>
@@ -386,8 +385,8 @@ export function ModelSelectorPopover({
       >
         <div className="flex flex-1 flex-col min-h-0 overflow-hidden">
           {error && (
-            <div className="px-base py-half bg-red-500/10 border-b border-red-500/20">
-              <span className="text-sm text-red-600">{error}</span>
+            <div className="px-base py-half bg-error/10 border-b border-error/20">
+              <span className="text-sm text-error">{error}</span>
             </div>
           )}
           <DropdownMenuLabel>{t('modelSelector.model')}</DropdownMenuLabel>
