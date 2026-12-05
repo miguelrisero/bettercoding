@@ -185,7 +185,7 @@
   "signIn": "로그인",
   "signOut": "로그아웃",
   "oauth": {
-    "title": "BetterCoding 로그인",
+    "title": "Patricia Coding 로그인",
     "description": "로그인하여 조직에 참여하고 팀과 작업을 공유하세요",
     "continueWithGitHub": "GitHub로 계속",
     "continueWithGoogle": "Google로 계속",
@@ -339,7 +339,7 @@
   "workspacesGuide": {
     "welcome": {
       "title": "환영합니다",
-      "content": "BetterCoding의 새롭게 디자인된 UI인 Workspaces에 오신 것을 환영합니다. 초기 피드백을 위해 일부 사용자에게 먼저 공개하고 있습니다. 네비게이션 바의 피드백 아이콘을 통해 언제든지 의견을 공유해 주세요."
+      "content": "Patricia Coding의 새롭게 디자인된 UI인 Workspaces에 오신 것을 환영합니다. 초기 피드백을 위해 일부 사용자에게 먼저 공개하고 있습니다. 네비게이션 바의 피드백 아이콘을 통해 언제든지 의견을 공유해 주세요."
     },
     "commandBar": {
       "title": "명령 바",
