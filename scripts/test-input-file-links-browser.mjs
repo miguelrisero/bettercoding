@@ -108,6 +108,10 @@ const server = createServer((request, response) => {
             type: 'bc.input.open', protocol, bridge_id, input_id, version,
             url: ${JSON.stringify('https://unused.invalid' + previewPath + '.forged')},
           }, '*'), { once: true });
+          addEventListener('fixture-propose', event => parent.postMessage({
+            type: 'bc.input.propose', protocol, bridge_id, input_id, version,
+            answer: event.detail,
+          }, '*'));
         });
         </script>`);
     }
@@ -255,9 +259,18 @@ async function verifyAnswerDock(browser, choiceCount) {
   });
   context.setDefaultTimeout(10000);
   try {
+    const recommended =
+      'Choice 1: a long label that can extend past the picker at narrow widths';
     const choices = Array.from({ length: choiceCount }, (_, index) => ({
       id: `choice-${index + 1}`,
-      label: `Choice ${index + 1}${index === 0 ? ' (recommended)' : ''}`,
+      label:
+        index === 0 ? `${recommended} (recommended)` : `Choice ${index + 1}`,
+    }));
+    const answers = Array.from({ length: 30 }, (_, index) => ({
+      id: `answer-${index + 1}`,
+      version: 1,
+      created_at: timestamp,
+      payload: { answer: { text: `Recorded answer ${index + 1}` } },
     }));
     await context.route(`${origin}${detailPath}`, (route) =>
       route.fulfill({
@@ -265,6 +278,7 @@ async function verifyAnswerDock(browser, choiceCount) {
           success: true,
           data: {
             ...detail,
+            answers,
             version: {
               ...detail.version,
               contract: {
@@ -294,25 +308,26 @@ async function verifyAnswerDock(browser, choiceCount) {
     const picker = page.getByLabel('Your choice', { exact: true });
     const reply = page.getByRole('textbox', { name: 'Reply' });
     const submit = page.getByRole('button', { name: 'Submit and keep' });
+    const snooze = dock.getByRole('button', { name: 'Snooze' });
+    const history = dock.getByRole('button', { name: 'Answer history' });
     const controls = [
       picker,
       reply,
-      page.getByRole('button', { name: 'Submit and close' }),
+      dock.getByRole('button', { name: 'Submit and close' }),
       submit,
+      snooze,
+      history,
+      dock.getByRole('button', { name: 'Input actions' }),
     ];
     await report.locator('main[data-ready="true"]').waitFor();
     await picker.waitFor();
     assert.equal(await picker.evaluate((element) => element.tagName), 'SELECT');
     assert.equal(await picker.locator('option').count(), choiceCount + 1);
-    assert.match(
-      await picker.locator('option').nth(1).textContent(),
-      /recommended/i
-    );
 
-    const assertFits = async () => {
+    const assertFits = async (visibleControls = controls) => {
       const bounds = await dialog.boundingBox();
       const boxes = await Promise.all(
-        controls.map((control) => control.boundingBox())
+        visibleControls.map((control) => control.boundingBox())
       );
       for (const [index, box] of boxes.entries()) {
         assert.ok(box && box.width > 0 && box.height > 0);
@@ -323,7 +338,7 @@ async function verifyAnswerDock(browser, choiceCount) {
           box.y >= bounds.y && box.y + box.height <= bounds.y + bounds.height
         );
         assert.ok(
-          await controls[index].evaluate((element) => {
+          await visibleControls[index].evaluate((element) => {
             for (
               let parent = element.parentElement;
               parent;
@@ -345,6 +360,7 @@ async function verifyAnswerDock(browser, choiceCount) {
     for (const [width, height] of [
       [1440, 900],
       [1280, 720],
+      [390, 665],
     ]) {
       await page.setViewportSize({ width, height });
       const frameBox = await viewer.owner().boundingBox();
@@ -368,8 +384,71 @@ async function verifyAnswerDock(browser, choiceCount) {
       assert.deepEqual(await assertFits(), before);
     }
 
-    await page.setViewportSize({ width: 390, height: 665 });
-    await page.getByRole('button', { name: 'Snooze' }).click();
+    const proposed = {
+      choice_id: choices.at(-1).id,
+      text: 'First line of the proposal.\nSecond line.\nThird line.\nLast line.',
+    };
+    const propose = () =>
+      end.evaluate((_, answer) => {
+        window.dispatchEvent(
+          new CustomEvent('fixture-propose', { detail: answer })
+        );
+      }, proposed);
+    const review = dock.getByRole('button', {
+      name: /proposed.*page|review proposed answer/i,
+    });
+    await propose();
+    await review.waitFor();
+    assert.equal(
+      await reply.inputValue(),
+      '',
+      'A proposal leaves an empty draft unchanged'
+    );
+    assert.equal(await picker.inputValue(), '');
+
+    await reply.fill('My own draft');
+    await assertFits([...controls, review]);
+    await review.click();
+    const proposalPanel = page.getByRole('dialog', {
+      name: /proposed.*page|review proposed answer/i,
+    });
+    await proposalPanel.waitFor();
+    assert.ok((await proposalPanel.textContent()).includes(proposed.text));
+    assert.equal(await reply.inputValue(), 'My own draft');
+    await proposalPanel
+      .getByRole('button', { name: 'Use proposed answer' })
+      .click();
+    await proposalPanel.waitFor({ state: 'hidden' });
+    await review.and(page.locator(':focus')).waitFor();
+    assert.equal(await reply.inputValue(), proposed.text);
+    await submit.click();
+    await page.getByText('Answer saved', { exact: true }).waitFor();
+    assert.deepEqual(submission.answer, proposed);
+
+    assert.equal(
+      await picker.locator('option').nth(1).textContent(),
+      `Recommended: ${recommended}`
+    );
+
+    assert.ok((await picker.boundingBox()).height >= 44);
+    await history.click();
+    const historyPanel = page.getByRole('dialog', { name: 'Answer history' });
+    const lastAnswer = historyPanel.getByText(
+      answers.at(-1).payload.answer.text
+    );
+    await lastAnswer.scrollIntoViewIfNeeded();
+    const historyBox = await historyPanel.boundingBox();
+    const lastAnswerBox = await lastAnswer.boundingBox();
+    assert.ok(lastAnswerBox.y >= historyBox.y);
+    assert.ok(
+      lastAnswerBox.y + lastAnswerBox.height <= historyBox.y + historyBox.height
+    );
+    assert.ok(await historyPanel.evaluate((element) => element.scrollTop > 0));
+    await page.keyboard.press('Escape');
+    await historyPanel.waitFor({ state: 'hidden' });
+    await history.and(page.locator(':focus')).waitFor();
+
+    await snooze.click();
     const schedule = page.getByLabel('Show at (UTC)');
     for (const field of [
       picker,
@@ -383,8 +462,42 @@ async function verifyAnswerDock(browser, choiceCount) {
         )
       );
     }
-    await page.keyboard.press('Escape');
+    await snooze.click();
+    await schedule.waitFor({ state: 'hidden' });
     await page.setViewportSize({ width: 390, height: 250 });
+    await page.waitForFunction(() => {
+      const viewer = document.querySelector('[role="dialog"]');
+      return viewer?.getBoundingClientRect().height === 250;
+    });
+    await propose();
+    await review.waitFor();
+    for (const control of [
+      page.getByRole('button', { name: 'Close', exact: true }),
+      page.getByLabel('Priority'),
+      page.getByRole('button', { name: 'Refresh Input' }),
+      review,
+      ...controls,
+    ]) {
+      const reach = await control.evaluate((element) => {
+        element.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const { left, top, right, bottom } = element.getBoundingClientRect();
+        const target = document.elementFromPoint(
+          (left + right) / 2,
+          (top + bottom) / 2
+        );
+        return {
+          top,
+          bottom,
+          height: innerHeight,
+          hit: element.contains(target),
+          target: target?.tagName,
+        };
+      });
+      assert.ok(
+        reach.top >= 0 && reach.bottom <= reach.height && reach.hit,
+        `${control} is reachable by scrolling at 250 px: ${JSON.stringify(reach)}`
+      );
+    }
     await picker.selectOption(choices.at(-1).id);
     await picker.selectOption('');
     assert.equal(await picker.inputValue(), '');

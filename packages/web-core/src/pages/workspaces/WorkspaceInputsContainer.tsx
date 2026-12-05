@@ -25,6 +25,7 @@ import {
 } from '@bettercoding/ui/components/Dropdown';
 import {
   Popover,
+  PopoverClose,
   PopoverContent,
   PopoverTrigger,
 } from '@bettercoding/ui/components/Popover';
@@ -68,6 +69,7 @@ import {
   inputSwipeStep,
   nextOpenInput,
   readInputDraft,
+  splitRecommended,
   type PriorInputDraft,
 } from './inputFlow';
 
@@ -777,15 +779,17 @@ function InputViewer({
 
 function InputAnswerDetails({
   label,
+  triggerClassName = quietButton,
   children,
 }: {
   label: string;
+  triggerClassName?: string;
   children: ReactNode;
 }) {
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <button type="button" className={quietButton}>
+        <button type="button" className={triggerClassName}>
           {label}
         </button>
       </PopoverTrigger>
@@ -1046,14 +1050,7 @@ function InputBody({
         bridge.current,
         detail.version.contract
       );
-      if (answer && !actionPending.current) {
-        const current = drafts.get(key);
-        if (!current?.choice_id && !current?.text) {
-          setDraft(answer);
-          answerRequest.current = null;
-        }
-        setProposal(answer);
-      }
+      if (answer && !actionPending.current) setProposal(answer);
     };
     window.addEventListener('message', listener);
     return () => {
@@ -1063,8 +1060,6 @@ function InputBody({
   }, [
     actionPending,
     detail.version.contract,
-    drafts,
-    key,
     lastParentInteraction,
     workspaceId,
     host,
@@ -1315,23 +1310,33 @@ function InputBody({
             </InputAnswerDetails>
           )}
           {isOpen && proposal && (
-            <InputAnswerDetails label="Proposed by the page">
-              <p className="font-medium text-high">Review before you submit.</p>
-              <p className="whitespace-pre-wrap break-words">
-                {choices.find((c) => c.id === proposal.choice_id)?.label ?? ''}
+            <InputAnswerDetails
+              label="Review proposed answer"
+              triggerClassName={`min-h-9 rounded-lg border bg-attention px-base text-sm font-medium text-on-attention touch-target ${focusRing}`}
+            >
+              <p className="font-medium text-high">Proposed by the page.</p>
+              <p tabIndex={0} className="whitespace-pre-wrap break-words">
+                {choices.find((c) => c.id === proposal.choice_id)?.label}
                 {proposal.text ? `\n${proposal.text}` : ''}
               </p>
               {proposal !== draft && (
-                <button
-                  className={quietButton}
-                  disabled={busy}
-                  onClick={() => {
-                    setDraft(proposal);
-                    answerRequest.current = null;
-                  }}
-                >
-                  Use proposed answer
-                </button>
+                <>
+                  {(draft.choice_id || draft.text) && (
+                    <p className="text-sm text-low">
+                      This action replaces your draft.
+                    </p>
+                  )}
+                  <PopoverClose
+                    className={quietButton}
+                    disabled={busy}
+                    onClick={() => {
+                      setDraft(proposal);
+                      answerRequest.current = null;
+                    }}
+                  >
+                    Use proposed answer
+                  </PopoverClose>
+                </>
               )}
             </InputAnswerDetails>
           )}
@@ -1443,22 +1448,26 @@ function InputBody({
                   className={cn(
                     selectControl,
                     editableText,
-                    'block w-full truncate bg-secondary text-high'
+                    'block min-h-[44px] w-full truncate bg-secondary text-high'
                   )}
                   value={draft.choice_id ?? ''}
                   disabled={busy}
                   onChange={(e) => {
                     setDraft({ ...draft, choice_id: e.target.value || null });
-                    setProposal(null);
                     answerRequest.current = null;
                   }}
                 >
                   <option value="">No choice</option>
-                  {choices.map((choice) => (
-                    <option key={choice.id} value={choice.id}>
-                      {choice.label}
-                    </option>
-                  ))}
+                  {choices.map((choice) => {
+                    const { label, recommended } = splitRecommended(
+                      choice.label
+                    );
+                    return (
+                      <option key={choice.id} value={choice.id}>
+                        {recommended ? `Recommended: ${label}` : label}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             )}
@@ -1471,7 +1480,6 @@ function InputBody({
                 value={draft.text ?? ''}
                 onChange={(e) => {
                   setDraft({ ...draft, text: e.target.value });
-                  setProposal(null);
                   answerRequest.current = null;
                 }}
                 onKeyDown={(e) => {
