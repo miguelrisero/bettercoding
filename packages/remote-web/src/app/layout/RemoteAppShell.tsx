@@ -15,7 +15,6 @@ import { useUserOrganizations } from "@/shared/hooks/useUserOrganizations";
 import { useAuth } from "@/shared/hooks/auth/useAuth";
 import { useOrganizationStore } from "@/shared/stores/useOrganizationStore";
 import { AppBarNotificationBellContainer } from "@/pages/workspaces/AppBarNotificationBellContainer";
-import { PANEL_GUTTER } from "@/pages/workspaces/workspaceSidebarWidths";
 import { SettingsDialog } from "@/shared/dialogs/settings/SettingsDialog";
 import { CommandBarDialog } from "@/shared/dialogs/command-bar/CommandBarDialog";
 import { useCommandBarShortcut } from "@/shared/hooks/useCommandBarShortcut";
@@ -345,16 +344,8 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
           )}
           {!isMobile && isWorkspaceContextRoute && <RemoteDesktopNavbar />}
           {/* Workspace and notification pages draw their own page panel;
-              other pages keep a plain surface. Notifications has no navbar
-              above it, so it gets the top gutter here. */}
-          <div
-            className={cn("min-h-0 flex-1", !isPanelRoute && "bg-primary")}
-            style={
-              !isMobile && isPanelRoute && !isWorkspaceContextRoute
-                ? { paddingTop: PANEL_GUTTER }
-                : undefined
-            }
-          >
+              other pages keep a plain surface. */}
+          <div className={cn("min-h-0 flex-1", !isPanelRoute && "bg-primary")}>
             {children}
           </div>
         </div>

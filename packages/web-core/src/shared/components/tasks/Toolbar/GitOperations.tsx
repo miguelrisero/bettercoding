@@ -483,7 +483,7 @@ function GitOperations({
               }
               variant="outline"
               size="xs"
-              className="border-success text-success hover:bg-success gap-1 shrink-0"
+              className="border-success text-success hover:bg-success/10 gap-1 shrink-0"
               aria-label={mergeButtonLabel}
             >
               <GitBranchIcon className="h-3.5 w-3.5" />
@@ -506,7 +506,7 @@ function GitOperations({
               }
               variant="outline"
               size="xs"
-              className="border-info text-info hover:bg-info gap-1 shrink-0"
+              className="border-info text-info hover:bg-info/10 gap-1 shrink-0"
               aria-label={prButtonLabel}
             >
               <GitPullRequest className="h-3.5 w-3.5" />
@@ -518,7 +518,7 @@ function GitOperations({
               disabled={rebasing || isAttemptRunning || hasConflictsCalculated}
               variant="outline"
               size="xs"
-              className="border-warning text-warning hover:bg-warning gap-1 shrink-0"
+              className="border-warning text-warning hover:bg-warning/10 gap-1 shrink-0"
               aria-label={rebaseButtonLabel}
             >
               <RefreshCw

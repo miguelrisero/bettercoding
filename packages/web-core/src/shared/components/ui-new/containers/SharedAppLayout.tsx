@@ -95,6 +95,7 @@ export function SharedAppLayout() {
                     onHoverStart={sidebarPreview.handleHandleHoverStart}
                     onHoverEnd={sidebarPreview.handleHandleHoverEnd}
                     ariaLabel="Workspaces"
+                    className="surface-ink"
                   />
                 </div>
               )}
