@@ -298,7 +298,9 @@ export function XTermInstance({
       terminal.loadAddon(fitAddon);
       terminal.loadAddon(webLinksAddon);
       terminal.open(container);
-      registerTerminalFileLinks(terminal, () => fileLinkScopes.get(terminal));
+      const fileLinks = registerTerminalFileLinks(terminal, () =>
+        fileLinkScopes.get(terminal)
+      );
 
       // OSC 52 → system clipboard. This is how tmux-side selections (CLI
       // mode: drag in the pane, tmux copies on release with
@@ -408,8 +410,10 @@ export function XTermInstance({
       // lifetime rules. Attached once per created terminal; NOT removed in
       // the mount cleanup below — the listeners live and die with the
       // element on terminal.dispose(), like the handlers above.
-      installTerminalTouchLayers(terminal, (data) =>
-        getTerminalConnection(tabId)?.send(data)
+      installTerminalTouchLayers(
+        terminal,
+        (data) => getTerminalConnection(tabId)?.send(data),
+        fileLinks
       );
     }
 

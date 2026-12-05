@@ -16,7 +16,12 @@ const root = '/workspaces/selected';
 const relativePlan = 'repo/.scratch/plan.md';
 const absolutePlan = '/workspaces/selected/repo/.scratch/nested/long-plan.md';
 
-async function display(text: string, cols = 80, element?: EventTarget) {
+async function display(
+  text: string,
+  cols = 80,
+  element?: EventTarget,
+  getCoords?: (event: MouseEvent) => [number, number]
+) {
   const terminal = new Terminal({ cols, rows: 8 });
   if (element) {
     vi.spyOn(terminal, 'element', 'get').mockReturnValue(
@@ -34,7 +39,11 @@ async function display(text: string, cols = 80, element?: EventTarget) {
     openFile,
   };
   let scope = initialScope;
-  const provider = createTerminalFileLinkProvider(terminal, () => scope);
+  const provider = createTerminalFileLinkProvider(
+    terminal,
+    () => scope,
+    getCoords
+  );
   const links = (row = 1): ILink[] => {
     let result: ILink[] | undefined;
     provider.provideLinks(row, (found) => (result = found));
@@ -43,6 +52,7 @@ async function display(text: string, cols = 80, element?: EventTarget) {
   return {
     terminal,
     links,
+    isFileLinkPress: provider.isFileLinkPress,
     openFile,
     setScope: (patch: Partial<TerminalFileLinkScope>) =>
       (scope = { ...initialScope, ...patch }),
@@ -172,12 +182,78 @@ describe('terminal workspace file links', () => {
     }
   );
 
+  it('limits the focus exception to the current press inside the scoped link', async () => {
+    const element = new EventTarget();
+    const { terminal, links, setScope, isFileLinkPress } = await display(
+      `${absolutePlan} plain${'\r\noutput'.repeat(10)}`,
+      32,
+      element,
+      (event) => [Math.ceil(event.clientX / 10), 2]
+    );
+    expect(terminal.buffer.active.baseY).toBeGreaterThan(0);
+    // The unopened xterm has a buffer but no DOM viewport to scroll.
+    vi.spyOn(terminal.buffer.active, 'viewportY', 'get').mockReturnValue(0);
+
+    const [link] = links(2);
+    link.hover?.(click(), link.text);
+    let hit = false;
+    element.addEventListener('mousedown', (event) => {
+      // Node clears currentTarget between listeners on the same EventTarget.
+      const target = vi
+        .spyOn(event, 'currentTarget', 'get')
+        .mockReturnValue(element);
+      hit = isFileLinkPress();
+      target.mockRestore();
+    });
+    const pressAt = (clientX: number) => {
+      element.dispatchEvent(
+        Object.assign(new Event('mousedown'), {
+          button: 0,
+          clientX,
+          clientY: 15,
+        })
+      );
+      expect(isFileLinkPress()).toBe(false);
+      return hit;
+    };
+
+    expect(pressAt(215)).toBe(true); // Last cell of the wrapped link.
+    expect(pressAt(225)).toBe(false); // Same row, outside the link range.
+    setScope({ workspaceId: 'other' });
+    expect(pressAt(215)).toBe(false);
+  });
+
   it('opens the workspace-relative path after an empty 200 response', async () => {
     const { links, openFile } = await display(absolutePlan, 32);
     mockPreview(async () => new Response(null, { status: 200 }));
     const [link] = links(2);
     expect(link?.text).toBe(absolutePlan);
     await link.activate(click(), link.text);
+    expect(openFile).toHaveBeenCalledExactlyOnceWith(
+      'repo/.scratch/nested/long-plan.md'
+    );
+  });
+
+  it('opens the released path after scrollback shifts while HEAD is pending', async () => {
+    const { terminal, links, openFile } = await display(absolutePlan, 32);
+    terminal.options.scrollback = 4;
+    await new Promise<void>((done) =>
+      terminal.write('\r\noutput'.repeat(10), done)
+    );
+    const [link] = links(2);
+    expect(link?.text).toBe(absolutePlan);
+    let reply!: (response: Response) => void;
+    const head = mockPreview(
+      () => new Promise<Response>((resolve) => (reply = resolve))
+    );
+    const activation = link.activate(click(), link.text);
+    expect(head).toHaveBeenCalledTimes(1);
+    await new Promise<void>((done) => terminal.write('\r\nmore', done));
+    expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(
+      absolutePlan.slice(32)
+    );
+    reply(new Response(null, { status: 200 }));
+    await activation;
     expect(openFile).toHaveBeenCalledExactlyOnceWith(
       'repo/.scratch/nested/long-plan.md'
     );
