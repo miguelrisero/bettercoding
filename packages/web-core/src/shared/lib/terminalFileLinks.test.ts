@@ -234,6 +234,31 @@ describe('terminal workspace file links', () => {
     );
   });
 
+  it('opens the released path after scrollback shifts while HEAD is pending', async () => {
+    const { terminal, links, openFile } = await display(absolutePlan, 32);
+    terminal.options.scrollback = 4;
+    await new Promise<void>((done) =>
+      terminal.write('\r\noutput'.repeat(10), done)
+    );
+    const [link] = links(2);
+    expect(link?.text).toBe(absolutePlan);
+    let reply!: (response: Response) => void;
+    const head = mockPreview(
+      () => new Promise<Response>((resolve) => (reply = resolve))
+    );
+    const activation = link.activate(click(), link.text);
+    expect(head).toHaveBeenCalledTimes(1);
+    await new Promise<void>((done) => terminal.write('\r\nmore', done));
+    expect(terminal.buffer.active.getLine(0)?.translateToString(true)).toBe(
+      absolutePlan.slice(32)
+    );
+    reply(new Response(null, { status: 200 }));
+    await activation;
+    expect(openFile).toHaveBeenCalledExactlyOnceWith(
+      'repo/.scratch/nested/long-plan.md'
+    );
+  });
+
   it.each([{ workspaceId: 'other' }, { hostId: 'host-b' }])(
     'ignores a preview reply after the scope changes to %j',
     async (scope) => {

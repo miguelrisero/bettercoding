@@ -73,8 +73,8 @@ export function registerTerminalFileLinks(
   if (isTouchDevice() && coreMouseService) {
     const trigger = coreMouseService.triggerMouseEvent;
     coreMouseService.triggerMouseEvent = function (event) {
-      // xterm reports both buttons as user input. Keep the report and skip its scroll.
-      if (event.button !== 0 || !provider.isFileLinkMouseReport(event.action)) {
+      // Keep the report and skip its scroll during a file tap in scrollback.
+      if (!provider.isFileLinkMouseReport(event.button, event.action)) {
         return trigger.call(this, event);
       }
       const scroll = terminal.options.scrollOnUserInput;
@@ -172,11 +172,13 @@ export function createTerminalFileLinkProvider(
   getCoords?: (event: MouseEvent) => [number, number] | undefined
 ): ILinkProvider & {
   isFileLinkPress: () => boolean;
-  isFileLinkMouseReport: (action: number) => boolean;
+  isFileLinkMouseReport: (button: number, action: number) => boolean;
   isPlainRelease: (event: MouseEvent) => boolean;
 } {
   let hovered: { scope: TerminalFileLinkScope; link: FileLink } | undefined;
   let press: MouseEvent | undefined;
+  let touchEnd: TouchEvent | undefined;
+  let tapMotion: MouseEvent | undefined;
   let filePress: typeof hovered;
   let dragged = false;
   let release:
@@ -229,35 +231,71 @@ export function createTerminalFileLinkProvider(
       matchesBuffer(link, scope)
     );
   };
+  const scrollbackLinkHit = (event: MouseEvent) => {
+    const buffer = terminal.buffer.active;
+    return hovered &&
+      buffer.viewportY !== buffer.baseY &&
+      isLinkHit(hovered, event)
+      ? hovered
+      : undefined;
+  };
   const isFileLinkPress = () =>
     filePress !== undefined && press?.currentTarget === element;
   // Allow three CSS pixels of click jitter, even at a cell boundary.
-  const moved = (event: MouseEvent) =>
-    press &&
-    Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY) >
-      3;
+  type Point = Pick<MouseEvent, 'clientX' | 'clientY'>;
+  const moved = (from: Point, to: Point) =>
+    Math.hypot(to.clientX - from.clientX, to.clientY - from.clientY) > 3;
   const capture = { capture: true, passive: true };
   const element = terminal.element;
+  if (getCoords && element) {
+    const clearTouchEnd = () => (touchEnd = undefined);
+    element.addEventListener('touchstart', clearTouchEnd, capture);
+    element.addEventListener('touchcancel', clearTouchEnd, capture);
+    element.addEventListener(
+      'touchend',
+      (event) => {
+        touchEnd =
+          terminal.modes.mouseTrackingMode === 'any' &&
+          event.touches.length === 0 &&
+          event.changedTouches.length === 1
+            ? event
+            : undefined;
+      },
+      capture
+    );
+    element.addEventListener(
+      'pointermove',
+      (event) => {
+        // WebKit's compatibility mousemove has no preceding mouse pointermove.
+        if (event.pointerType !== 'touch') clearTouchEnd();
+      },
+      capture
+    );
+  }
   element?.addEventListener(
     'mousedown',
     (event) => {
+      touchEnd = undefined;
       if (event.button !== 0) return;
       press = event;
       dragged = false;
-      const buffer = terminal.buffer.active;
-      filePress =
-        hovered &&
-        buffer.viewportY !== buffer.baseY &&
-        isLinkHit(hovered, event)
-          ? hovered
-          : undefined;
+      filePress = scrollbackLinkHit(event);
     },
     capture
   );
   element?.addEventListener(
     'mousemove',
     (event) => {
-      if (event.buttons & 1 && moved(event)) dragged = true;
+      if (event.buttons & 1 && press && moved(press, event)) dragged = true;
+      tapMotion =
+        touchEnd &&
+        !touchEnd.defaultPrevented &&
+        event.isTrusted &&
+        !event.buttons &&
+        !moved(touchEnd.changedTouches[0], event)
+          ? event
+          : undefined;
+      touchEnd = undefined;
     },
     capture
   );
@@ -266,7 +304,7 @@ export function createTerminalFileLinkProvider(
     'mouseup',
     (event) => {
       if (event.button !== 0) return;
-      const isDrag = Boolean(dragged || moved(event));
+      const isDrag = dragged || Boolean(press && moved(press, event));
       release = {
         event,
         dragged: isDrag,
@@ -284,8 +322,14 @@ export function createTerminalFileLinkProvider(
   let latestRequest = 0;
   return {
     isFileLinkPress,
-    isFileLinkMouseReport: (action) => {
-      // xterm 5.5 CoreMouseAction: DOWN = 1, UP = 0.
+    isFileLinkMouseReport: (button, action) => {
+      // xterm 5.5: NONE = 3, MOVE = 32, DOWN = 1, UP = 0.
+      if (button === 3 && action === 32) {
+        return Boolean(
+          tapMotion?.currentTarget && scrollbackLinkHit(tapMotion)
+        );
+      }
+      if (button !== 0) return false;
       if (action === 1) return isFileLinkPress();
       return (
         action === 0 && Boolean(release?.fileHit && release.event.currentTarget)
@@ -330,8 +374,7 @@ export function createTerminalFileLinkProvider(
                 response.status === 200 &&
                 !response.redirected &&
                 request === latestRequest &&
-                scope === getScope() &&
-                matchesBuffer(link, scope)
+                scope === getScope()
               ) {
                 scope.openFile(path);
               }

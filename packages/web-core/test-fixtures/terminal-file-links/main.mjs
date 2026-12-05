@@ -35,9 +35,14 @@ const path = params.has('missing')
   ? '/workspace/repo/.scratch/wrapped-terminal-miss.md'
   : '/workspace/repo/.scratch/wrapped-terminal-plan.md';
 const mouseReports = [];
-terminal.onData((data) => mouseReports.push(data));
+const mouseReportViewports = [];
+terminal.onData((data) => {
+  mouseReports.push(data);
+  mouseReportViewports.push(terminal.buffer.active.viewportY);
+});
 window.terminalFixture = {
   mouseReports,
+  mouseReportViewports,
   redraw: (afterWrite) =>
     new Promise((done) => {
       terminal.write('\x1b[2;1H\x1b[2Kplain', () => {
@@ -55,7 +60,11 @@ window.terminalFixture = {
   scrollOnUserInput: () => terminal.options.scrollOnUserInput,
 };
 terminal.write(
-  (params.has('sgr') ? '\x1b[?1002h\x1b[?1006h' : '') +
+  (params.has('sgr-all')
+    ? '\x1b[?1003h\x1b[?1006h'
+    : params.has('sgr')
+      ? '\x1b[?1002h\x1b[?1006h'
+      : '') +
     (params.has('redraw')
       ? `earlier\r\n${path} plain\r\noutput\r\nprompt`
       : params.has('scrollback')

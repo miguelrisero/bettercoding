@@ -65,13 +65,15 @@ const profiles = [
     'Chromium phone',
     { viewport: { width: 390, height: 665 }, hasTouch: true, isMobile: true },
   ],
-  ...['scrollback', 'sgr', 'missing', 'redraw', 'edge'].map((scenario) => [
-    `iPhone 13 WebKit ${scenario}`,
-    scenario === 'edge'
-      ? { ...devices['iPhone 13'], deviceScaleFactor: 1 }
-      : devices['iPhone 13'],
-    scenario,
-  ]),
+  ...['scrollback', 'sgr', 'sgr-all', 'missing', 'redraw', 'edge'].map(
+    (scenario) => [
+      `iPhone 13 WebKit ${scenario}`,
+      scenario === 'edge'
+        ? { ...devices['iPhone 13'], deviceScaleFactor: 1 }
+        : devices['iPhone 13'],
+      scenario,
+    ]
+  ),
 ];
 for (const [mode, options, scenario] of profiles) {
   const scrollback = Boolean(scenario);
@@ -254,7 +256,7 @@ for (const [mode, options, scenario] of profiles) {
       );
       const [x, y] = await glyphPoint(rows.nth(1), 'terminal-plan.md');
       assert.deepEqual(requests, []);
-      const attempts = scenario === 'sgr' ? 1 : 2;
+      const attempts = scenario === 'sgr' || scenario === 'sgr-all' ? 1 : 2;
       for (let attempt = 1; attempt <= attempts; attempt++) {
         if (scrollback) await showScrollback();
         assert.ok(
@@ -294,6 +296,37 @@ for (const [mode, options, scenario] of profiles) {
         if (options.hasTouch) await close.tap();
         else await close.click();
         await dialog.waitFor({ state: 'hidden' });
+      }
+      if (scenario === 'sgr-all') {
+        const [reports, viewports] = await page.evaluate(() => [
+          window.terminalFixture.mouseReports,
+          window.terminalFixture.mouseReportViewports,
+        ]);
+        const [move, down, up, ...later] = reports;
+        assert.match(down, /^\x1b\[<0;\d+;2M$/);
+        assert.equal(move, down.replace('<0;', '<35;'));
+        assert.equal(up, down.slice(0, -1) + 'm');
+        assert.deepEqual(viewports.slice(0, 3), [0, 0, 0]);
+        for (const report of later) assert.match(report, /^\x1b\[<35;/);
+
+        await showScrollback();
+        const start = await page.evaluate(
+          () => window.terminalFixture.mouseReports.length
+        );
+        await page.mouse.move(x + 10, y);
+        await rows.getByText('prompt', { exact: true }).waitFor();
+        const ordinary = await page.evaluate(
+          (start) => window.terminalFixture.mouseReports.slice(start),
+          start
+        );
+        assert.equal(ordinary.length, 1);
+        assert.match(ordinary[0], /^\x1b\[<35;\d+;2M$/);
+        assert.equal(
+          await page.evaluate(() =>
+            window.terminalFixture.scrollOnUserInput()
+          ),
+          true
+        );
       }
       if (scenario === 'sgr') {
         const [down, up, ...extra] = await page.evaluate(
