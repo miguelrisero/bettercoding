@@ -27,7 +27,9 @@ const fixture = 'test-fixtures/input-file-links/index.html';
 const workspace = '00000000-0000-4000-8000-000000000099';
 const id = '00000000-0000-4000-8000-000000000001';
 const api = `/api/workspaces/${workspace}/inputs`;
-const contentPath = `${api}/${id}/versions/1/content`;
+const detailPath = `${api}/${id}`;
+const answerPath = `${detailPath}/answer`;
+const contentPath = `${detailPath}/versions/1/content`;
 const previewPath = `/api/workspaces/${workspace}/files/preview/a%20report.html`;
 const title = 'Synthetic Input card';
 const timestamp = '2026-11-01T00:00:00Z';
@@ -88,13 +90,15 @@ const server = createServer((request, response) => {
         awaiting_agent_count: 0,
         next_cursor: null,
       });
-    if (pathname === `${api}/${id}`) return json(detail);
+    if (pathname === detailPath) return json(detail);
     if (pathname === contentPath) {
       response.setHeader('Content-Security-Policy', csp);
       return html(`<!doctype html><main>
         <p><a id="report" href="https://unused.invalid${previewPath}"><span>Open report</span></a></p>
         <p><a id="other-tab" href="/other-page" target="_blank">Open other tab</a></p>
         <p><a id="leave" href="${contentPath}?again=1">Leave Input</a></p>
+        ${'<p>Report paragraph</p>'.repeat(80)}
+        <p id="report-end">End of report</p>
         </main><script>${runtime}</script><script>
         addEventListener('message', event => {
           if (event.source !== parent || event.data?.type !== 'bc.input.init') return;
@@ -244,6 +248,163 @@ async function verify(browser, viewport, forceBlock) {
   }
 }
 
+async function verifyAnswerDock(browser, choiceCount) {
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    hasTouch: true,
+  });
+  context.setDefaultTimeout(10000);
+  try {
+    const choices = Array.from({ length: choiceCount }, (_, index) => ({
+      id: `choice-${index + 1}`,
+      label: `Choice ${index + 1}${index === 0 ? ' (recommended)' : ''}`,
+    }));
+    await context.route(`${origin}${detailPath}`, (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          data: {
+            ...detail,
+            version: {
+              ...detail.version,
+              contract: {
+                ...detail.version.contract,
+                choices,
+                allow_text: true,
+              },
+            },
+          },
+        },
+      })
+    );
+    let submission;
+    await context.route(`${origin}${answerPath}`, (route) => {
+      submission = route.request().postDataJSON();
+      return route.fulfill({
+        json: { success: true, data: { status: 'answered', sequence: 2 } },
+      });
+    });
+    const page = await context.newPage();
+    await page.goto(`${origin}/#input=${id}`);
+    const dialog = page.getByRole('dialog');
+    const dock = page.getByRole('region', { name: 'Your answer' });
+    const viewer = page.frameLocator(`iframe[title="${title} sandbox viewer"]`);
+    const report = viewer.frameLocator('iframe[title="Input page"]');
+    const end = report.locator('#report-end');
+    const picker = page.getByLabel('Your choice', { exact: true });
+    const reply = page.getByRole('textbox', { name: 'Reply' });
+    const submit = page.getByRole('button', { name: 'Submit and keep' });
+    const controls = [
+      picker,
+      reply,
+      page.getByRole('button', { name: 'Submit and close' }),
+      submit,
+    ];
+    await report.locator('main[data-ready="true"]').waitFor();
+    await picker.waitFor();
+    assert.equal(await picker.evaluate((element) => element.tagName), 'SELECT');
+    assert.equal(await picker.locator('option').count(), choiceCount + 1);
+    assert.match(
+      await picker.locator('option').nth(1).textContent(),
+      /recommended/i
+    );
+
+    const assertFits = async () => {
+      const bounds = await dialog.boundingBox();
+      const boxes = await Promise.all(
+        controls.map((control) => control.boundingBox())
+      );
+      for (const [index, box] of boxes.entries()) {
+        assert.ok(box && box.width > 0 && box.height > 0);
+        assert.ok(
+          box.x >= bounds.x && box.x + box.width <= bounds.x + bounds.width
+        );
+        assert.ok(
+          box.y >= bounds.y && box.y + box.height <= bounds.y + bounds.height
+        );
+        assert.ok(
+          await controls[index].evaluate((element) => {
+            for (
+              let parent = element.parentElement;
+              parent;
+              parent = parent.parentElement
+            ) {
+              if (
+                parent.scrollHeight > parent.clientHeight &&
+                getComputedStyle(parent).overflowY !== 'visible'
+              )
+                return false;
+            }
+            return true;
+          }),
+          'The answer controls fit without a scrolling parent'
+        );
+      }
+      return boxes;
+    };
+    for (const [width, height] of [
+      [1440, 900],
+      [1280, 720],
+    ]) {
+      await page.setViewportSize({ width, height });
+      const frameBox = await viewer.owner().boundingBox();
+      assert.ok(
+        frameBox.y + frameBox.height <= (await dock.boundingBox()).y,
+        'Report is above the dock'
+      );
+      const before = await assertFits();
+      await end.evaluate((element) => {
+        const scroller = document.scrollingElement;
+        scroller.scrollTop = 0;
+        if (element.getBoundingClientRect().bottom <= innerHeight)
+          throw new Error('The long report must begin below the fold');
+        scroller.scrollTop = scroller.scrollHeight;
+        if (
+          scroller.scrollTop === 0 ||
+          element.getBoundingClientRect().bottom > innerHeight
+        )
+          throw new Error('The report must scroll to its end inside its frame');
+      });
+      assert.deepEqual(await assertFits(), before);
+    }
+
+    await page.setViewportSize({ width: 390, height: 665 });
+    await page.getByRole('button', { name: 'Snooze' }).click();
+    const schedule = page.getByLabel('Show at (UTC)');
+    for (const field of [
+      picker,
+      reply,
+      page.getByLabel('Priority'),
+      schedule,
+    ]) {
+      assert.ok(
+        await field.evaluate(
+          (element) => parseFloat(getComputedStyle(element).fontSize) >= 16
+        )
+      );
+    }
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 390, height: 250 });
+    await picker.selectOption(choices.at(-1).id);
+    await picker.selectOption('');
+    assert.equal(await picker.inputValue(), '');
+    await picker.selectOption(choices.at(-1).id);
+    await reply.fill('Synthetic reply');
+    await submit.click();
+    await page.getByText('Answer saved', { exact: true }).waitFor();
+    assert.deepEqual(submission.answer, {
+      choice_id: choices.at(-1).id,
+      text: 'Synthetic reply',
+    });
+    assert.equal(submission.disposition, 'keep_open');
+    console.log(
+      `${browser.browserType().name()} answer dock: ${choiceCount} choices`
+    );
+  } finally {
+    await context.close();
+  }
+}
+
 try {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch({
@@ -259,6 +420,9 @@ try {
         console.log(
           `${engine.name()} ${name}: ${observed}; forced block: fallback`
         );
+      }
+      for (const choiceCount of [2, 12]) {
+        await verifyAnswerDock(browser, choiceCount);
       }
     } finally {
       await browser.close();
