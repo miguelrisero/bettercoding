@@ -104,31 +104,36 @@ The `ring` utility draws a 3px ring at full opacity in the `ring` colour: ink (`
 
 The shell follows Figma F11 "Console shell". The window is ink. The navbar and the workspaces sidebar sit on it with no line. The page is one rounded panel that floats on the ink.
 
-- **Window**: the desktop root of `SharedAppLayout` uses `bg-window`.
-- **Ink chrome**: the navbar (`Navbar.tsx`, desktop and phone top bar), the workspaces sidebar (`WorkspacesSidebar.tsx`) and the left resize handle carry the `.surface-ink` class. The class paints the window ink, sets the text colour and re-points the tokens below. Children keep using the normal utilities (`text-high`, `bg-panel`, `bg-brand`, `border`, `ring`) and get the on-ink colours.
-- **Page panel**: the `.surface-panel` class gives `bg-primary`, `rounded-window` and `overflow-hidden`. `WorkspacesLayout` wraps everything right of the left sidebar (centre content and right sidebar) in it, with an 8px ink gutter on the right and bottom, and on the left when the sidebar is hidden. `NotificationsPage` uses the same panel. In dark mode the panel lifts its surfaces one step, so it reads above the ink-deep window.
+- **Window**: the desktop roots of `SharedAppLayout` (local-web) and `RemoteAppShell` (remote-web) use `bg-window`. Both apps use the same shell.
+- **Ink chrome**: the navbar (`Navbar.tsx`, desktop and phone top bar), the workspaces sidebar (`WorkspacesSidebar.tsx`), the left resize handle and the remote-web host rail carry the `.surface-ink` class. The class paints the window ink, sets the text colour and re-points the tokens below. Children keep using the normal utilities (`text-high`, `bg-panel`, `bg-brand`, `border`, `ring`) and get the on-ink colours.
+- **Page panel**: the `.surface-panel` class gives `bg-primary`, `rounded-window` and `overflow-hidden`. `WorkspacesLayout` wraps everything right of the left sidebar (centre content and right sidebar) in it, with an 8px ink gutter (`PANEL_GUTTER`) on the right and bottom, and on the left when the sidebar is hidden. The gutter counts in the minimum content width, so the panel never clips the right sidebar. `NotificationsPage` uses the same panel. In remote-web, pages outside the workspaces keep a plain `bg-primary` surface.
 - **Portals**: popovers, menus, tooltips and dialogs portal to `<body>`, so they keep the normal tokens. A floating surface that renders inside the chrome must portal too.
-- **Phones** (below 768px): there is no panel and no gutter. The top bar and the Workspaces tab use `.surface-ink`. The bottom tab bar keeps the normal tokens.
+- **Phones** (below 768px): there is no panel and no gutter. The top bar and the Workspaces tab use `.surface-ink`. The bottom tab bar keeps the normal tokens. The `theme-color` is ink in light and ink deep in dark, to match the top bar.
+
+**Ink palette**: `:root` defines each on-ink value once (`--ink`, `--ink-deep`, `--ink-nav`, `--ink-hairline`, `--ink-deep-hairline`, `--ink-field`, `--nav-active`, `--lime`, `--lime-deep` and the `--on-ink-*` text and status values). The dark theme and `.surface-ink` both read them.
+
+`.surface-ink` sets exactly these tokens, and `color-scheme: dark`:
 
 | Token in `.surface-ink` | Light | Dark |
 |---|---|---|
 | `bg-primary`, `bg-secondary` | ink `#093344` | ink deep `#041b25` |
-| `bg-panel` | nav active `#0e4254` | nav active `#0e4254` |
-| `text-high`, `text-normal` | white | white |
-| `text-low` | on ink `#aec0c8` | on ink `#aec0c8` |
+| `bg-panel`, `muted`, `accent` | nav `#0e4254` | nav `#0e4254` |
+| `text-high`, `accent-foreground` | white | white |
+| `text-normal` | `#dde6ea` | `#dde6ea` |
+| `text-low`, `muted-foreground` | `#aec0c8` | `#aec0c8` |
 | `border` | white 12% on ink `#264b5a` | white 12% on ink deep `#22363f` |
-| `brand`, `attention` | lime `#e0ff82`, with ink text | lime `#e0ff82`, with ink text |
-| `brand-hover`, `ring` | lime deep `#c7ea5a` | lime deep `#c7ea5a` |
-| `--nav-active` | `#2c6a7e`, 2.21:1 on ink | `#2c6a7e`, 2.92:1 on ink deep |
-| `error`, `success`, `warning`, `info`, `merged` | the dark-theme values, 5.5:1 or more on ink | the dark-theme values |
+| `input` | field `#215162`, 1.54:1 on ink | field `#215162`, 2.03:1 on ink deep |
+| `brand`, `attention` | lime `#e0ff82` | lime `#e0ff82` |
+| `brand-hover`, `brand-secondary`, `ring` | lime deep `#c7ea5a` | lime deep `#c7ea5a` |
+| `text-on-brand`, `text-on-attention`, `destructive-foreground` | ink `#093344` | ink `#093344` |
+| `destructive`, `error` | `#f08c75` | `#f08c75` |
+| `success`, `warning`, `info`, `merged` | the dark-theme values, 5.5:1 or more on ink | the same values |
 
-**Active nav row**: the `.nav-active` class paints the `--nav-active` fill. Use it inside `.surface-ink` for the active `WorkspaceSummary` row, its action strip and the active navbar icons. Content on the fill is white (6.05:1), `#dde6ea` for `text-low` (4.78:1) or lime (5.42:1). The status tokens are white on the fill. The fill and these ratios are the same in light and dark mode.
+Ink text on `brand-secondary` (the notification badge) is 9.78:1. Field text is white (8.68:1) and the placeholder is `#aec0c8` (4.62:1).
 
-| Token in `.surface-panel` (dark only) | Value |
-|---|---|
-| `bg-primary` | ink `#093344` |
-| `bg-secondary` | nav active `#0e4254` |
-| `bg-panel` | nav active with white 8% `#215162` |
+**Active nav row**: the `.nav-active` class paints the `--nav-active` fill `#2c6a7e`: 2.21:1 on ink and 2.92:1 on ink deep. Use it inside `.surface-ink` for the active `WorkspaceSummary` row, its action strip and the active navbar icons. Content on the fill is white (6.05:1), `#dde6ea` for `text-low` (4.78:1) or lime (5.42:1). The status tokens are white on the fill, and a merged PR shows the merge icon.
+
+**Dark page panel**: in dark mode `.surface-panel` lifts its surfaces one step, so it reads above the ink-deep window. `bg-primary` is ink `#093344`. `bg-secondary`, `bg-panel` and `input` are nav `#0e4254`. Status text is 4.52:1 or more on nav and 5.55:1 or more on ink. The border is lighter than both fills (1.16:1 on nav, 1.43:1 on ink).
 
 ### Example Component Styling
 

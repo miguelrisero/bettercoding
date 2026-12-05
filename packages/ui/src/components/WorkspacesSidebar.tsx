@@ -464,7 +464,7 @@ export function WorkspacesSidebar({
               {t('common:workspaces.archived')}
             </span>
             {archivedBuckets.length === 0 ? (
-              <span className="text-sm text-low opacity-60 px-base">
+              <span className="text-sm text-low px-base">
                 {t('common:workspaces.noArchived')}
               </span>
             ) : (
@@ -598,7 +598,7 @@ export function WorkspacesSidebar({
                           />
                         )}
                         {groupWorkspaces.length === 0 && !showDraft ? (
-                          <span className="text-sm text-low opacity-60 pl-base">
+                          <span className="text-sm text-low pl-base">
                             {t('common:workspaces.noWorkspaces')}
                           </span>
                         ) : (
@@ -658,7 +658,7 @@ export function WorkspacesSidebar({
             )}
 
             {recentlyArchivedWorkspaces.length > 0 && onRestoreWorkspace && (
-              <div className="mt-base border-t border-primary pt-half">
+              <div className="mt-base border-t border-border pt-half">
                 {/* Deliberately omit persistKey so this resets collapsed. */}
                 <CollapsibleSectionHeader
                   title={t('common:workspaces.archivedRecentlyCount', {
@@ -703,7 +703,7 @@ export function WorkspacesSidebar({
       </div>
 
       {/* Fixed footer toggle - only show if there are archived workspaces */}
-      <div className="border-t border-primary p-base">
+      <div className="border-t border-border p-base">
         <button
           onClick={() => onShowArchiveChange?.(!showArchive)}
           className="w-full flex items-center gap-base text-sm text-low hover:text-normal transition-colors duration-100"
@@ -717,7 +717,7 @@ export function WorkspacesSidebar({
             <>
               <ArchiveIcon className="size-icon-xs" />
               <span>{t('common:workspaces.viewArchive')}</span>
-              <span className="ml-auto text-xs bg-tertiary px-1.5 py-0.5 rounded">
+              <span className="ml-auto text-xs bg-panel px-1.5 py-0.5 rounded">
                 {archivedWorkspaces.length}
               </span>
             </>

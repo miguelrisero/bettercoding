@@ -5,6 +5,7 @@ import {
   PlayIcon,
   CircleIcon,
   GitPullRequestIcon,
+  GitMergeIcon,
   EllipsisIcon,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -204,7 +205,7 @@ export function WorkspaceSummary({
               <GitPullRequestIcon className="size-icon-xs text-success shrink-0" />
             )}
             {prStatus === 'merged' && (
-              <GitPullRequestIcon className="size-icon-xs text-merged shrink-0" />
+              <GitMergeIcon className="size-icon-xs text-merged shrink-0" />
             )}
 
             {/* Pin icon */}

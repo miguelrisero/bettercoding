@@ -60,6 +60,7 @@ import {
   SIDEBAR_SEPARATOR_WIDTH,
 } from './WorkspaceSidebarGroup';
 import {
+  PANEL_GUTTER,
   readSidebarWidth,
   writeSidebarWidth,
   WORKSPACE_CENTER_MIN_WIDTH,
@@ -541,6 +542,9 @@ export function WorkspacesLayout() {
     );
   }
 
+  // Beside a visible sidebar the resize handle is the left gutter.
+  const panelGutterLeft = isLeftSidebarVisible ? 0 : PANEL_GUTTER;
+
   const mainContent = (
     <ReviewProvider workspaceId={selectedWorkspace?.id}>
       <ChangesViewProvider>
@@ -630,7 +634,9 @@ export function WorkspacesLayout() {
             WORKSPACE_CENTER_MIN_WIDTH +
             (isRightSidebarVisible && !isCreateMode
               ? rightSidebarWidth + SIDEBAR_SEPARATOR_WIDTH
-              : 0)
+              : 0) +
+            panelGutterLeft +
+            PANEL_GUTTER
           }
           sidebar={
             isLeftSidebarVisible ? (
@@ -643,10 +649,12 @@ export function WorkspacesLayout() {
           {/* The page panel floats on the window ink with an 8px gutter; the
               left resize handle is the gutter beside the sidebar. */}
           <div
-            className={cn(
-              'h-full pr-base pb-base',
-              !isLeftSidebarVisible && 'pl-base'
-            )}
+            className="h-full"
+            style={{
+              paddingLeft: panelGutterLeft,
+              paddingRight: PANEL_GUTTER,
+              paddingBottom: PANEL_GUTTER,
+            }}
           >
             <div className="surface-panel h-full">
               {isCreateMode ? (
