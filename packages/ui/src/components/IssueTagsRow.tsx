@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { PlusIcon, HashIcon, GitPullRequest } from '@phosphor-icons/react';
+import { PlusIcon, HashIcon, GitPullRequestIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { PRESET_COLORS } from './ColorPicker';
 import { PrBadge, type PrBadgeStatus } from './PrBadge';
@@ -88,7 +88,7 @@ export function IssueTagsRow<TTag extends IssueTagBase>({
       disabled={disabled}
       aria-label="Add tag"
     >
-      <PlusIcon className="size-icon-xs" weight="bold" />
+      <PlusIcon className="size-icon-xs" />
     </button>
   );
 
@@ -140,7 +140,7 @@ export function IssueTagsRow<TTag extends IssueTagBase>({
           className="flex items-center justify-center h-5 w-5 rounded-sm text-low hover:text-normal hover:bg-panel transition-colors disabled:opacity-50"
           aria-label="Link pull request"
         >
-          <GitPullRequest className="size-icon-xs" weight="bold" />
+          <GitPullRequestIcon className="size-icon-xs" />
         </button>
       )}
 
@@ -152,7 +152,7 @@ export function IssueTagsRow<TTag extends IssueTagBase>({
           className="inline-flex items-center gap-half h-5 px-base bg-panel rounded-sm text-sm text-low hover:text-normal transition-colors"
           title={issue.title}
         >
-          <HashIcon className="size-icon-xs" weight="bold" />
+          <HashIcon className="size-icon-xs" />
           <span>{issue.displayId}</span>
         </button>
       ))}

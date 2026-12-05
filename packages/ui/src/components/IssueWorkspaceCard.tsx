@@ -2,14 +2,14 @@ import { cn } from '../lib/cn';
 import { useTranslation } from 'react-i18next';
 import {
   GitPullRequestIcon,
-  DotsThreeIcon,
-  LinkBreakIcon,
-  TrashIcon,
+  EllipsisIcon,
+  UnlinkIcon,
+  Trash2Icon,
   PlayIcon,
   HandIcon,
   TriangleIcon,
   CircleIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { UserAvatar, type UserAvatarUser } from './UserAvatar';
 import { RunningDots } from './RunningDots';
 import {
@@ -173,10 +173,7 @@ export function IssueWorkspaceCard({
                   className="p-0.5 rounded hover:bg-secondary transition-colors"
                   aria-label={t('workspaces.more')}
                 >
-                  <DotsThreeIcon
-                    className="size-icon-xs text-low"
-                    weight="bold"
-                  />
+                  <EllipsisIcon className="size-icon-xs text-low" />
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
@@ -187,7 +184,7 @@ export function IssueWorkspaceCard({
                       onUnlink();
                     }}
                   >
-                    <LinkBreakIcon className="size-icon-xs" />
+                    <UnlinkIcon className="size-icon-xs" />
                     {t('workspaces.unlinkFromIssue')}
                   </DropdownMenuItem>
                 )}
@@ -199,7 +196,7 @@ export function IssueWorkspaceCard({
                     }}
                     className="text-destructive focus:text-destructive"
                   >
-                    <TrashIcon className="size-icon-xs" />
+                    <Trash2Icon className="size-icon-xs" />
                     {t('workspaces.deleteWorkspace')}
                   </DropdownMenuItem>
                 )}
@@ -216,23 +213,20 @@ export function IssueWorkspaceCard({
             {hasRunningDevServer && (
               <PlayIcon
                 className="size-icon-xs text-brand shrink-0"
-                weight="fill"
+                fill="currentColor"
               />
             )}
 
             {!isRunning && isFailed && (
               <TriangleIcon
                 className="size-icon-xs text-error shrink-0"
-                weight="fill"
+                fill="currentColor"
               />
             )}
 
             {isRunning &&
               (hasPendingApproval ? (
-                <HandIcon
-                  className="size-icon-xs text-brand shrink-0"
-                  weight="fill"
-                />
+                <HandIcon className="size-icon-xs text-brand shrink-0" />
               ) : (
                 <RunningDots />
               ))}
@@ -240,7 +234,7 @@ export function IssueWorkspaceCard({
             {hasUnseenActivity && !isRunning && !isFailed && (
               <CircleIcon
                 className="size-icon-xs text-brand shrink-0"
-                weight="fill"
+                fill="currentColor"
               />
             )}
           </div>
@@ -296,7 +290,7 @@ export function IssueWorkspaceCard({
                       : 'bg-success/10 text-success hover:bg-success/20'
                 )}
               >
-                <GitPullRequestIcon className="size-icon-2xs" weight="bold" />
+                <GitPullRequestIcon className="size-icon-2xs" />
                 <span>#{pr.number}</span>
               </a>
             ))

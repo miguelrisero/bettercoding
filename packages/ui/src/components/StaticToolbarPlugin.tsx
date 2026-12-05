@@ -6,21 +6,21 @@ import {
   INSERT_ORDERED_LIST_COMMAND,
 } from '@lexical/list';
 import {
-  TextB,
-  TextItalic,
-  TextStrikethrough,
-  Code,
-  ListBullets,
-  ListNumbers,
-  ArrowCounterClockwise,
-  type Icon,
+  BoldIcon,
+  ItalicIcon,
+  StrikethroughIcon,
+  CodeIcon,
+  ListIcon,
+  ListOrderedIcon,
+  RotateCcwIcon,
   CheckIcon,
-} from '@phosphor-icons/react';
+  type LucideIcon,
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 
 interface ToolbarButtonProps {
   onClick: () => void;
-  icon: Icon;
+  icon: LucideIcon;
   label: string;
   active?: boolean;
 }
@@ -48,7 +48,7 @@ function ToolbarButton({
           : 'text-low hover:text-normal hover:bg-panel/50'
       )}
     >
-      <Icon className="size-icon-sm" weight="bold" />
+      <Icon className="size-icon-sm" />
     </button>
   );
 }
@@ -92,7 +92,7 @@ export function StaticToolbarPlugin({
         onClick={() =>
           dispatch(() => editor.dispatchCommand(UNDO_COMMAND, undefined))
         }
-        icon={ArrowCounterClockwise}
+        icon={RotateCcwIcon}
         label="Undo"
       />
 
@@ -104,14 +104,14 @@ export function StaticToolbarPlugin({
         onClick={() =>
           dispatch(() => editor.dispatchCommand(FORMAT_TEXT_COMMAND, 'bold'))
         }
-        icon={TextB}
+        icon={BoldIcon}
         label="Bold"
       />
       <ToolbarButton
         onClick={() =>
           dispatch(() => editor.dispatchCommand(FORMAT_TEXT_COMMAND, 'italic'))
         }
-        icon={TextItalic}
+        icon={ItalicIcon}
         label="Italic"
       />
       <ToolbarButton
@@ -120,14 +120,14 @@ export function StaticToolbarPlugin({
             editor.dispatchCommand(FORMAT_TEXT_COMMAND, 'strikethrough')
           )
         }
-        icon={TextStrikethrough}
+        icon={StrikethroughIcon}
         label="Strikethrough"
       />
       <ToolbarButton
         onClick={() =>
           dispatch(() => editor.dispatchCommand(FORMAT_TEXT_COMMAND, 'code'))
         }
-        icon={Code}
+        icon={CodeIcon}
         label="Inline Code"
       />
 
@@ -141,7 +141,7 @@ export function StaticToolbarPlugin({
             editor.dispatchCommand(INSERT_UNORDERED_LIST_COMMAND, undefined)
           )
         }
-        icon={ListBullets}
+        icon={ListIcon}
         label="Bullet List"
       />
       <ToolbarButton
@@ -150,7 +150,7 @@ export function StaticToolbarPlugin({
             editor.dispatchCommand(INSERT_ORDERED_LIST_COMMAND, undefined)
           )
         }
-        icon={ListNumbers}
+        icon={ListOrderedIcon}
         label="Numbered List"
       />
 
@@ -169,7 +169,7 @@ export function StaticToolbarPlugin({
             saveStatus === 'idle' ? 'opacity-0' : 'opacity-100'
           )}
         >
-          <CheckIcon className="size-icon-sm text-success" weight="bold" />
+          <CheckIcon className="size-icon-sm text-success" />
         </div>
       )}
     </div>

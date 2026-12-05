@@ -1,12 +1,12 @@
 import * as React from 'react';
 import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu';
 import {
-  CaretDownIcon,
-  CaretRightIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CheckIcon,
-  MagnifyingGlassIcon,
-  type Icon,
-} from '@phosphor-icons/react';
+  SearchIcon,
+  type LucideIcon,
+} from 'lucide-react';
 
 import { cn } from '../lib/cn';
 
@@ -26,7 +26,7 @@ const DropdownMenuTrigger = DropdownMenuPrimitive.Trigger;
 // Styled trigger button with icon/label/caret - use for default styled triggers
 interface DropdownMenuTriggerButtonProps
   extends React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Trigger> {
-  icon?: Icon;
+  icon?: LucideIcon;
   label?: string;
   showCaret?: boolean;
   size?: 'default' | 'sm';
@@ -67,9 +67,7 @@ const DropdownMenuTriggerButton = React.forwardRef<
       )}
       {...props}
     >
-      {IconComponent && (
-        <IconComponent className="size-icon-xs text-normal" weight="bold" />
-      )}
+      {IconComponent && <IconComponent className="size-icon-xs text-normal" />}
       {label && (
         <span
           className={cn(
@@ -82,10 +80,7 @@ const DropdownMenuTriggerButton = React.forwardRef<
       )}
       {children}
       {showCaret && (
-        <CaretDownIcon
-          className="size-icon-2xs text-normal flex-shrink-0"
-          weight="bold"
-        />
+        <ChevronDownIcon className="size-icon-2xs text-normal flex-shrink-0" />
       )}
     </DropdownMenuPrimitive.Trigger>
   )
@@ -108,7 +103,7 @@ const DropdownMenuSubTrigger = React.forwardRef<
     {...props}
   >
     {children}
-    <CaretRightIcon className="ml-auto" weight="bold" />
+    <ChevronRightIcon className="ml-auto" />
   </DropdownMenuPrimitive.SubTrigger>
 ));
 DropdownMenuSubTrigger.displayName =
@@ -171,7 +166,7 @@ DropdownMenuContent.displayName = DropdownMenuPrimitive.Content.displayName;
 
 interface DropdownMenuItemProps
   extends React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Item> {
-  icon?: Icon;
+  icon?: LucideIcon;
   badge?: React.ReactNode;
   variant?: 'default' | 'destructive';
   /** When true, prevents hover from stealing focus (useful for searchable dropdowns) */
@@ -226,7 +221,7 @@ const DropdownMenuItem = React.forwardRef<
       }
       {...props}
     >
-      {IconComponent && <IconComponent weight="bold" />}
+      {IconComponent && <IconComponent />}
       <span className="flex-1 text-sm truncate">{children}</span>
       {badge && <span className="text-sm text-high text-right">{badge}</span>}
     </DropdownMenuPrimitive.Item>
@@ -252,7 +247,7 @@ const DropdownMenuCheckboxItem = React.forwardRef<
   >
     <span className="flex-1">{children}</span>
     <DropdownMenuPrimitive.ItemIndicator>
-      <CheckIcon className="size-icon-xs text-brand shrink-0" weight="bold" />
+      <CheckIcon className="size-icon-xs text-brand shrink-0" />
     </DropdownMenuPrimitive.ItemIndicator>
   </DropdownMenuPrimitive.CheckboxItem>
 ));
@@ -339,7 +334,7 @@ const DropdownMenuSearchInput = React.forwardRef<
 
   return (
     <div className="flex items-center gap-base px-plusfifty py-base">
-      <MagnifyingGlassIcon className="size-icon-xs text-low" weight="bold" />
+      <SearchIcon className="size-icon-xs text-low" />
       <input
         ref={ref}
         type="text"

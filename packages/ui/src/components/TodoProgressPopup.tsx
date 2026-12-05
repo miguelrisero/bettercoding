@@ -1,7 +1,6 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ListChecksIcon } from '@phosphor-icons/react';
-import { Circle, Check, CircleDot } from 'lucide-react';
+import { Circle, Check, CircleDot, ListChecksIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Popover, PopoverTrigger, PopoverContent } from './Popover';
 import { Tooltip } from './Tooltip';

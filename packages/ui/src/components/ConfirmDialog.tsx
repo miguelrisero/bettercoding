@@ -10,11 +10,11 @@ import {
 import { Button } from './Button';
 import NiceModal, { useModal } from '@ebay/nice-modal-react';
 import {
-  WarningIcon,
+  TriangleAlertIcon,
   InfoIcon,
-  CheckCircleIcon,
-  XCircleIcon,
-} from '@phosphor-icons/react';
+  CircleCheckIcon,
+  CircleXIcon,
+} from 'lucide-react';
 import { defineModal, type ConfirmResult } from '../lib/modals';
 
 export interface ConfirmDialogProps {
@@ -57,13 +57,15 @@ const ConfirmDialogImpl = NiceModal.create<ConfirmDialogProps>((props) => {
 
     switch (variant) {
       case 'destructive':
-        return <WarningIcon className={`${iconClass} text-destructive`} />;
+        return (
+          <TriangleAlertIcon className={`${iconClass} text-destructive`} />
+        );
       case 'info':
         return <InfoIcon className={`${iconClass} text-info`} />;
       case 'success':
-        return <CheckCircleIcon className={`${iconClass} text-success`} />;
+        return <CircleCheckIcon className={`${iconClass} text-success`} />;
       default:
-        return <XCircleIcon className={`${iconClass} text-muted-foreground`} />;
+        return <CircleXIcon className={`${iconClass} text-muted-foreground`} />;
     }
   };
 

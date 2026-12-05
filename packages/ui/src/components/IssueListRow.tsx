@@ -3,7 +3,7 @@
 import type { MouseEvent } from 'react';
 import { cn } from '../lib/cn';
 import { Draggable } from '@hello-pangea/dnd';
-import { DotsSixVerticalIcon } from '@phosphor-icons/react';
+import { GripVerticalIcon } from 'lucide-react';
 import { PriorityIcon, type PriorityLevel } from './PriorityIcon';
 import { StatusDot } from './StatusDot';
 import { KanbanBadge } from './KanbanBadge';
@@ -127,10 +127,7 @@ export function IssueListRow({
                 )}
                 onClick={(e) => e.stopPropagation()}
               >
-                <DotsSixVerticalIcon
-                  className="size-icon-xs text-low"
-                  weight="bold"
-                />
+                <GripVerticalIcon className="size-icon-xs text-low" />
               </div>
               {/* Checkbox — shown on hover or when multi-select active */}
               <div

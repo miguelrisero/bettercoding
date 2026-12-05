@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { FunnelIcon } from '@phosphor-icons/react';
+import { FunnelIcon } from 'lucide-react';
 import {
   MultiSelectDropdown,
   type MultiSelectDropdownOption,

@@ -1,9 +1,6 @@
-import {
-  GoogleLogoIcon,
-  HardDriveIcon,
-  SparkleIcon,
-} from '@phosphor-icons/react';
+import { HardDriveIcon, SparkleIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
+import { GoogleLogo } from './GoogleLogo';
 
 interface ModelProviderIconProps {
   providerId: string;
@@ -34,7 +31,7 @@ export function ModelProviderIcon({ providerId }: ModelProviderIconProps) {
   }
 
   if (id.includes('google') || id.includes('gemini')) {
-    return <GoogleLogoIcon className={className} />;
+    return <GoogleLogo className={className} />;
   }
 
   if (

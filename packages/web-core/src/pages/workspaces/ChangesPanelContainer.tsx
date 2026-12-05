@@ -1,11 +1,6 @@
 import { memo, useEffect, useCallback, useRef, useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  CaretDownIcon,
-  CopyIcon,
-  GithubLogoIcon,
-  PlusIcon,
-} from '@phosphor-icons/react';
+import { ChevronDownIcon, CopyIcon, GithubIcon, PlusIcon } from 'lucide-react';
 import {
   FileDiff,
   Virtualizer,
@@ -459,7 +454,7 @@ const DiffFileItem = memo(function DiffFileItem({
         )}
         {githubCommentCount > 0 && (
           <span className="inline-flex items-center gap-0.5 text-low">
-            <GithubLogoIcon className="size-icon-xs" weight="fill" />
+            <GithubIcon className="size-icon-xs" />
             {githubCommentCount}
           </span>
         )}
@@ -469,7 +464,7 @@ const DiffFileItem = memo(function DiffFileItem({
             className="size-icon-xs p-0"
           />
         )}
-        <CaretDownIcon
+        <ChevronDownIcon
           className={`size-icon-xs text-low transition-transform cursor-pointer${!expanded ? ' -rotate-90' : ''}`}
           onClick={handleToggle}
         />
@@ -567,7 +562,7 @@ const DiffFileItem = memo(function DiffFileItem({
         }}
         title={t('comments.addReviewComment')}
       >
-        <PlusIcon className="size-3.5" weight="bold" />
+        <PlusIcon className="size-3.5" />
       </button>
     ),
     [filePath, diff, setDraft, t]

@@ -1,21 +1,21 @@
 import type { CSSProperties, MouseEvent, RefObject, TouchEvent } from 'react';
 import {
   PlayIcon,
-  SpinnerIcon,
+  LoaderCircleIcon,
   WrenchIcon,
-  ArrowSquareOutIcon,
-  ArrowClockwiseIcon,
+  ExternalLinkIcon,
+  RotateCwIcon,
   CopyIcon,
   XIcon,
   CrosshairIcon,
   MonitorIcon,
-  DeviceMobileIcon,
-  ArrowsOutCardinalIcon,
+  SmartphoneIcon,
+  MoveIcon,
   PauseIcon,
   CheckIcon,
   TerminalIcon,
   GlobeIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 import { PrimaryButton } from './PrimaryButton';
@@ -244,14 +244,14 @@ export function PreviewBrowser({
 
               <IconButtonGroup>
                 <IconButtonGroupItem
-                  icon={ArrowClockwiseIcon}
+                  icon={RotateCwIcon}
                   onClick={onRefresh}
                   disabled={!isServerRunning}
                   aria-label={t('preview.toolbar.refresh')}
                   title={t('preview.toolbar.refresh')}
                 />
                 <IconButtonGroupItem
-                  icon={ArrowSquareOutIcon}
+                  icon={ExternalLinkIcon}
                   onClick={onOpenInNewTab}
                   disabled={!isServerRunning}
                   aria-label={t('preview.toolbar.openInTab')}
@@ -266,10 +266,10 @@ export function PreviewBrowser({
                   icon={
                     isServerRunning
                       ? isStopping
-                        ? SpinnerIcon
+                        ? LoaderCircleIcon
                         : PauseIcon
                       : isStarting
-                        ? SpinnerIcon
+                        ? LoaderCircleIcon
                         : PlayIcon
                   }
                   iconClassName={
@@ -383,14 +383,14 @@ export function PreviewBrowser({
                   title={t('preview.toolbar.copyUrl')}
                 />
                 <IconButtonGroupItem
-                  icon={ArrowSquareOutIcon}
+                  icon={ExternalLinkIcon}
                   onClick={onOpenInNewTab}
                   disabled={!isServerRunning}
                   aria-label={t('preview.toolbar.openInTab')}
                   title={t('preview.toolbar.openInTab')}
                 />
                 <IconButtonGroupItem
-                  icon={ArrowClockwiseIcon}
+                  icon={RotateCwIcon}
                   onClick={onRefresh}
                   disabled={!isServerRunning}
                   aria-label={t('preview.toolbar.refresh')}
@@ -409,7 +409,7 @@ export function PreviewBrowser({
                   title={t('preview.toolbar.desktopView')}
                 />
                 <IconButtonGroupItem
-                  icon={DeviceMobileIcon}
+                  icon={SmartphoneIcon}
                   onClick={() => onScreenSizeChange('mobile')}
                   active={screenSize === 'mobile'}
                   disabled={!isServerRunning}
@@ -417,7 +417,7 @@ export function PreviewBrowser({
                   title={t('preview.toolbar.mobileView')}
                 />
                 <IconButtonGroupItem
-                  icon={ArrowsOutCardinalIcon}
+                  icon={MoveIcon}
                   onClick={() => onScreenSizeChange('responsive')}
                   active={screenSize === 'responsive'}
                   disabled={!isServerRunning}
@@ -440,10 +440,10 @@ export function PreviewBrowser({
                   icon={
                     isServerRunning
                       ? isStopping
-                        ? SpinnerIcon
+                        ? LoaderCircleIcon
                         : PauseIcon
                       : isStarting
-                        ? SpinnerIcon
+                        ? LoaderCircleIcon
                         : PlayIcon
                   }
                   iconClassName={
@@ -564,7 +564,7 @@ export function PreviewBrowser({
           <div className="w-full h-full flex flex-col items-center justify-center gap-base text-low">
             {isLoading || isWaitingForDelay ? (
               <>
-                <SpinnerIcon className="size-icon-lg animate-spin text-brand" />
+                <LoaderCircleIcon className="size-icon-lg animate-spin text-brand" />
                 <p className="text-sm">
                   {isStarting
                     ? t('preview.loading.startingServer')

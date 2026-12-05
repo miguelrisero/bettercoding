@@ -7,7 +7,7 @@ import { useTranslation } from 'react-i18next';
 import { AppWithStyleOverride } from '@/shared/lib/StyleOverride';
 import { useStyleOverrideThemeSetter } from '@/shared/lib/StyleOverride';
 import { WebviewContextMenu } from '@/integrations/vscode/ContextMenu';
-import { ArrowDownIcon } from '@phosphor-icons/react';
+import { ArrowDownIcon } from 'lucide-react';
 import { useWorkspaceContext } from '@/shared/hooks/useWorkspaceContext';
 import { useDiffStats } from '@/shared/stores/useWorkspaceDiffStore';
 import { usePageTitle } from '@/shared/hooks/usePageTitle';
@@ -240,10 +240,7 @@ export function VSCodeWorkspacePage() {
                         aria-label="Scroll to bottom"
                         title="Scroll to bottom"
                       >
-                        <ArrowDownIcon
-                          className="size-icon-base"
-                          weight="bold"
-                        />
+                        <ArrowDownIcon className="size-icon-base" />
                       </button>
                     </div>
                   </div>

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { CaretLeftIcon, PlusIcon, XIcon } from '@phosphor-icons/react';
+import { ChevronLeftIcon, PlusIcon, XIcon } from 'lucide-react';
 import { create, useModal } from '@ebay/nice-modal-react';
 import { defineModal } from '@/shared/lib/modals';
 
@@ -100,7 +100,7 @@ function SettingsDialogNavigation({
               : 'text-normal hover:bg-primary/10'
         )}
       >
-        <Icon className="size-icon-sm shrink-0" weight="bold" />
+        <Icon className="size-icon-sm shrink-0" />
         <span className="truncate">
           {t(`settings.layout.nav.${section.id}`)}
         </span>
@@ -292,7 +292,7 @@ function SettingsDialogContent({
                 onClick={handleCloseWithConfirmation}
                 className="p-1 rounded-sm hover:bg-secondary text-low hover:text-normal md:hidden"
               >
-                <XIcon className="size-icon-sm" weight="bold" />
+                <XIcon className="size-icon-sm" />
               </button>
             </div>
             <SettingsDialogNavigation
@@ -316,7 +316,7 @@ function SettingsDialogContent({
                 onClick={handleMobileBack}
                 className="p-1 rounded-sm hover:bg-secondary text-low hover:text-normal"
               >
-                <CaretLeftIcon className="size-icon-sm" weight="bold" />
+                <ChevronLeftIcon className="size-icon-sm" />
               </button>
               <span className="text-sm font-medium text-high">
                 {t(`settings.layout.nav.${activeSection}`)}
@@ -325,7 +325,7 @@ function SettingsDialogContent({
                 onClick={handleCloseWithConfirmation}
                 className="ml-auto p-1 rounded-sm hover:bg-secondary text-low hover:text-normal"
               >
-                <XIcon className="size-icon-sm" weight="bold" />
+                <XIcon className="size-icon-sm" />
               </button>
             </div>
             {/* Section content */}

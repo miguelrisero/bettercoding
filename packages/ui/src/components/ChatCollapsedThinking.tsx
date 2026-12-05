@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { ChatDotsIcon, CaretRightIcon } from '@phosphor-icons/react';
+import { MessageSquareMoreIcon, ChevronRightIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 
@@ -58,14 +58,14 @@ export function ChatCollapsedThinking({
       >
         <span className="shrink-0 pt-0.5">
           {isHovered ? (
-            <CaretRightIcon
+            <ChevronRightIcon
               className={cn(
                 'size-icon-base transition-transform duration-150',
                 expanded && 'rotate-90'
               )}
             />
           ) : (
-            <ChatDotsIcon className="size-icon-base" />
+            <MessageSquareMoreIcon className="size-icon-base" />
           )}
         </span>
         <span className="truncate">{t('conversation.thinking')}</span>

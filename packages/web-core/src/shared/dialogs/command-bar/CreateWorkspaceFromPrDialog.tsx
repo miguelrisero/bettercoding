@@ -1,7 +1,7 @@
 import { useState, useEffect, useContext, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowSquareOut } from '@phosphor-icons/react';
+import { ExternalLinkIcon } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -348,7 +348,7 @@ const CreateWorkspaceFromPrDialogImpl =
                       className="flex-shrink-0 p-2 text-muted-foreground hover:text-foreground transition-colors"
                       title={t('createWorkspaceFromPr.openPrInBrowser')}
                     >
-                      <ArrowSquareOut className="size-4" />
+                      <ExternalLinkIcon className="size-4" />
                     </a>
                   )}
                 </div>

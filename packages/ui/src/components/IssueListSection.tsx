@@ -3,7 +3,7 @@
 import { useCallback, useState, type MouseEvent } from 'react';
 import { cn } from '../lib/cn';
 import { Droppable } from '@hello-pangea/dnd';
-import { CaretDownIcon } from '@phosphor-icons/react';
+import { ChevronDownIcon } from 'lucide-react';
 import { StatusDot } from './StatusDot';
 import { KanbanBadge } from './KanbanBadge';
 import {
@@ -82,12 +82,11 @@ export function IssueListSection({
         )}
       >
         <div className="flex items-center gap-base">
-          <CaretDownIcon
+          <ChevronDownIcon
             className={cn(
               'size-icon-xs text-low transition-transform',
               !isExpanded && '-rotate-90'
             )}
-            weight="bold"
           />
           <StatusDot color={status.color} />
           <span className="text-base font-medium text-high">{status.name}</span>

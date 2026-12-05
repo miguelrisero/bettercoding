@@ -2,12 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Terminal } from '@xterm/xterm';
 import {
   CopyIcon,
-  ClipboardTextIcon,
-  CursorTextIcon,
+  ClipboardListIcon,
+  TextCursorIcon,
   KeyboardIcon,
-  CaretLeftIcon,
-  CaretRightIcon,
-} from '@phosphor-icons/react';
+  ChevronLeftIcon,
+  ChevronRightIcon,
+} from 'lucide-react';
 
 import { cn } from '@/shared/lib/utils';
 import { useIsMobile, useIsTouchDevice } from '@/shared/hooks/useIsMobile';
@@ -148,7 +148,7 @@ export function TerminalMobileControls({
     { label: 'Copy from terminal', Icon: CopyIcon, onClick: handleCopy },
     {
       label: 'Paste into terminal',
-      Icon: ClipboardTextIcon,
+      Icon: ClipboardListIcon,
       onClick: handlePaste,
     },
     { label: 'Show keyboard', Icon: KeyboardIcon, onClick: handleKeyboard },
@@ -200,7 +200,7 @@ export function TerminalMobileControls({
               aria-label={label}
               onClick={onClick}
             >
-              <Icon className="size-icon-sm" weight="bold" aria-hidden="true" />
+              <Icon className="size-icon-sm" aria-hidden="true" />
             </button>
           ))}
           <button
@@ -210,11 +210,7 @@ export function TerminalMobileControls({
             aria-pressed={selectMode}
             onClick={handleSelectMode}
           >
-            <CursorTextIcon
-              className="size-icon-sm"
-              weight="bold"
-              aria-hidden="true"
-            />
+            <TextCursorIcon className="size-icon-sm" aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -244,17 +240,9 @@ export function TerminalMobileControls({
         onClick={() => setExpanded((v) => !v)}
       >
         {expanded ? (
-          <CaretRightIcon
-            className="size-icon-sm"
-            weight="bold"
-            aria-hidden="true"
-          />
+          <ChevronRightIcon className="size-icon-sm" aria-hidden="true" />
         ) : (
-          <CaretLeftIcon
-            className="size-icon-sm"
-            weight="bold"
-            aria-hidden="true"
-          />
+          <ChevronLeftIcon className="size-icon-sm" aria-hidden="true" />
         )}
       </button>
     </div>

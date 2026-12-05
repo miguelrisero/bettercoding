@@ -1,5 +1,5 @@
 import { type ReactNode } from 'react';
-import { ImageIcon } from '@phosphor-icons/react';
+import { ImageIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 import { Toolbar } from './Toolbar';

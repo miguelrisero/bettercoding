@@ -1,20 +1,20 @@
 import { type ChangeEvent, type ReactNode, useRef } from 'react';
 import {
-  type Icon,
   PaperclipIcon,
   CheckIcon,
   ClockIcon,
   XIcon,
   PlusIcon,
-  SpinnerIcon,
-  ChatCircleIcon,
-  TrashIcon,
-  WarningIcon,
+  LoaderCircleIcon,
+  MessageCircleIcon,
+  Trash2Icon,
+  TriangleAlertIcon,
   ArrowUpIcon,
-  ArrowsOutIcon,
-  GithubLogoIcon,
-  PencilSimpleIcon,
-} from '@phosphor-icons/react';
+  ExpandIcon,
+  GithubIcon,
+  PencilIcon,
+  type LucideIcon,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { ChatBoxBase, VisualVariant, type DropzoneProps } from './ChatBoxBase';
 import { type EditorProps, type ExecutorProps } from './CreateChatBox';
@@ -77,7 +77,7 @@ interface SessionProps<TExecutor extends string = string> {
 
 export interface SessionToolbarActionItem {
   id: string;
-  icon: Icon;
+  icon: LucideIcon;
   label: string;
   tooltip?: string;
   onClick: () => void;
@@ -616,7 +616,7 @@ export function SessionChatBox<TExecutor extends string = string>({
           key="review-comments"
           className="bg-accent/5 border-b px-double py-base flex items-center gap-base"
         >
-          <ChatCircleIcon className="h-4 w-4 text-brand flex-shrink-0" />
+          <MessageCircleIcon className="h-4 w-4 text-brand flex-shrink-0" />
           <span className="text-sm text-normal flex-1">
             {t('conversation.reviewComments.count', {
               count: reviewComments.count,
@@ -627,7 +627,7 @@ export function SessionChatBox<TExecutor extends string = string>({
             className="text-low hover:text-normal transition-colors p-1 -m-1"
             title={t('conversation.actions.clearReviewComments')}
           >
-            <TrashIcon className="h-4 w-4" />
+            <Trash2Icon className="h-4 w-4" />
           </button>
         </div>
       );
@@ -652,9 +652,9 @@ export function SessionChatBox<TExecutor extends string = string>({
     if (queueState) {
       const isFailure = queueState.state === 'failed';
       const QueueIcon = isFailure
-        ? WarningIcon
+        ? TriangleAlertIcon
         : queueState.state === 'pasting'
-          ? SpinnerIcon
+          ? LoaderCircleIcon
           : ClockIcon;
       banners.push(
         <div
@@ -698,7 +698,7 @@ export function SessionChatBox<TExecutor extends string = string>({
               className="ml-auto flex min-h-10 items-center gap-half rounded-sm px-base text-sm font-medium text-error transition-colors hover:bg-error/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand disabled:cursor-not-allowed disabled:opacity-50"
             >
               {queueState.isSendingAgain && (
-                <SpinnerIcon
+                <LoaderCircleIcon
                   className="size-icon-xs animate-spin"
                   aria-hidden="true"
                 />
@@ -791,7 +791,7 @@ export function SessionChatBox<TExecutor extends string = string>({
               <>
                 {isRunning && inProgressTodo ? (
                   <span className="text-sm flex items-center gap-1 min-w-0">
-                    <SpinnerIcon className="size-icon-sm animate-spin flex-shrink-0" />
+                    <LoaderCircleIcon className="size-icon-sm animate-spin flex-shrink-0" />
                     <span className="truncate">{inProgressTodo.content}</span>
                   </span>
                 ) : (
@@ -803,7 +803,7 @@ export function SessionChatBox<TExecutor extends string = string>({
                         title={t('conversation.approval.conflictWarning')}
                         onClick={stats.onResolveConflicts}
                       >
-                        <WarningIcon className="size-icon-sm flex-shrink-0" />
+                        <TriangleAlertIcon className="size-icon-sm flex-shrink-0" />
                         <span className="truncate">
                           {t('conversation.approval.conflicts', {
                             count: stats.conflictedFilesCount,
@@ -816,7 +816,7 @@ export function SessionChatBox<TExecutor extends string = string>({
                         variant="secondary"
                         onClick={onOpenWorkspace}
                         value="Open Workspace"
-                        actionIcon={ArrowsOutIcon}
+                        actionIcon={ExpandIcon}
                         className="min-w-0"
                       />
                     ) : onViewCode ? (
@@ -956,7 +956,7 @@ export function SessionChatBox<TExecutor extends string = string>({
                 <>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
-                    icon={PencilSimpleIcon}
+                    icon={PencilIcon}
                     onClick={() =>
                       onRenameSession(
                         selectedSessionId,
@@ -989,7 +989,7 @@ export function SessionChatBox<TExecutor extends string = string>({
             />
             {onPrCommentClick && (
               <ToolbarIconButton
-                icon={GithubLogoIcon}
+                icon={GithubIcon}
                 aria-label="Add PR Comments"
                 title="Insert PR comments into message"
                 onClick={onPrCommentClick}

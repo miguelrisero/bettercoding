@@ -3,11 +3,7 @@
 import type { MouseEvent, ReactNode } from 'react';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  CircleDashedIcon,
-  DotsThreeIcon,
-  PlusIcon,
-} from '@phosphor-icons/react';
+import { CircleDashedIcon, EllipsisIcon, PlusIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { PriorityIcon, type PriorityLevel } from './PriorityIcon';
 import { KanbanBadge } from './KanbanBadge';
@@ -185,7 +181,7 @@ export function KanbanCardContent<TTag extends KanbanTag = KanbanTag>({
         <span className="text-sm text-low">+{tags.length - 2}</span>
       )}
       {tagEditProps && tags.length === 0 && (
-        <PlusIcon className="size-icon-xs text-low" weight="bold" />
+        <PlusIcon className="size-icon-xs text-low" />
       )}
     </>
   );
@@ -232,7 +228,7 @@ export function KanbanCardContent<TTag extends KanbanTag = KanbanTag>({
             aria-label="More actions"
             title="More actions"
           >
-            <DotsThreeIcon className="size-icon-xs" weight="bold" />
+            <EllipsisIcon className="size-icon-xs" />
           </button>
         )}
       </div>
@@ -266,10 +262,7 @@ export function KanbanCardContent<TTag extends KanbanTag = KanbanTag>({
             >
               <PriorityIcon priority={priority} />
               {!priority && (
-                <CircleDashedIcon
-                  className="size-icon-xs text-low"
-                  weight="bold"
-                />
+                <CircleDashedIcon className="size-icon-xs text-low" />
               )}
             </button>
           ) : (

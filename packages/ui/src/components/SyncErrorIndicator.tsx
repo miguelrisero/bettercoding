@@ -1,4 +1,4 @@
-import { WarningIcon, ArrowClockwiseIcon } from '@phosphor-icons/react';
+import { TriangleAlertIcon, RotateCwIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Popover, PopoverTrigger, PopoverContent } from './Popover';
 
@@ -39,7 +39,7 @@ export function SyncErrorIndicator({
           className="flex items-center justify-center rounded-sm text-error hover:text-error/80"
           aria-label={`${errors.length} sync error${errors.length > 1 ? 's' : ''}`}
         >
-          <WarningIcon className="size-icon-base" weight="fill" />
+          <TriangleAlertIcon className="size-icon-base" />
         </button>
       </PopoverTrigger>
       <PopoverContent side="bottom" align="end" className="w-80">
@@ -81,7 +81,7 @@ export function SyncErrorIndicator({
             onClick={() => onRefreshPage?.() ?? window.location.reload()}
             className="flex w-full items-center justify-center gap-half rounded-sm bg-primary px-base py-half text-xs font-medium text-primary-foreground hover:bg-primary/90"
           >
-            <ArrowClockwiseIcon className="size-icon-sm" />
+            <RotateCwIcon className="size-icon-sm" />
             {t('syncError.refreshPage')}
           </button>
         </div>

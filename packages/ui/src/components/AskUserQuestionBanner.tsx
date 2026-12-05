@@ -7,7 +7,7 @@ import {
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { AskUserQuestionItem, QuestionAnswer } from 'shared/types';
-import { QuestionIcon } from '@phosphor-icons/react';
+import { CircleQuestionMarkIcon } from 'lucide-react';
 
 export interface AskUserQuestionBannerHandle {
   /** Submit a custom free-text answer for the current question (triggered by Enter in the editor) */
@@ -160,7 +160,7 @@ export const AskUserQuestionBanner = forwardRef<
     <div className="border-b">
       {/* Header */}
       <div className="flex items-center gap-base px-double py-base">
-        <QuestionIcon className="h-4 w-4 text-brand flex-shrink-0" />
+        <CircleQuestionMarkIcon className="h-4 w-4 text-brand flex-shrink-0" />
         <span className="text-sm text-normal flex-1">
           {t('askQuestion.title')}
           {questions.length > 1 && (

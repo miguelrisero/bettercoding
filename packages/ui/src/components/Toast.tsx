@@ -1,10 +1,10 @@
 import {
-  CheckCircleIcon,
+  CircleCheckIcon,
   InfoIcon,
-  WarningCircleIcon,
-  XCircleIcon,
+  CircleAlertIcon,
+  CircleXIcon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 
 import { cn } from '../lib/cn';
 
@@ -27,9 +27,9 @@ const toneStyles: Record<ToastTone, string> = {
 
 const toneIcons = {
   info: InfoIcon,
-  success: CheckCircleIcon,
-  warning: WarningCircleIcon,
-  error: XCircleIcon,
+  success: CircleCheckIcon,
+  warning: CircleAlertIcon,
+  error: CircleXIcon,
 } satisfies Record<ToastTone, typeof InfoIcon>;
 
 /** Controlled, reusable status toast for local app surfaces. */
@@ -63,7 +63,7 @@ export function Toast({
           aria-label={dismissLabel}
           className="-my-half -mr-half flex size-10 shrink-0 items-center justify-center rounded-md text-low transition-colors hover:bg-panel hover:text-normal focus-visible:outline-none focus-visible:ring focus-visible:ring-inset"
         >
-          <XIcon className="size-icon-sm" weight="bold" aria-hidden="true" />
+          <XIcon className="size-icon-sm" aria-hidden="true" />
         </button>
       )}
     </div>

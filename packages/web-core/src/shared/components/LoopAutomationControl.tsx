@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  ArrowsClockwiseIcon,
+  RefreshCwIcon,
   ClockIcon,
-  GearSixIcon,
+  SettingsIcon,
   MoonIcon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 
 import { Switch } from '@bettercoding/ui/components/Switch';
 import { Button } from '@bettercoding/ui/components/Button';
@@ -151,9 +151,9 @@ export function LoopAutomationControl({
       {enabled && nextWakeup && (
         <span className="flex items-center gap-1 text-xs text-low whitespace-nowrap shrink-0">
           {isUsageLimitWake ? (
-            <MoonIcon className="size-icon-sm" weight="bold" aria-hidden />
+            <MoonIcon className="size-icon-sm" aria-hidden />
           ) : (
-            <ClockIcon className="size-icon-sm" weight="bold" aria-hidden />
+            <ClockIcon className="size-icon-sm" aria-hidden />
           )}
           <span className="sr-only md:not-sr-only md:whitespace-nowrap">
             {wakeupStatusText}
@@ -191,11 +191,7 @@ export function LoopAutomationControl({
 
       <Tooltip content={t('loopAutomation.tooltip')} side="bottom">
         <span className="flex items-center gap-1.5 shrink-0">
-          <ArrowsClockwiseIcon
-            className="size-icon-sm text-low"
-            weight="bold"
-            aria-hidden
-          />
+          <RefreshCwIcon className="size-icon-sm text-low" aria-hidden />
           <span className="text-xs text-normal select-none hidden md:inline">
             {t('loopAutomation.label')}
           </span>
@@ -217,7 +213,7 @@ export function LoopAutomationControl({
               title={t('loopAutomation.settingsLabel')}
               className="flex items-center justify-center p-half rounded-sm text-low hover:text-normal hover:bg-secondary/50 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-brand shrink-0"
             >
-              <GearSixIcon className="size-icon-sm" weight="bold" aria-hidden />
+              <SettingsIcon className="size-icon-sm" aria-hidden />
             </button>
           </PopoverTrigger>
           <PopoverContent align="end" className="w-72">

@@ -20,7 +20,7 @@ import { useAppUpdateStore } from '@/shared/stores/useAppUpdateStore';
 import { useAuth } from '@/shared/hooks/auth/useAuth';
 import { isTauriMac } from '@/shared/lib/platform';
 import { Actions, NavbarActionGroups } from '@/shared/actions';
-import { TerminalWindowIcon } from '@phosphor-icons/react';
+import { SquareTerminalIcon } from 'lucide-react';
 import {
   NavbarDivider,
   type ActionDefinition,
@@ -281,10 +281,7 @@ export function NavbarContainer({
         onClick={() => handleExecuteAction(Actions.ToggleCliMode)}
         aria-label={getActionTooltip(Actions.ToggleCliMode, actionCtx)}
       >
-        <TerminalWindowIcon
-          className="size-icon-sm"
-          weight={cliActive ? 'fill' : 'regular'}
-        />
+        <SquareTerminalIcon className="size-icon-sm" />
       </button>
     );
   }, [mobileMode, actionCtx, handleExecuteAction]);

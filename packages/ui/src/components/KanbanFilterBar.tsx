@@ -3,10 +3,10 @@ import { useTranslation } from 'react-i18next';
 import {
   ArrowLeftIcon,
   FunnelIcon,
-  MagnifyingGlassIcon,
+  SearchIcon,
   PlusIcon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 import type { PriorityLevel } from './PriorityIcon';
 import { InputField } from './InputField';
@@ -159,7 +159,7 @@ export function KanbanFilterBar<
             className="p-half rounded-sm text-low hover:text-normal hover:bg-secondary transition-colors shrink-0"
             aria-label={t('kanban.closeSearch', 'Close search')}
           >
-            <ArrowLeftIcon className="size-icon-sm" weight="bold" />
+            <ArrowLeftIcon className="size-icon-sm" />
           </button>
           <InputField
             value={filters.searchQuery}
@@ -203,7 +203,7 @@ export function KanbanFilterBar<
               )}
               aria-label={t('kanban.searchPlaceholder', 'Search issues...')}
             >
-              <MagnifyingGlassIcon className="size-icon-sm" weight="bold" />
+              <SearchIcon className="size-icon-sm" />
             </button>
           ) : (
             <InputField
@@ -229,7 +229,7 @@ export function KanbanFilterBar<
             aria-label={t('kanban.filters', 'Open filters')}
             title={t('kanban.filters', 'Open filters')}
           >
-            <FunnelIcon className="size-icon-sm" weight="bold" />
+            <FunnelIcon className="size-icon-sm" />
           </button>
 
           {hasActiveFilters && (
@@ -251,7 +251,7 @@ export function KanbanFilterBar<
               )}
               aria-label={t('kanban.newIssue', 'New issue')}
             >
-              <PlusIcon className="size-icon-sm" weight="bold" />
+              <PlusIcon className="size-icon-sm" />
             </button>
           ) : (
             <PrimaryButton

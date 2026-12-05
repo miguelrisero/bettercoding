@@ -1,5 +1,5 @@
 import { useMemo, useCallback, type RefObject } from 'react';
-import { CopyIcon } from '@phosphor-icons/react';
+import { CopyIcon } from 'lucide-react';
 import {
   ContextBar,
   type ContextBarRenderItem,

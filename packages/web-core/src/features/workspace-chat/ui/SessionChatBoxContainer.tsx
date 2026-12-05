@@ -81,7 +81,7 @@ import {
 } from '../model/collaborationUiState';
 import { useTransientToast } from '@/shared/hooks/useTransientToast';
 import { cliTabId, useTerminal } from '@/shared/hooks/useTerminal';
-import { TerminalIcon } from '@phosphor-icons/react';
+import { TerminalIcon } from 'lucide-react';
 import { DispatchConflictError } from '@/shared/lib/dispatchWithConflictResolution';
 
 /** Compute execution status from boolean flags */

@@ -1,12 +1,12 @@
 import { useTranslation } from 'react-i18next';
 import {
-  ChatsTeardropIcon,
+  MessagesSquareIcon,
   CircleIcon,
-  CircleNotchIcon,
-  TextAlignLeftIcon,
-  WarningCircleIcon,
+  LoaderCircleIcon,
+  AlignLeftIcon,
+  CircleAlertIcon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 
 import { XTermInstance } from '@/shared/components/XTermInstance';
 import { LoopAutomationControl } from '@/shared/components/LoopAutomationControl';
@@ -114,9 +114,8 @@ export function CliMainPane({
             >
               {cliRunning ? (
                 <>
-                  <CircleNotchIcon
+                  <LoaderCircleIcon
                     className="size-icon-sm animate-spin motion-reduce:animate-none text-brand shrink-0"
-                    weight="bold"
                     aria-hidden="true"
                   />
                   <span className="text-xs text-normal hidden md:inline">
@@ -127,7 +126,7 @@ export function CliMainPane({
                 <>
                   <CircleIcon
                     className="size-2 text-low shrink-0"
-                    weight="fill"
+                    fill="currentColor"
                     aria-hidden="true"
                   />
                   <span className="text-xs text-low hidden md:inline">
@@ -149,7 +148,7 @@ export function CliMainPane({
             title={t('cliMode.composer.toggleHint')}
             aria-label={t('cliMode.composer.toggle')}
           >
-            <TextAlignLeftIcon className="size-icon-sm" weight="bold" />
+            <AlignLeftIcon className="size-icon-sm" />
             <span className="text-xs hidden md:inline">
               {t('cliMode.composer.toggle')}
             </span>
@@ -161,7 +160,7 @@ export function CliMainPane({
             title={t('cliMode.backToChat')}
             aria-label={t('cliMode.backToChat')}
           >
-            <ChatsTeardropIcon className="size-icon-sm" weight="bold" />
+            <MessagesSquareIcon className="size-icon-sm" />
             <span className="text-xs hidden md:inline">
               {t('cliMode.backToChat')}
             </span>
@@ -175,9 +174,8 @@ export function CliMainPane({
             aria-live="polite"
             className="h-full flex flex-col items-center justify-center gap-3 px-8 text-center"
           >
-            <CircleNotchIcon
+            <LoaderCircleIcon
               className="size-6 animate-spin motion-reduce:animate-none text-low"
-              weight="bold"
               aria-hidden="true"
             />
             <p className="text-sm font-medium text-normal">
@@ -196,7 +194,7 @@ export function CliMainPane({
                 onClick={onBackToChat}
                 className="mt-1 flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-xs text-normal hover:bg-primary transition-colors"
               >
-                <ChatsTeardropIcon className="size-icon-sm" weight="bold" />
+                <MessagesSquareIcon className="size-icon-sm" />
                 {t('cliMode.agentRunningViewChat')}
               </button>
             )}
@@ -210,9 +208,8 @@ export function CliMainPane({
                   aria-live="polite"
                   className="flex items-center gap-3 border-b border-border bg-primary px-4 py-2 shrink-0"
                 >
-                  <WarningCircleIcon
+                  <CircleAlertIcon
                     className="size-icon-sm text-low shrink-0"
-                    weight="bold"
                     aria-hidden="true"
                   />
                   <div className="min-w-0 flex-1">
@@ -230,9 +227,8 @@ export function CliMainPane({
                     className="flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-xs text-normal hover:bg-secondary transition-colors disabled:opacity-60"
                   >
                     {restarting && (
-                      <CircleNotchIcon
+                      <LoaderCircleIcon
                         className="size-icon-sm animate-spin motion-reduce:animate-none"
-                        weight="bold"
                         aria-hidden="true"
                       />
                     )}
@@ -246,7 +242,7 @@ export function CliMainPane({
                     aria-label={t('cliMode.agentStoppedDismiss')}
                     className="rounded-md p-1 text-low hover:bg-secondary transition-colors"
                   >
-                    <XIcon className="size-icon-sm" weight="bold" />
+                    <XIcon className="size-icon-sm" />
                   </button>
                 </div>
               )}

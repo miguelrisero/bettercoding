@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CircleNotchIcon, PaperPlaneRightIcon } from '@phosphor-icons/react';
+import { LoaderCircleIcon, SendHorizontalIcon } from 'lucide-react';
 
 import { cliAgentApi } from '@/shared/lib/api';
 import {
@@ -112,13 +112,12 @@ export function CliComposer({ workspaceId }: CliComposerProps) {
             className="flex items-center justify-center size-8 shrink-0 rounded-md text-low hover:text-normal hover:bg-primary transition-colors disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-low"
           >
             {sending ? (
-              <CircleNotchIcon
+              <LoaderCircleIcon
                 className="size-icon-sm animate-spin motion-reduce:animate-none"
-                weight="bold"
                 aria-hidden="true"
               />
             ) : (
-              <PaperPlaneRightIcon className="size-icon-sm" weight="bold" />
+              <SendHorizontalIcon className="size-icon-sm" />
             )}
           </button>
         </div>

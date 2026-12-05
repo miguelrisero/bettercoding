@@ -1,4 +1,4 @@
-import type { Icon } from '@phosphor-icons/react';
+import type { LucideIcon } from 'lucide-react';
 import type { QueryClient } from '@tanstack/react-query';
 import type {
   EditorType,
@@ -34,7 +34,7 @@ export type LogsPanelContent =
 
 // Special icon types for ContextBar
 export type SpecialIconType = 'ide-icon' | 'copy-icon';
-export type ActionIcon = Icon | SpecialIconType;
+export type ActionIcon = LucideIcon | SpecialIconType;
 
 // Dev server state type for visibility context
 export type DevServerState = 'stopped' | 'starting' | 'running' | 'stopping';

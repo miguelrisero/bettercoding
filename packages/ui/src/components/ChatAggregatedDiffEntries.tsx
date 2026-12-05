@@ -1,9 +1,9 @@
 import { useMemo } from 'react';
 import {
-  CaretDownIcon,
-  ArrowSquareUpRightIcon,
+  ChevronDownIcon,
+  SquareArrowUpRightIcon,
   FileIcon as DefaultFileIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 import { ToolStatusDot, type ToolStatusLike } from './ToolStatusDot';
@@ -272,7 +272,7 @@ export function ChatAggregatedDiffEntries({
         <div className="flex-1 flex items-center gap-base min-w-0">
           <span className="relative shrink-0">
             {!isVSCode && isHovered ? (
-              <CaretDownIcon
+              <ChevronDownIcon
                 className={cn(
                   'size-icon-base transition-transform duration-150',
                   !expanded && '-rotate-90'
@@ -302,7 +302,7 @@ export function ChatAggregatedDiffEntries({
               className="shrink-0 p-0.5 rounded hover:bg-muted text-low hover:text-normal transition-colors"
               title={t('conversation.viewInChangesPanel')}
             >
-              <ArrowSquareUpRightIcon className="size-icon-xs" />
+              <SquareArrowUpRightIcon className="size-icon-xs" />
             </button>
           )}
           {hasStats && (
@@ -318,7 +318,7 @@ export function ChatAggregatedDiffEntries({
           )}
         </div>
         {!isVSCode && (
-          <CaretDownIcon
+          <ChevronDownIcon
             className={cn(
               'size-icon-xs shrink-0 text-low transition-transform',
               !expanded && '-rotate-90'

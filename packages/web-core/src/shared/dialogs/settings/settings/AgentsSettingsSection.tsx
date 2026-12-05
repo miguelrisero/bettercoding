@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  SpinnerIcon,
+  LoaderCircleIcon,
   PlusIcon,
-  TrashIcon,
-  DotsThreeIcon,
+  Trash2Icon,
+  EllipsisIcon,
   StarIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -341,10 +341,7 @@ export function AgentsSettingsSection() {
   if (profilesLoading) {
     return (
       <div className="flex items-center justify-center py-8 gap-2">
-        <SpinnerIcon
-          className="size-icon-lg animate-spin text-brand"
-          weight="bold"
-        />
+        <LoaderCircleIcon className="size-icon-lg animate-spin text-brand" />
         <span className="text-normal">{t('settings.agents.loading')}</span>
       </div>
     );
@@ -435,7 +432,7 @@ export function AgentsSettingsSection() {
                     disabled={profilesSaving}
                     title={t('settings.agents.editor.createNew')}
                   >
-                    <PlusIcon className="size-icon-2xs" weight="bold" />
+                    <PlusIcon className="size-icon-2xs" />
                   </button>
                 )
               }
@@ -552,7 +549,7 @@ function ConfigActionsDropdown({
           )}
           onClick={(e) => e.stopPropagation()}
         >
-          <DotsThreeIcon className="size-icon-xs" weight="bold" />
+          <EllipsisIcon className="size-icon-xs" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
@@ -577,7 +574,7 @@ function ConfigActionsDropdown({
           className="text-error focus:text-error"
         >
           <div className="flex items-center gap-half w-full">
-            <TrashIcon className="size-icon-xs mr-base" />
+            <Trash2Icon className="size-icon-xs mr-base" />
             {t('settings.agents.editor.deleteText')}
           </div>
         </DropdownMenuItem>

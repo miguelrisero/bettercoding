@@ -1,10 +1,6 @@
 import { memo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  GithubLogoIcon,
-  CaretUpIcon,
-  CaretDownIcon,
-} from '@phosphor-icons/react';
+import { GithubIcon, ChevronUpIcon, ChevronDownIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Tooltip } from './Tooltip';
 import { FileTreeSearchBar } from './FileTreeSearchBar';
@@ -117,7 +113,7 @@ export const FileTree = memo(function FileTree({
                   className="p-1 rounded hover:bg-panel transition-colors shrink-0 text-low hover:text-normal"
                   aria-label={t('common:fileTree.prevGitHubComment')}
                 >
-                  <CaretUpIcon className="size-icon-sm" />
+                  <ChevronUpIcon className="size-icon-sm" />
                 </button>
               </Tooltip>
               <Tooltip content={t('common:fileTree.nextGitHubComment')}>
@@ -127,7 +123,7 @@ export const FileTree = memo(function FileTree({
                   className="p-1 rounded hover:bg-panel transition-colors shrink-0 text-low hover:text-normal"
                   aria-label={t('common:fileTree.nextGitHubComment')}
                 >
-                  <CaretDownIcon className="size-icon-sm" />
+                  <ChevronDownIcon className="size-icon-sm" />
                 </button>
               </Tooltip>
             </>
@@ -154,7 +150,7 @@ export const FileTree = memo(function FileTree({
                     : t('common:fileTree.showGitHubComments')
                 }
               >
-                <GithubLogoIcon className="size-icon-sm" weight="fill" />
+                <GithubIcon className="size-icon-sm" />
               </button>
             </Tooltip>
           )}

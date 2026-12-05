@@ -4,7 +4,7 @@ import type {
   ArrayFieldTemplateProps,
   ArrayFieldItemTemplateProps,
 } from '@rjsf/utils';
-import { PlusIcon, XIcon } from '@phosphor-icons/react';
+import { PlusIcon, XIcon } from 'lucide-react';
 import { cn } from '@/shared/lib/utils';
 import { useTranslation } from 'react-i18next';
 import { toPrettyCase } from '@/shared/lib/string';
@@ -101,7 +101,7 @@ export const ArrayFieldTemplate = (props: ArrayFieldTemplateProps) => {
             'disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
           )}
         >
-          <PlusIcon className="size-icon-xs" weight="bold" />
+          <PlusIcon className="size-icon-xs" />
           {t('buttons.addItem')}
         </button>
       )}
@@ -130,7 +130,7 @@ export const ArrayFieldItemTemplate = (props: ArrayFieldItemTemplateProps) => {
           )}
           title="Remove item"
         >
-          <XIcon className="size-icon-xs" weight="bold" />
+          <XIcon className="size-icon-xs" />
         </button>
       )}
     </div>

@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  CheckCircleIcon,
+  CircleCheckIcon,
   FolderOpenIcon,
   GitBranchIcon,
-  SpinnerIcon,
-  WarningCircleIcon,
-  WarningIcon,
-  XCircleIcon,
-} from '@phosphor-icons/react';
+  LoaderCircleIcon,
+  CircleAlertIcon,
+  TriangleAlertIcon,
+  CircleXIcon,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { BulkDeleteTarget } from 'shared/types';
 import {
@@ -73,19 +73,12 @@ function OutcomeIcon({
   status: BulkDeleteDialogItemOutcome['status'];
 }) {
   if (status === 'deleted') {
-    return (
-      <CheckCircleIcon className="size-4 shrink-0 text-success" weight="fill" />
-    );
+    return <CircleCheckIcon className="size-4 shrink-0 text-success" />;
   }
   if (status === 'skipped') {
-    return (
-      <WarningCircleIcon
-        className="size-4 shrink-0 text-warning"
-        weight="fill"
-      />
-    );
+    return <CircleAlertIcon className="size-4 shrink-0 text-warning" />;
   }
-  return <XCircleIcon className="size-4 shrink-0 text-error" weight="fill" />;
+  return <CircleXIcon className="size-4 shrink-0 text-error" />;
 }
 
 export function BulkDeleteArchivedWorkspacesDialog({
@@ -263,7 +256,7 @@ export function BulkDeleteArchivedWorkspacesDialog({
       <DialogContent className="sm:max-w-[520px]">
         <DialogHeader>
           <div className="flex items-center gap-base">
-            <WarningIcon className="size-6 shrink-0 text-destructive" />
+            <TriangleAlertIcon className="size-6 shrink-0 text-destructive" />
             <DialogTitle>
               {results
                 ? t('kanban.workspaceSidebar.bulkDeleteResultsTitle', {
@@ -372,7 +365,7 @@ export function BulkDeleteArchivedWorkspacesDialog({
                 <dd className="text-right font-medium tabular-nums text-normal">
                   {isInspecting ? (
                     <span className="inline-flex items-center gap-half text-low">
-                      <SpinnerIcon className="size-4 animate-spin" />
+                      <LoaderCircleIcon className="size-4 animate-spin" />
                       {t('kanban.workspaceSidebar.bulkDeleteInspecting', {
                         defaultValue: 'Inspecting…',
                       })}
@@ -505,7 +498,7 @@ export function BulkDeleteArchivedWorkspacesDialog({
                 }
               >
                 {isDeleting && (
-                  <SpinnerIcon className="mr-half size-4 animate-spin" />
+                  <LoaderCircleIcon className="mr-half size-4 animate-spin" />
                 )}
                 {isDeleting
                   ? t('kanban.workspaceSidebar.bulkDeleteRemoving', {

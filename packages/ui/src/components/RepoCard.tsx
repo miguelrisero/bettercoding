@@ -2,18 +2,18 @@ import { useMemo, type ReactNode } from 'react';
 import {
   GitBranchIcon,
   GitPullRequestIcon,
-  ArrowsClockwiseIcon,
+  RefreshCwIcon,
   ArrowUpIcon,
   ArrowDownIcon,
   CrosshairIcon,
-  ArrowSquareOutIcon,
+  ExternalLinkIcon,
   GitMergeIcon,
-  CheckCircleIcon,
-  SpinnerGapIcon,
-  WarningCircleIcon,
-  DotsThreeIcon,
+  CircleCheckIcon,
+  LoaderCircleIcon,
+  CircleAlertIcon,
+  EllipsisIcon,
   LinkIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   DropdownMenu,
@@ -140,10 +140,7 @@ export function RepoCard({
                   >
                     {t('git.actions.changeTarget')}
                   </DropdownMenuItem>
-                  <DropdownMenuItem
-                    icon={ArrowsClockwiseIcon}
-                    onClick={onRebase}
-                  >
+                  <DropdownMenuItem icon={RefreshCwIcon} onClick={onRebase}>
                     {t('rebase.common.action')}
                   </DropdownMenuItem>
                 </>
@@ -155,13 +152,13 @@ export function RepoCard({
         {/* Commits ahead/behind indicators */}
         {commitsAhead > 0 && (
           <span className="inline-flex items-center gap-0.5 text-xs text-success shrink-0">
-            <ArrowUpIcon className="size-icon-xs" weight="bold" />
+            <ArrowUpIcon className="size-icon-xs" />
             <span className="font-medium">{commitsAhead}</span>
           </span>
         )}
         {commitsBehind > 0 && (
           <span className="inline-flex items-center gap-0.5 text-xs text-error shrink-0">
-            <ArrowDownIcon className="size-icon-xs" weight="bold" />
+            <ArrowDownIcon className="size-icon-xs" />
             <span className="font-medium">{commitsBehind}</span>
           </span>
         )}
@@ -171,7 +168,7 @@ export function RepoCard({
           className="flex items-center justify-center p-1.5 rounded hover:bg-tertiary text-low hover:text-base transition-colors shrink-0"
           title={tCommon('workspaces.more')}
         >
-          <DotsThreeIcon className="size-icon-base" weight="bold" />
+          <EllipsisIcon className="size-icon-base" />
         </button>
       </div>
 
@@ -184,13 +181,13 @@ export function RepoCard({
                 onClick={() => window.open(prUrl, '_blank')}
                 className="inline-flex items-center gap-half px-base py-half rounded-sm bg-panel text-success hover:bg-tertiary text-sm font-medium transition-colors"
               >
-                <CheckCircleIcon className="size-icon-xs" weight="fill" />
+                <CircleCheckIcon className="size-icon-xs" />
                 {t('git.pr.merged', { prNumber })}
-                <ArrowSquareOutIcon className="size-icon-xs" weight="bold" />
+                <ExternalLinkIcon className="size-icon-xs" />
               </button>
             ) : (
               <span className="inline-flex items-center gap-half px-base py-half rounded-sm bg-panel text-success text-sm font-medium">
-                <CheckCircleIcon className="size-icon-xs" weight="fill" />
+                <CircleCheckIcon className="size-icon-xs" />
                 {t('git.pr.merged', { prNumber })}
               </span>
             )
@@ -199,13 +196,13 @@ export function RepoCard({
               onClick={() => window.open(prUrl, '_blank')}
               className="inline-flex items-center gap-half px-base py-half rounded-sm bg-panel text-normal hover:bg-tertiary text-sm font-medium transition-colors"
             >
-              <GitPullRequestIcon className="size-icon-xs" weight="fill" />
+              <GitPullRequestIcon className="size-icon-xs" />
               {t('git.pr.open', { number: prNumber })}
-              <ArrowSquareOutIcon className="size-icon-xs" weight="bold" />
+              <ExternalLinkIcon className="size-icon-xs" />
             </button>
           ) : (
             <span className="inline-flex items-center gap-half px-base py-half rounded-sm bg-panel text-normal text-sm font-medium">
-              <GitPullRequestIcon className="size-icon-xs" weight="fill" />
+              <GitPullRequestIcon className="size-icon-xs" />
               {t('git.pr.open', { number: prNumber })}
             </span>
           )}
@@ -226,13 +223,13 @@ export function RepoCard({
               }`}
             >
               {isPushPending ? (
-                <SpinnerGapIcon className="size-icon-xs animate-spin" />
+                <LoaderCircleIcon className="size-icon-xs animate-spin" />
               ) : isPushSuccess ? (
-                <CheckCircleIcon className="size-icon-xs" weight="fill" />
+                <CircleCheckIcon className="size-icon-xs" />
               ) : isPushError ? (
-                <WarningCircleIcon className="size-icon-xs" weight="fill" />
+                <CircleAlertIcon className="size-icon-xs" />
               ) : (
-                <ArrowUpIcon className="size-icon-xs" weight="bold" />
+                <ArrowUpIcon className="size-icon-xs" />
               )}
               {isPushPending
                 ? t('git.states.pushing')

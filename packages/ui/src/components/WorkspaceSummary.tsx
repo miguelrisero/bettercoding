@@ -1,12 +1,12 @@
 import {
-  PushPinIcon,
+  PinIcon,
   HandIcon,
   TriangleIcon,
   PlayIcon,
   CircleIcon,
   GitPullRequestIcon,
-  DotsThreeIcon,
-} from '@phosphor-icons/react';
+  EllipsisIcon,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 import { RunningDots } from './RunningDots';
@@ -164,7 +164,7 @@ export function WorkspaceSummary({
             {hasRunningDevServer && (
               <PlayIcon
                 className="size-icon-xs text-brand shrink-0"
-                weight="fill"
+                fill="currentColor"
               />
             )}
 
@@ -172,7 +172,7 @@ export function WorkspaceSummary({
             {!isRunning && isFailed && (
               <TriangleIcon
                 className="size-icon-xs text-error shrink-0"
-                weight="fill"
+                fill="currentColor"
               />
             )}
 
@@ -193,10 +193,7 @@ export function WorkspaceSummary({
             {!statusTag &&
               isRunning &&
               (hasPendingApproval ? (
-                <HandIcon
-                  className="size-icon-xs text-brand shrink-0"
-                  weight="fill"
-                />
+                <HandIcon className="size-icon-xs text-brand shrink-0" />
               ) : (
                 <RunningDots />
               ))}
@@ -205,30 +202,21 @@ export function WorkspaceSummary({
             {!statusTag && hasUnseenActivity && !isRunning && !isFailed && (
               <CircleIcon
                 className="size-icon-xs text-brand shrink-0"
-                weight="fill"
+                fill="currentColor"
               />
             )}
 
             {/* PR status icon */}
             {prStatus === 'open' && (
-              <GitPullRequestIcon
-                className="size-icon-xs text-success shrink-0"
-                weight="fill"
-              />
+              <GitPullRequestIcon className="size-icon-xs text-success shrink-0" />
             )}
             {prStatus === 'merged' && (
-              <GitPullRequestIcon
-                className="size-icon-xs text-merged shrink-0"
-                weight="fill"
-              />
+              <GitPullRequestIcon className="size-icon-xs text-merged shrink-0" />
             )}
 
             {/* Pin icon */}
             {isPinned && (
-              <PushPinIcon
-                className="size-icon-xs text-brand shrink-0"
-                weight="fill"
-              />
+              <PinIcon className="size-icon-xs text-brand shrink-0" />
             )}
 
             {/* Time elapsed OR "Draft" label (when not running) */}
@@ -269,7 +257,7 @@ export function WorkspaceSummary({
               className="p-1.5 rounded-sm text-low hover:text-normal hover:bg-panel"
               title={t('workspaces.more')}
             >
-              <DotsThreeIcon className="size-5" weight="bold" />
+              <EllipsisIcon className="size-5" />
             </button>
           </div>
         </div>

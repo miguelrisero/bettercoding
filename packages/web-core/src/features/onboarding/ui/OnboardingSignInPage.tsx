@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckIcon, XIcon } from '@phosphor-icons/react';
+import { CheckIcon, XIcon } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import {
@@ -359,20 +359,14 @@ export function OnboardingSignInPage() {
                         <td className="px-base py-half align-top border-l border-border text-center">
                           {row.signedIn ? (
                             <>
-                              <CheckIcon
-                                className="size-icon-xs text-success inline"
-                                weight="bold"
-                              />
+                              <CheckIcon className="size-icon-xs text-success inline" />
                               <span className="sr-only">
                                 {t('onboardingSignIn.yes')}
                               </span>
                             </>
                           ) : (
                             <>
-                              <XIcon
-                                className="size-icon-xs text-warning inline"
-                                weight="bold"
-                              />
+                              <XIcon className="size-icon-xs text-warning inline" />
                               <span className="sr-only">
                                 {t('onboardingSignIn.no')}
                               </span>
@@ -382,20 +376,14 @@ export function OnboardingSignInPage() {
                         <td className="px-base py-half align-top border-l border-border text-center">
                           {row.skip ? (
                             <>
-                              <CheckIcon
-                                className="size-icon-xs text-success inline"
-                                weight="bold"
-                              />
+                              <CheckIcon className="size-icon-xs text-success inline" />
                               <span className="sr-only">
                                 {t('onboardingSignIn.yes')}
                               </span>
                             </>
                           ) : (
                             <>
-                              <XIcon
-                                className="size-icon-xs text-warning inline"
-                                weight="bold"
-                              />
+                              <XIcon className="size-icon-xs text-warning inline" />
                               <span className="sr-only">
                                 {t('onboardingSignIn.no')}
                               </span>

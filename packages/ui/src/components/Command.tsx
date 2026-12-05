@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Command as CommandPrimitive } from 'cmdk';
-import { MagnifyingGlassIcon } from '@phosphor-icons/react';
+import { SearchIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Dialog, DialogContent, DialogTitle } from './Dialog';
 
@@ -54,10 +54,7 @@ const CommandInput = React.forwardRef<
     className="flex flex-1 items-center border-b border-border px-base"
     cmdk-input-wrapper=""
   >
-    <MagnifyingGlassIcon
-      className="mr-base h-4 w-4 shrink-0 text-low"
-      weight="bold"
-    />
+    <SearchIcon className="mr-base h-4 w-4 shrink-0 text-low" />
     <CommandPrimitive.Input
       ref={ref}
       className={cn(
