@@ -1,10 +1,10 @@
 import { useMemo } from 'react';
 import {
-  StackIcon,
-  SlidersIcon,
-  SquaresFourIcon,
+  LayersIcon,
+  SlidersVerticalIcon,
+  LayoutGridIcon,
   GitBranchIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import type { Workspace } from 'shared/types';
 import { Pages } from '@/shared/command-bar/actions/pages';
 import type {
@@ -28,12 +28,12 @@ export interface ResolvedCommandBarPage {
 }
 
 const PAGE_ICONS = {
-  root: SquaresFourIcon,
-  workspaceActions: StackIcon,
-  diffOptions: SlidersIcon,
-  viewOptions: SquaresFourIcon,
+  root: LayoutGridIcon,
+  workspaceActions: LayersIcon,
+  diffOptions: SlidersVerticalIcon,
+  viewOptions: LayoutGridIcon,
   repoActions: GitBranchIcon,
-} as const satisfies Record<StaticPageId, typeof StackIcon>;
+} as const satisfies Record<StaticPageId, typeof LayersIcon>;
 
 function expandGroupItems(
   items: CommandBarGroupItem[],

@@ -1,5 +1,5 @@
 import { useNavigate } from '@tanstack/react-router';
-import { BellIcon } from '@phosphor-icons/react';
+import { BellIcon } from 'lucide-react';
 import { cn } from '@bettercoding/ui/lib/cn';
 import { Tooltip } from '@bettercoding/ui/components/Tooltip';
 import { useNotifications } from '@/shared/hooks/useNotifications';
@@ -23,7 +23,7 @@ export function AppBarNotificationBellContainer() {
         )}
         aria-label="Notifications"
       >
-        <BellIcon className="w-5 h-5" weight="bold" />
+        <BellIcon className="w-5 h-5" />
         {unseenCount > 0 && (
           <span className="absolute -top-2 -right-1 min-w-[18px] h-[18px] px-1 flex items-center justify-center rounded-full bg-brand-secondary text-[10px] font-medium text-on-brand">
             {unseenCount > 99 ? '99+' : unseenCount}

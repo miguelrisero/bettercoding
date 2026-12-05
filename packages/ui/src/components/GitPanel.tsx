@@ -1,4 +1,4 @@
-import { GitBranchIcon } from '@phosphor-icons/react';
+import { GitBranchIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 import { RepoCard, type RepoAction } from './RepoCard';
@@ -88,7 +88,7 @@ export function GitPanel({
         ))}
         <div className="bg-primary flex flex-col gap-base w-full p-base rounded-sm my-base">
           <div className="flex gap-base items-center">
-            <GitBranchIcon className="size-icon-md text-base" weight="fill" />
+            <GitBranchIcon className="size-icon-md text-base" />
             <p className="font-medium truncate">
               {t('common:sections.workingBranch')}
             </p>

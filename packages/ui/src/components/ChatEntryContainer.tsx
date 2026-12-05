@@ -1,12 +1,12 @@
 import { ComponentType, type KeyboardEvent } from 'react';
 import {
-  CaretDownIcon,
+  ChevronDownIcon,
   UserIcon,
   ListChecksIcon,
-  GearIcon,
-  RobotIcon,
-  IconProps,
-} from '@phosphor-icons/react';
+  SettingsIcon,
+  BotIcon,
+  type LucideProps,
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 
 type Variant = 'user' | 'assistant' | 'plan' | 'plan_denied' | 'system';
@@ -16,7 +16,7 @@ export interface ChatEntryStatusLike {
 }
 
 interface VariantConfig {
-  icon: ComponentType<IconProps>;
+  icon: ComponentType<LucideProps>;
   border: string;
   headerBg: string;
   bg: string;
@@ -30,7 +30,7 @@ const variantConfig: Record<Variant, VariantConfig> = {
     bg: '',
   },
   assistant: {
-    icon: RobotIcon,
+    icon: BotIcon,
     border: 'border-border',
     headerBg: '',
     bg: '',
@@ -48,7 +48,7 @@ const variantConfig: Record<Variant, VariantConfig> = {
     bg: 'bg-error/10',
   },
   system: {
-    icon: GearIcon,
+    icon: SettingsIcon,
     border: 'border-border',
     headerBg: 'bg-gray-50 dark:bg-gray-900/30',
     bg: '',
@@ -123,7 +123,7 @@ export function ChatEntryContainer({
         )}
         {headerRight}
         {onToggle && (
-          <CaretDownIcon
+          <ChevronDownIcon
             className={cn(
               'size-icon-xs shrink-0 text-low transition-transform',
               !expanded && '-rotate-90'

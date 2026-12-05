@@ -1,5 +1,5 @@
 import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu';
-import { CaretDownIcon, CheckIcon, type Icon } from '@phosphor-icons/react';
+import { ChevronDownIcon, CheckIcon, type LucideIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import {
   DropdownMenu,
@@ -10,7 +10,7 @@ import {
 export interface SplitButtonOption<T extends string> {
   value: T;
   label: string;
-  icon?: Icon;
+  icon?: LucideIcon;
 }
 
 interface SplitButtonProps<T extends string = string> {
@@ -57,7 +57,7 @@ export function SplitButton<T extends string>({
               'rounded-r-sm'
             )}
           >
-            <CaretDownIcon className="size-icon-xs text-low" weight="bold" />
+            <ChevronDownIcon className="size-icon-xs text-low" />
           </DropdownMenuPrimitive.Trigger>
           <DropdownMenuContent align="end">
             {options.map((option) => (

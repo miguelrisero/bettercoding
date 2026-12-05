@@ -4,12 +4,12 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react';
-import type { Icon } from '@phosphor-icons/react';
+import type { LucideIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Tooltip } from './Tooltip';
 
 interface ContextBarButtonProps {
-  icon: Icon;
+  icon: LucideIcon;
   label: string;
   iconClassName?: string;
   onClick?: () => void;
@@ -35,10 +35,7 @@ const ContextBarButton = forwardRef<HTMLButtonElement, ContextBarButtonProps>(
         onClick={onClick}
         disabled={disabled}
       >
-        <IconComponent
-          className={cn('size-icon-base', iconClassName)}
-          weight="bold"
-        />
+        <IconComponent className={cn('size-icon-base', iconClassName)} />
       </button>
     );
   }
@@ -74,7 +71,7 @@ export interface ContextBarActionItem {
   label: string;
   tooltip?: string;
   shortcut?: string;
-  icon?: Icon;
+  icon?: LucideIcon;
   iconClassName?: string;
   disabled?: boolean;
   onClick?: () => void;

@@ -47,10 +47,10 @@ import {
 import {
   FunnelIcon,
   GitPullRequestIcon,
-  SortAscendingIcon,
-  SortDescendingIcon,
+  ArrowUpNarrowWideIcon,
+  ArrowDownWideNarrowIcon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { useRemoteCloudHostsAppBarModel } from '@/shared/hooks/useRemoteCloudHosts';
 import { workspacesApi } from '@/shared/lib/api';
 import { isArchivedRecently } from '@/shared/lib/archiveBuckets';
@@ -567,8 +567,8 @@ export function WorkspacesSidebarContainer({
           <IconButton
             icon={
               workspaceSort.sortOrder === 'asc'
-                ? SortAscendingIcon
-                : SortDescendingIcon
+                ? ArrowUpNarrowWideIcon
+                : ArrowDownWideNarrowIcon
             }
             onClick={() => setIsSortDialogOpen(true)}
             aria-label={sortDialogTitle}

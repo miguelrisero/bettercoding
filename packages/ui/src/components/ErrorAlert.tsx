@@ -1,4 +1,4 @@
-import { XIcon } from '@phosphor-icons/react';
+import { XIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 
 const splitLines = (value: string): string[] => value.split(/\r\n|\r|\n/);
@@ -39,7 +39,7 @@ export function ErrorAlert({
           aria-label={dismissLabel ?? 'Dismiss error'}
           className="absolute right-half top-half rounded-sm p-[2px] text-error/90 hover:bg-error/15 hover:text-error transition-colors"
         >
-          <XIcon className="size-icon-xs" weight="bold" />
+          <XIcon className="size-icon-xs" />
         </button>
       )}
     </div>

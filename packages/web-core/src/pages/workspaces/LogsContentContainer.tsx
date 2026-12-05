@@ -8,7 +8,7 @@ import {
 import { useLogStream } from '@/shared/hooks/useLogStream';
 import { useLogsPanel } from '@/shared/hooks/useLogsPanel';
 import { TerminalPanelContainer } from '@/shared/components/TerminalPanelContainer';
-import { ArrowsInSimpleIcon } from '@phosphor-icons/react';
+import { Minimize2Icon } from 'lucide-react';
 
 export type LogsPanelContent =
   | { type: 'process'; processId: string }
@@ -115,7 +115,7 @@ export function LogsContentContainer({ className }: LogsContentContainerProps) {
             className="text-low hover:text-normal transition-colors"
             title={t('actions.collapse')}
           >
-            <ArrowsInSimpleIcon className="size-icon-sm" weight="bold" />
+            <Minimize2Icon className="size-icon-sm" />
           </button>
         </div>
         <div className="flex-1 flex min-h-0 border-t border-border">

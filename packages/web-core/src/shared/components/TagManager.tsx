@@ -1,7 +1,11 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { PlusIcon, PencilSimpleIcon, TrashIcon } from '@phosphor-icons/react';
-import { SpinnerGap } from '@phosphor-icons/react';
+import {
+  PlusIcon,
+  PencilIcon,
+  Trash2Icon,
+  LoaderCircleIcon,
+} from 'lucide-react';
 import { tagsApi } from '@/shared/lib/api';
 import { TagEditDialog } from '@/shared/dialogs/shared/TagEditDialog';
 import { PrimaryButton } from '@bettercoding/ui/components/PrimaryButton';
@@ -71,7 +75,7 @@ export function TagManager() {
   if (loading) {
     return (
       <div className="flex items-center justify-center py-8">
-        <SpinnerGap className="h-8 w-8 animate-spin" />
+        <LoaderCircleIcon className="h-8 w-8 animate-spin" />
       </div>
     );
   }
@@ -132,7 +136,7 @@ export function TagManager() {
                     <td className="p-2">
                       <div className="flex justify-end gap-1">
                         <IconButton
-                          icon={PencilSimpleIcon}
+                          icon={PencilIcon}
                           aria-label="edit"
                           onClick={() => handleOpenDialog(tag)}
                           title={t(
@@ -140,7 +144,7 @@ export function TagManager() {
                           )}
                         />
                         <IconButton
-                          icon={TrashIcon}
+                          icon={Trash2Icon}
                           aria-label="delete"
                           onClick={() => handleDelete(tag)}
                           title={t(

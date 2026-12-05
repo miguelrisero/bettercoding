@@ -1,5 +1,5 @@
 import { FieldProps } from '@rjsf/utils';
-import { PlusIcon, XIcon } from '@phosphor-icons/react';
+import { PlusIcon, XIcon } from 'lucide-react';
 import { useState, useCallback, useMemo } from 'react';
 import { cn } from '@/shared/lib/utils';
 
@@ -97,7 +97,7 @@ export function KeyValueField({
             )}
             aria-label={`Remove ${key}`}
           >
-            <XIcon className="size-icon-xs" weight="bold" />
+            <XIcon className="size-icon-xs" />
           </button>
         </div>
       ))}
@@ -138,7 +138,7 @@ export function KeyValueField({
           )}
           aria-label="Add environment variable"
         >
-          <PlusIcon className="size-icon-xs" weight="bold" />
+          <PlusIcon className="size-icon-xs" />
         </button>
       </div>
     </div>

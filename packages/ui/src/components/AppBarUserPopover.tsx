@@ -1,11 +1,11 @@
 import {
-  BuildingsIcon,
+  Building2Icon,
   CheckIcon,
-  GearIcon,
-  SignInIcon,
-  SignOutIcon,
+  SettingsIcon,
+  LogInIcon,
+  LogOutIcon,
   UserIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 import {
@@ -73,17 +73,17 @@ export function AppBarUserPopover({
             )}
             aria-label="Sign in"
           >
-            <UserIcon className="size-icon-sm" weight="bold" />
+            <UserIcon className="size-icon-sm" />
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent side="right" align="end" className="min-w-[200px]">
-          <DropdownMenuItem icon={SignInIcon} onClick={onSignIn}>
+          <DropdownMenuItem icon={LogInIcon} onClick={onSignIn}>
             {t('signIn')}
           </DropdownMenuItem>
           {onSettings && (
             <>
               <DropdownMenuSeparator />
-              <DropdownMenuItem icon={GearIcon} onClick={onSettings}>
+              <DropdownMenuItem icon={SettingsIcon} onClick={onSettings}>
                 {settingsLabel}
               </DropdownMenuItem>
             </>
@@ -116,7 +116,7 @@ export function AppBarUserPopover({
               onError={onAvatarError}
             />
           ) : (
-            <UserIcon className="size-icon-sm" weight="bold" />
+            <UserIcon className="size-icon-sm" />
           )}
         </button>
       </DropdownMenuTrigger>
@@ -126,7 +126,7 @@ export function AppBarUserPopover({
         {organizations.map((org) => (
           <DropdownMenuItem
             key={org.id}
-            icon={org.id === selectedOrgId ? CheckIcon : BuildingsIcon}
+            icon={org.id === selectedOrgId ? CheckIcon : Building2Icon}
             onClick={() => onOrgSelect(org.id)}
             className={cn(org.id === selectedOrgId && 'bg-brand/10', 'group')}
           >
@@ -143,7 +143,7 @@ export function AppBarUserPopover({
                   className="sm:opacity-0 sm:group-hover:opacity-100 p-1 rounded hover:bg-secondary transition-opacity shrink-0"
                   aria-label={t('orgSwitcher.orgSettings')}
                 >
-                  <GearIcon className="size-icon-xs" weight="bold" />
+                  <SettingsIcon className="size-icon-xs" />
                 </button>
               )}
             </span>
@@ -152,13 +152,13 @@ export function AppBarUserPopover({
         {onSettings && (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuItem icon={GearIcon} onClick={onSettings}>
+            <DropdownMenuItem icon={SettingsIcon} onClick={onSettings}>
               {settingsLabel}
             </DropdownMenuItem>
           </>
         )}
         <DropdownMenuSeparator />
-        <DropdownMenuItem icon={SignOutIcon} onClick={onLogout}>
+        <DropdownMenuItem icon={LogOutIcon} onClick={onLogout}>
           {t('signOut')}
         </DropdownMenuItem>
       </DropdownMenuContent>

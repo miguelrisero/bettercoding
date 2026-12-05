@@ -1,9 +1,4 @@
-import {
-  TerminalIcon,
-  GearIcon,
-  CodeIcon,
-  GlobeIcon,
-} from '@phosphor-icons/react';
+import { TerminalIcon, SettingsIcon, CodeIcon, GlobeIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { RunningDots } from './RunningDots';
 
@@ -40,7 +35,7 @@ function getRunReasonIcon(runReason: string): typeof TerminalIcon {
     case 'setupscript':
     case 'cleanupscript':
     case 'archivescript':
-      return GearIcon;
+      return SettingsIcon;
     case 'devserver':
       return GlobeIcon;
     default:
@@ -105,10 +100,7 @@ export function ProcessListItem({
         className
       )}
     >
-      <IconComponent
-        className="size-icon-sm flex-shrink-0 text-low"
-        weight="regular"
-      />
+      <IconComponent className="size-icon-sm flex-shrink-0 text-low" />
       {isRunning ? (
         <RunningDots />
       ) : (

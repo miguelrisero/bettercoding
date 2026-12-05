@@ -1,9 +1,9 @@
-import { SpinnerIcon, type Icon } from '@phosphor-icons/react';
+import { LoaderCircleIcon, type LucideIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 
 interface PrimaryButtonProps {
   variant?: 'default' | 'secondary' | 'tertiary';
-  actionIcon?: Icon | 'spinner';
+  actionIcon?: LucideIcon | 'spinner';
   value?: string;
   onClick?: () => void;
   disabled?: boolean;
@@ -42,9 +42,9 @@ export function PrimaryButton({
       {children}
       {ActionIcon ? (
         ActionIcon === 'spinner' ? (
-          <SpinnerIcon className={'size-icon-sm animate-spin'} weight="bold" />
+          <LoaderCircleIcon className={'size-icon-sm animate-spin'} />
         ) : (
-          <ActionIcon className={'size-icon-xs'} weight="bold" />
+          <ActionIcon className={'size-icon-xs'} />
         )
       ) : null}
     </button>

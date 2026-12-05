@@ -2,7 +2,7 @@ import { useTranslation } from 'react-i18next';
 import { useWorkspaceContext } from '@/shared/hooks/useWorkspaceContext';
 import { useWorkspaceNotes } from '@/features/workspace/model/hooks/useWorkspaceNotes';
 import WYSIWYGEditor from '@/shared/components/WYSIWYGEditor';
-import { SpinnerIcon } from '@phosphor-icons/react';
+import { LoaderCircleIcon } from 'lucide-react';
 
 export function WorkspaceNotesContainer() {
   const { t } = useTranslation('common');
@@ -22,7 +22,7 @@ export function WorkspaceNotesContainer() {
   if (isLoading) {
     return (
       <div className="flex items-center justify-center flex-1 p-base">
-        <SpinnerIcon className="animate-spin h-5 w-5 text-low" />
+        <LoaderCircleIcon className="animate-spin h-5 w-5 text-low" />
       </div>
     );
   }

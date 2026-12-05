@@ -1,10 +1,10 @@
 import { forwardRef } from 'react';
 import {
-  ListMagnifyingGlassIcon,
-  TerminalWindowIcon,
+  TextSearchIcon,
+  SquareTerminalIcon,
   FileTextIcon,
   GlobeIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 import { ToolStatusDot, type ToolStatusLike } from './ToolStatusDot';
 
@@ -52,16 +52,16 @@ export const ChatToolSummary = forwardRef<
 
   // Determine icon based on action type or tool name
   const getIcon = () => {
-    if (toolName === 'Bash') return TerminalWindowIcon;
+    if (toolName === 'Bash') return SquareTerminalIcon;
     switch (actionType) {
       case 'file_read':
         return FileTextIcon;
       case 'search':
-        return ListMagnifyingGlassIcon;
+        return TextSearchIcon;
       case 'web_fetch':
         return GlobeIcon;
       default:
-        return ListMagnifyingGlassIcon;
+        return TextSearchIcon;
     }
   };
   const Icon = getIcon();

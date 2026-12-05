@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { ReportTab, ReportTabs } from 'shared/types';
 import * as Dialog from '@radix-ui/react-dialog';
-import { ArrowsOutSimpleIcon, XIcon } from '@phosphor-icons/react';
+import { Maximize2Icon, XIcon } from 'lucide-react';
 import { useHostId } from '@/shared/providers/HostIdProvider';
 import { useJsonPatchWsStream } from '@/shared/hooks/useJsonPatchWsStream';
 import { formatRelativeTime } from '@/shared/lib/date';
@@ -256,7 +256,7 @@ function Reports({
                           title="Expand reports"
                           className={`flex min-h-8 items-center gap-1 rounded px-half hover:bg-primary hover:text-high ${focusRing}`}
                         >
-                          <ArrowsOutSimpleIcon aria-hidden className="size-4" />
+                          <Maximize2Icon aria-hidden className="size-4" />
                           Expand
                         </button>
                       </Dialog.Trigger>

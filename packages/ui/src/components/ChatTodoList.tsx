@@ -1,6 +1,11 @@
 import { useTranslation } from 'react-i18next';
-import { ListChecksIcon, CaretDownIcon } from '@phosphor-icons/react';
-import { Circle, Check, CircleDot } from 'lucide-react';
+import {
+  Circle,
+  Check,
+  CircleDot,
+  ListChecksIcon,
+  ChevronDownIcon,
+} from 'lucide-react';
 import { cn } from '../lib/cn';
 
 export interface TodoItemLike {
@@ -37,7 +42,7 @@ export function ChatTodoList({ todos, expanded, onToggle }: ChatTodoListProps) {
       >
         <ListChecksIcon className="shrink-0 size-icon-base" />
         <span className="flex-1">{t('conversation.updatedTodos')}</span>
-        <CaretDownIcon
+        <ChevronDownIcon
           className={cn(
             'shrink-0 size-icon-base transition-transform',
             expanded && 'rotate-180'

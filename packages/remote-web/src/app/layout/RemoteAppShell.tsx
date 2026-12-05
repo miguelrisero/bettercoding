@@ -6,7 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
-import { XIcon, PlusIcon, HouseIcon, LinkIcon } from "@phosphor-icons/react";
+import { XIcon, PlusIcon, HouseIcon, LinkIcon } from "lucide-react";
 import { MobileDrawer } from "@bettercoding/ui/components/MobileDrawer";
 import { Tooltip } from "@bettercoding/ui/components/Tooltip";
 import { useIsMobile } from "@/shared/hooks/useIsMobile";
@@ -161,7 +161,7 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
                 className="flex items-center justify-center w-10 h-10 rounded-lg bg-primary text-normal hover:bg-brand/10 cursor-pointer"
                 aria-label="Home"
               >
-                <HouseIcon className="size-icon-base" weight="bold" />
+                <HouseIcon className="size-icon-base" />
               </button>
             </Tooltip>
 
@@ -218,7 +218,7 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
                   className="flex items-center justify-center w-10 h-10 rounded-lg bg-primary text-muted hover:text-normal hover:bg-tertiary cursor-pointer"
                   aria-label="Pair a remote device"
                 >
-                  <LinkIcon className="size-icon-base" weight="bold" />
+                  <LinkIcon className="size-icon-base" />
                 </button>
               </Tooltip>
             )}
@@ -246,7 +246,7 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
                 onClick={() => setIsDrawerOpen(false)}
                 className="p-1 rounded-sm text-low hover:text-normal cursor-pointer"
               >
-                <XIcon className="h-4 w-4" weight="bold" />
+                <XIcon className="h-4 w-4" />
               </button>
             </div>
 

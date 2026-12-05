@@ -1,5 +1,5 @@
 import { type ReactNode, useRef } from 'react';
-import { CheckIcon, PaperclipIcon, XIcon } from '@phosphor-icons/react';
+import { CheckIcon, PaperclipIcon, XIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Checkbox } from './Checkbox';
 import { ChatBoxBase, VisualVariant, type DropzoneProps } from './ChatBoxBase';
@@ -228,7 +228,7 @@ export function CreateChatBox<TExecutor extends string = string>({
                   className="inline-flex items-center text-low hover:text-error transition-colors disabled:cursor-not-allowed disabled:opacity-50"
                   aria-label={`Remove link to ${linkedIssue.simpleId}`}
                 >
-                  <XIcon className="size-icon-xs" weight="bold" />
+                  <XIcon className="size-icon-xs" />
                 </button>
               </div>
             </>

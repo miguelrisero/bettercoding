@@ -3,14 +3,14 @@ import { useTranslation } from 'react-i18next';
 import type { LocalAttachmentMetadata } from './WorkspaceContext';
 import { cn } from '../lib/cn';
 import {
-  DotsThreeIcon,
-  SmileyIcon,
+  EllipsisIcon,
+  SmileIcon,
   ArrowUpIcon,
-  PencilSimpleIcon,
-  TrashIcon,
-  ArrowBendUpLeftIcon,
+  PencilIcon,
+  Trash2Icon,
+  CornerUpLeftIcon,
   PaperclipIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import {
   Tooltip,
   TooltipContent,
@@ -230,7 +230,7 @@ export function IssueCommentsSection({
                 'disabled:opacity-50 disabled:cursor-not-allowed'
               )}
             >
-              <ArrowUpIcon size={12} weight="bold" />
+              <ArrowUpIcon size={12} />
             </button>
           </div>
           {dropzoneProps?.isDragActive && (
@@ -299,15 +299,15 @@ function CommentItem({
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button className="size-5 flex items-center justify-center text-low hover:text-normal">
-                <DotsThreeIcon size={16} weight="bold" />
+                <EllipsisIcon size={16} />
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem icon={PencilSimpleIcon} onSelect={onStartEdit}>
+              <DropdownMenuItem icon={PencilIcon} onSelect={onStartEdit}>
                 {t('buttons.edit')}
               </DropdownMenuItem>
               <DropdownMenuItem
-                icon={TrashIcon}
+                icon={Trash2Icon}
                 variant="destructive"
                 onSelect={onDelete}
               >
@@ -392,7 +392,7 @@ function CommentItem({
             type="button"
             className="size-6 flex items-center justify-center text-low hover:text-normal rounded-sm hover:bg-secondary transition-colors"
           >
-            <SmileyIcon size={16} />
+            <SmileIcon size={16} />
           </button>
         </EmojiPicker>
 
@@ -402,7 +402,7 @@ function CommentItem({
           onClick={onReply}
           className="flex items-center gap-half text-low hover:text-normal transition-colors"
         >
-          <ArrowBendUpLeftIcon size={16} />
+          <CornerUpLeftIcon size={16} />
           <span className="font-light">{t('buttons.reply')}</span>
         </button>
       </div>

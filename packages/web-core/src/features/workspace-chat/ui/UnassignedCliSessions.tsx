@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CaretDownIcon, TerminalWindowIcon } from '@phosphor-icons/react';
+import { ChevronDownIcon, SquareTerminalIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { UnassignedCliSession } from 'shared/types';
 
@@ -108,7 +108,7 @@ export function UnassignedCliSessions({
           count: sessions.length,
         })}
       >
-        <TerminalWindowIcon className="size-icon-xs" aria-hidden="true" />
+        <SquareTerminalIcon className="size-icon-xs" aria-hidden="true" />
         <span>{t('conversation.quarantine.affordance')}</span>
         <Badge
           variant="secondary"
@@ -143,7 +143,7 @@ export function UnassignedCliSessions({
                 onClick={() => setShowAgents((value) => !value)}
                 className="flex w-full items-center gap-half text-xs text-low"
               >
-                <CaretDownIcon
+                <ChevronDownIcon
                   className={cn(
                     'size-3 transition-transform',
                     !showAgents && '-rotate-90'

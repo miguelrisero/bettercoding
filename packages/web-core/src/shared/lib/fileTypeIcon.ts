@@ -33,7 +33,7 @@ import {
   PostgreSQL,
   GraphQL,
 } from 'developer-icons';
-import { FileIcon, FileMd, FileCss } from '@phosphor-icons/react';
+import { FileIcon, FileTextIcon, FileCodeIcon } from 'lucide-react';
 
 // Match the DeveloperIconProps from developer-icons
 interface DeveloperIconProps extends Partial<SVGProps<SVGElement>> {
@@ -60,17 +60,17 @@ function iconWithVariants(
   return { light: lightIcon, dark: darkIcon };
 }
 
-// Wrapper for FileMd from phosphor
+// Wrapper for Lucide FileTextIcon (markdown files)
 const FileMdWrapper: DeveloperIcon = ({ size, ...props }) => {
-  return createElement(FileMd, {
+  return createElement(FileTextIcon, {
     size,
     ...(props as object),
   }) as unknown as FunctionComponentElement<DeveloperIconProps>;
 };
 
-// Wrapper for FileCss from phosphor
+// Wrapper for Lucide FileCodeIcon (CSS files)
 const FileCssWrapper: DeveloperIcon = ({ size, ...props }) => {
-  return createElement(FileCss, {
+  return createElement(FileCodeIcon, {
     size,
     ...(props as object),
   }) as unknown as FunctionComponentElement<DeveloperIconProps>;
@@ -150,7 +150,7 @@ const filenameToIcon: Record<string, IconMapping> = {
   '.angular.json': icon(Angular),
 };
 
-// Wrapper component to adapt phosphor FileIcon to same interface
+// Wrapper component to adapt Lucide FileIcon to same interface
 const FileIconWrapper: DeveloperIcon = ({ size, ...props }) => {
   return createElement(FileIcon, {
     size,

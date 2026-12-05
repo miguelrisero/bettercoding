@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { CheckIcon } from '@phosphor-icons/react';
+import { CheckIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   Command,
@@ -77,9 +77,7 @@ export function MultiSelectCommandBar<T extends string = string>({
                 <div className="flex items-center gap-base flex-1">
                   {option.renderOption?.() ?? <span>{option.label}</span>}
                 </div>
-                {isSelected && (
-                  <CheckIcon className="h-4 w-4 text-brand" weight="bold" />
-                )}
+                {isSelected && <CheckIcon className="h-4 w-4 text-brand" />}
               </CommandItem>
             );
           })}

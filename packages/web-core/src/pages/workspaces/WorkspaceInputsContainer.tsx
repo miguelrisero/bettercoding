@@ -3,13 +3,13 @@ import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
-  ArrowClockwiseIcon,
-  CaretLeftIcon,
-  CaretRightIcon,
+  RotateCwIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CheckIcon,
-  DotsThreeIcon,
+  EllipsisIcon,
   XIcon,
-} from '@phosphor-icons/react';
+} from 'lucide-react';
 import type {
   AnswerDisposition,
   AnswerInput,
@@ -469,7 +469,7 @@ function InputsDone() {
             />
           ))}
           <div className="input-done-check absolute inset-0 grid place-items-center rounded-full bg-success text-white dark:bg-green-700">
-            <CheckIcon className="size-9" weight="bold" />
+            <CheckIcon className="size-9" />
           </div>
         </div>
         <Dialog.Title className="text-xl font-semibold text-high">
@@ -660,7 +660,7 @@ function InputViewer({
               )}
               {notice && (
                 <span className="inline-flex items-center gap-1 text-success">
-                  <CheckIcon className="size-3.5" weight="bold" />
+                  <CheckIcon className="size-3.5" />
                   {notice}
                 </span>
               )}
@@ -680,7 +680,7 @@ function InputViewer({
                   disabled={busy}
                   onClick={() => step(-1)}
                 >
-                  <CaretLeftIcon className="size-4" />
+                  <ChevronLeftIcon className="size-4" />
                 </button>
               )}
               <span className="flex-1 select-none px-half py-half text-center text-sm text-low tabular-nums whitespace-nowrap">
@@ -696,7 +696,7 @@ function InputViewer({
                   disabled={busy}
                   onClick={() => step(1)}
                 >
-                  <CaretRightIcon className="size-4" />
+                  <ChevronRightIcon className="size-4" />
                 </button>
               )}
             </nav>
@@ -714,7 +714,7 @@ function InputViewer({
                 );
             }}
           >
-            <ArrowClockwiseIcon
+            <RotateCwIcon
               className={cn('size-4', detail.isFetching && 'animate-spin')}
             />
           </button>
@@ -1628,7 +1628,7 @@ function InputBody({
                     aria-label="Input actions"
                     className={iconButton}
                   >
-                    <DotsThreeIcon className="size-5" weight="bold" />
+                    <EllipsisIcon className="size-5" />
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="new-design">

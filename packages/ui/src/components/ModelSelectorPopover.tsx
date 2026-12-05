@@ -1,6 +1,6 @@
 import type { ReactElement, Ref } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CaretDownIcon } from '@phosphor-icons/react';
+import { ChevronDownIcon } from 'lucide-react';
 import { cn } from '../lib/cn';
 import {
   DropdownMenu,
@@ -211,12 +211,11 @@ function ProviderAccordion({
                   <span className="flex-1 text-left truncate">
                     {provider.name}
                   </span>
-                  <CaretDownIcon
+                  <ChevronDownIcon
                     className={cn(
                       'size-icon-2xs text-low transition-transform',
                       'group-data-[state=open]:rotate-180'
                     )}
-                    weight="bold"
                   />
                 </AccordionTrigger>
                 <AccordionContent>

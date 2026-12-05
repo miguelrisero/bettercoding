@@ -2,17 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BirdIcon,
   CheckIcon,
-  CowIcon,
-  DeviceMobileIcon,
-  GithubLogoIcon,
-  MusicNoteIcon,
-  MusicNotesIcon,
-  SpeakerHighIcon,
-  SpeakerXIcon,
-  WarningIcon,
-  WaveformIcon,
-  type Icon,
-} from '@phosphor-icons/react';
+  MilkIcon,
+  SmartphoneIcon,
+  GithubIcon,
+  Music2Icon,
+  MusicIcon,
+  Volume2Icon,
+  VolumeXIcon,
+  TriangleAlertIcon,
+  AudioWaveformIcon,
+  type LucideIcon,
+} from 'lucide-react';
 import { usePostHog } from 'posthog-js/react';
 import {
   BaseCodingAgent,
@@ -32,39 +32,39 @@ import { PrimaryButton } from '@bettercoding/ui/components/PrimaryButton';
 type SoundOption = {
   value: SoundFile;
   label: string;
-  icon: Icon;
+  icon: LucideIcon;
 };
 
 const SOUND_OPTIONS: SoundOption[] = [
   {
     value: SoundFile.ABSTRACT_SOUND1,
     label: 'Abstract Sound 1',
-    icon: WaveformIcon,
+    icon: AudioWaveformIcon,
   },
   {
     value: SoundFile.ABSTRACT_SOUND2,
     label: 'Abstract Sound 2',
-    icon: MusicNoteIcon,
+    icon: Music2Icon,
   },
   {
     value: SoundFile.ABSTRACT_SOUND3,
     label: 'Abstract Sound 3',
-    icon: MusicNotesIcon,
+    icon: MusicIcon,
   },
   {
     value: SoundFile.ABSTRACT_SOUND4,
     label: 'Abstract Sound 4',
-    icon: SpeakerHighIcon,
+    icon: Volume2Icon,
   },
   {
     value: SoundFile.COW_MOOING,
     label: 'Cow Mooing',
-    icon: CowIcon,
+    icon: MilkIcon,
   },
   {
     value: SoundFile.PHONE_VIBRATION,
     label: 'Phone Vibration',
-    icon: DeviceMobileIcon,
+    icon: SmartphoneIcon,
   },
   {
     value: SoundFile.ROOSTER,
@@ -82,7 +82,7 @@ const SOCIAL_LINKS = [
   {
     label: 'GitHub',
     href: 'https://github.com/miguelrisero/bettercoding',
-    icon: GithubLogoIcon,
+    icon: GithubIcon,
   },
 ];
 
@@ -301,10 +301,7 @@ export function LandingPage() {
           </div>
           <div className="rounded-sm border border-brand bg-brand/20 p-base">
             <div className="flex items-start gap-base">
-              <WarningIcon
-                className="size-icon-sm text-brand shrink-0 mt-[2px]"
-                weight="fill"
-              />
+              <TriangleAlertIcon className="size-icon-sm text-brand shrink-0 mt-[2px]" />
               <p className="text-sm text-normal">
                 BetterCoding runs AI coding agents with{' '}
                 <code>--dangerously-skip-permissions</code> /{' '}
@@ -345,10 +342,7 @@ export function LandingPage() {
                         {getAgentName(agent)}
                       </span>
                       {selected && (
-                        <CheckIcon
-                          className="size-icon-xs text-brand shrink-0"
-                          weight="bold"
-                        />
+                        <CheckIcon className="size-icon-xs text-brand shrink-0" />
                       )}
                     </button>
                   );
@@ -383,10 +377,7 @@ export function LandingPage() {
                         {getIdeName(editor)}
                       </span>
                       {selected && (
-                        <CheckIcon
-                          className="size-icon-xs text-brand shrink-0"
-                          weight="bold"
-                        />
+                        <CheckIcon className="size-icon-xs text-brand shrink-0" />
                       )}
                     </button>
                   );
@@ -443,16 +434,12 @@ export function LandingPage() {
                           'size-icon-sm shrink-0',
                           selected ? 'text-brand' : 'text-normal'
                         )}
-                        weight={selected ? 'fill' : 'bold'}
                       />
                       <span className="text-sm text-normal flex-1 truncate">
                         {option.label}
                       </span>
                       {selected && (
-                        <CheckIcon
-                          className="size-icon-xs text-brand shrink-0"
-                          weight="bold"
-                        />
+                        <CheckIcon className="size-icon-xs text-brand shrink-0" />
                       )}
                     </button>
                   );
@@ -467,19 +454,15 @@ export function LandingPage() {
                       : 'border-border bg-panel hover:bg-primary'
                   )}
                 >
-                  <SpeakerXIcon
+                  <VolumeXIcon
                     className={cn(
                       'size-icon-sm shrink-0',
                       !soundEnabled ? 'text-brand' : 'text-normal'
                     )}
-                    weight={!soundEnabled ? 'fill' : 'bold'}
                   />
                   <span className="text-sm text-normal flex-1">No sound</span>
                   {!soundEnabled && (
-                    <CheckIcon
-                      className="size-icon-xs text-brand shrink-0"
-                      weight="bold"
-                    />
+                    <CheckIcon className="size-icon-xs text-brand shrink-0" />
                   )}
                 </button>
               </div>

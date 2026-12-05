@@ -1,8 +1,8 @@
 import { cn } from '../lib/cn';
-import type { Icon } from '@phosphor-icons/react';
+import type { LucideIcon } from 'lucide-react';
 
 interface IconButtonProps {
-  icon: Icon;
+  icon: LucideIcon;
   iconClassName?: string;
   onClick?: () => void;
   disabled?: boolean;
@@ -41,10 +41,7 @@ export function IconButton({
       aria-label={ariaLabel}
       title={title}
     >
-      <IconComponent
-        className={cn('size-icon-sm', iconClassName)}
-        weight="bold"
-      />
+      <IconComponent className={cn('size-icon-sm', iconClassName)} />
     </button>
   );
 }

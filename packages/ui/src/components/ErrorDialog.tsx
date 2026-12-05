@@ -1,5 +1,5 @@
 import NiceModal, { useModal } from '@ebay/nice-modal-react';
-import { WarningIcon } from '@phosphor-icons/react';
+import { TriangleAlertIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   Dialog,
@@ -38,7 +38,7 @@ const ErrorDialogImpl = NiceModal.create<ErrorDialogProps>((props) => {
       >
         <DialogHeader>
           <div className="flex items-center gap-3">
-            <WarningIcon className="h-6 w-6 text-destructive" />
+            <TriangleAlertIcon className="h-6 w-6 text-destructive" />
             <DialogTitle>{title}</DialogTitle>
           </div>
           <DialogDescription className="text-left pt-2">
