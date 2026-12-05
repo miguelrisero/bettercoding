@@ -101,7 +101,7 @@ export function InputField({
   return (
     <div
       className={cn(
-        'bg-secondary border rounded-lg px-base py-half flex items-center gap-base transition-colors',
+        'bg-input border rounded-lg px-base py-half flex items-center gap-base transition-colors',
         getBorderClass(),
         className
       )}
@@ -127,11 +127,11 @@ export function InputField({
           }}
           placeholder={placeholder}
           disabled={disabled}
-          className="flex-1 text-sm text-high bg-transparent placeholder:text-low placeholder:opacity-80 focus:outline-none min-w-0"
+          className="flex-1 text-sm text-high bg-transparent placeholder:text-low focus:outline-none min-w-0"
         />
       ) : (
         <span className="flex-1 text-sm text-normal truncate min-w-0">
-          {value || <span className="text-low opacity-80">{placeholder}</span>}
+          {value || <span className="text-low">{placeholder}</span>}
         </span>
       )}
 

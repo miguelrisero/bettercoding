@@ -120,6 +120,8 @@ module.exports = {
         primary: "hsl(var(--bg-primary))",
         secondary: "hsl(var(--bg-secondary))",
         panel: "hsl(var(--bg-panel))",
+        // The app window behind the ink chrome and the page panel
+        window: "hsl(var(--bg-window))",
         // Accent colors
         brand: "hsl(var(--brand))",
         'brand-hover': "hsl(var(--brand-hover))",
@@ -152,12 +154,13 @@ module.exports = {
         border: "hsl(var(--border))",
       },
       borderRadius: {
-        // Patricia radii: tags 8, small controls 10, controls 12, cards 16, dialogs 24
+        // Patricia radii: tags 8, small controls 10, controls 12, cards 16, page panel 20, dialogs 24
         sm: '8px',
         DEFAULT: '8px',
         md: '10px',
         lg: '12px',
         xl: '16px',
+        window: 'var(--radius-window)',
         '2xl': '24px',
       },
       borderWidth: {
