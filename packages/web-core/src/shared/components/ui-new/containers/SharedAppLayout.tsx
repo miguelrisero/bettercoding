@@ -54,12 +54,12 @@ export function SharedAppLayout() {
   return (
     <SyncErrorProvider>
       <div
-        className={cn(
-          'bg-primary',
+        className={
           isMobile
-            ? 'flex fixed inset-0 pb-[env(safe-area-inset-bottom)]'
-            : 'grid grid-rows-[auto_1fr] h-screen'
-        )}
+            ? 'flex fixed inset-0 pb-[env(safe-area-inset-bottom)] bg-primary'
+            : // The window ink shows around the page panel.
+              'grid grid-rows-[auto_1fr] h-screen bg-window'
+        }
         style={
           // Both touch layouts use the visual height so the app ends above the
           // keyboard. The fixed mobile branch also follows residual iOS focus
@@ -95,6 +95,7 @@ export function SharedAppLayout() {
                     onHoverStart={sidebarPreview.handleHandleHoverStart}
                     onHoverEnd={sidebarPreview.handleHandleHoverEnd}
                     ariaLabel="Workspaces"
+                    className="surface-ink"
                   />
                 </div>
               )}
@@ -110,7 +111,7 @@ export function SharedAppLayout() {
                   onMouseEnter={sidebarPreview.handlePreviewHoverStart}
                   onMouseLeave={sidebarPreview.handlePreviewHoverEnd}
                 >
-                  <div className="h-full w-full overflow-hidden border-r border-border bg-secondary shadow-lg">
+                  <div className="h-full w-full overflow-hidden shadow-lg">
                     <WorkspacesSidebarContainer />
                   </div>
                 </div>

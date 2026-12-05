@@ -15,20 +15,20 @@ html {
   :root {
     color-scheme: light;
     --_background: 72 23.8% 95.9%; /* canvas #f6f7f2 */
-    --_foreground: 197.3 76.6% 15.1%; /* ink #093344 */
-    --_primary: 197.3 76.6% 15.1%;
+    --_foreground: var(--ink);
+    --_primary: var(--ink);
     --_primary-foreground: 0 0% 100%;
     --_secondary: 72 23.8% 95.9%;
-    --_secondary-foreground: 197.3 76.6% 15.1%;
+    --_secondary-foreground: var(--ink);
     --_muted: 180 4% 95.1%; /* paper #f2f3f3 */
     --_muted-foreground: 180 2.8% 42%; /* muted #686e6e */
     --_accent: 180 5.6% 92.9%; /* soft pill #eceeee */
-    --_accent-foreground: 197.3 76.6% 15.1%;
+    --_accent-foreground: var(--ink);
     --_destructive: 9.9 58.6% 44.5%; /* error #b4452f */
     --_destructive-foreground: 0 0% 100%;
     --_border: 180 2% 90%; /* hairline #e5e6e6 */
     --_input: 180 6.7% 97.1%; /* paper 2 #f7f8f8 */
-    --_ring: 197.3 76.6% 15.1%; /* ink: lime deep fails 3:1 on white */
+    --_ring: var(--ink); /* lime deep fails 3:1 on white */
     --_radius: 0.75rem; /* radius/control 12 */
 
     /* Status (light) */
@@ -37,13 +37,13 @@ html {
     --_warning: 33.6 86.7% 32.4%; /* #9a5b0b */
     --_warning-foreground: 33.6 86.7% 20%;
     --_info: 208.1 75.7% 37.1%; /* #1763a6 */
-    --_info-foreground: 197.3 76.6% 15.1%;
+    --_info-foreground: var(--ink);
     --_neutral: 180 5.6% 92.9%;
-    --_neutral-foreground: 197.3 76.6% 15.1%;
+    --_neutral-foreground: var(--ink);
 
     /* Console (light) */
     --_console-background: 0 0% 100%;
-    --_console-foreground: 197.3 76.6% 15.1%;
+    --_console-foreground: var(--ink);
     --_console-success: 144.1 63.4% 30%;
     --_console-error: 9.9 58.6% 44.5%;
 
@@ -59,8 +59,8 @@ html {
     --_syntax-deleted: #b31d28;
 
     /* Text (light) */
-    --text-high: 198.2 80.5% 8%; /* ink deep #041b25 */
-    --text-normal: 197.3 76.6% 15.1%; /* ink #093344 */
+    --text-high: var(--ink-deep);
+    --text-normal: var(--ink);
     --text-low: 200.7 13.9% 41%; /* body #5a6d77 */
 
     /* Background (light) - with VS Code overrides */
@@ -75,9 +75,9 @@ html {
     --bg-panel: var(--vscode-input-background, var(--_bg-panel-default));
 
     /* Accent (light): ink is the main action colour */
-    --brand: 197.3 76.6% 15.1%; /* ink */
-    --brand-hover: 198.2 80.5% 8%; /* ink deep */
-    --brand-secondary: 195.4 71.4% 19.2%; /* nav active #0e4254 */
+    --brand: var(--ink);
+    --brand-hover: var(--ink-deep);
+    --brand-secondary: var(--ink-nav);
     --error: 9.9 58.6% 44.5%;
     --success: 144.1 63.4% 30%;
     --merged: 193.6 45% 33%; /* chart 2 hue, darkened for 4.5:1 text */
@@ -85,45 +85,70 @@ html {
     --app-sans: 'Onest', 'Noto Emoji', sans-serif;
     --app-mono: 'IBM Plex Mono', monospace;
     --app-heading: 'Bricolage Grotesque', 'Onest', sans-serif;
-    --attention: 74.9 100% 75.5%; /* lime #e0ff82 */
-    --text-on-attention: 197.3 76.6% 15.1%;
+    --attention: var(--lime);
+    --text-on-attention: var(--ink);
     /* Text on accent */
     --text-on-brand: 0 0% 100%;
     --shadow-float: 0 20px 60px rgb(9 51 68 / 12%);
+
+    /* App shell: the ink window behind the chrome and the page panel */
+    --bg-window: var(--ink);
+    --radius-window: 20px;
+
+    /* Ink palette. The dark theme and .surface-ink (the ink chrome) both read
+       these, so each on-ink value lives here once. */
+    --ink: 197.3 76.6% 15.1%; /* #093344 */
+    --ink-deep: 198.2 80.5% 8%; /* #041b25 */
+    --ink-nav: 195.4 71.4% 19.2%; /* #0e4254 */
+    --ink-hairline: 197.3 40.6% 25.1%; /* #264b5a: white 12% on ink, opaque */
+    --ink-deep-hairline: 198.6 29.9% 19%; /* #22363f: white 12% on ink deep */
+    --ink-field: 195.7 49.6% 25.7%; /* #215162: fields on ink */
+    --nav-active: 194.6 48.2% 33.3%; /* #2c6a7e: active nav row (.nav-active) */
+    --lime: 74.9 100% 75.5%; /* #e0ff82 */
+    --lime-deep: 74.6 77.4% 63.5%; /* #c7ea5a */
+    --on-ink-high: 0 0% 100%;
+    --on-ink-normal: 198.5 23.6% 89.2%; /* #dde6ea */
+    --on-ink-low: 198.5 19.1% 73.3%; /* #aec0c8 */
+    /* Status text: 4.5:1 or more on every ink surface, up to the field #215162 */
+    --on-ink-error: 11.2 80.4% 78%; /* #f4ab9a */
+    --on-ink-success: 145 50% 62.4%; /* #6fcf97 */
+    --on-ink-warning: 34.4 83.3% 64.7%; /* #f0b05a */
+    --on-ink-info: 208.9 74.7% 75%; /* #90c1ef */
+    --on-ink-merged: 193 39.9% 70%; /* #94c4d1 */
   }
 
   /* Dark: the ink surfaces of the design, lime as the main action */
   .dark {
     color-scheme: dark;
-    --attention: 74.9 100% 75.5%; /* lime */
-    --text-on-attention: 197.3 76.6% 15.1%;
+    --attention: var(--lime);
+    --text-on-attention: var(--ink);
 
     /* Internal variables (dark) - needed for public tokens */
-    --_background: 198.2 80.5% 8%; /* ink deep #041b25 */
-    --_foreground: 0 0% 100%;
-    --_primary: 74.9 100% 75.5%; /* lime */
-    --_primary-foreground: 197.3 76.6% 15.1%; /* ink */
-    --_secondary: 197.3 76.6% 15.1%; /* ink #093344 */
-    --_secondary-foreground: 198.5 23.6% 89.2%;
-    --_muted: 195.4 71.4% 19.2%; /* nav active #0e4254 */
-    --_muted-foreground: 198.5 19.1% 73.3%; /* on ink #aec0c8 */
-    --_accent: 195.4 71.4% 19.2%;
-    --_accent-foreground: 0 0% 100%;
-    --_destructive: 11.2 80.4% 70%;
-    --_destructive-foreground: 197.3 76.6% 15.1%;
-    --_border: 197.3 40.6% 25.1%;
-    --_input: 197.3 76.6% 15.1%;
-    --_ring: 74.6 77.4% 63.5%;
+    --_background: var(--ink-deep);
+    --_foreground: var(--on-ink-high);
+    --_primary: var(--lime);
+    --_primary-foreground: var(--ink);
+    --_secondary: var(--ink);
+    --_secondary-foreground: var(--on-ink-normal);
+    --_muted: var(--ink-nav);
+    --_muted-foreground: var(--on-ink-low);
+    --_accent: var(--ink-nav);
+    --_accent-foreground: var(--on-ink-high);
+    --_destructive: var(--on-ink-error);
+    --_destructive-foreground: var(--ink);
+    --_border: var(--ink-hairline);
+    --_input: var(--ink);
+    --_ring: var(--lime-deep);
 
     /* Status (dark) */
-    --_success: 145 50% 62.4%;
+    --_success: var(--on-ink-success);
     --_success-foreground: 145 50% 90%;
-    --_warning: 34.4 83.3% 64.7%;
+    --_warning: var(--on-ink-warning);
     --_warning-foreground: 34.4 83.3% 90%;
-    --_info: 208.9 74.7% 70.6%;
+    --_info: var(--on-ink-info);
     --_info-foreground: 208.9 74.7% 90%;
-    --_neutral: 195.4 71.4% 19.2%;
-    --_neutral-foreground: 198.5 23.6% 89.2%;
+    --_neutral: var(--ink-nav);
+    --_neutral-foreground: var(--on-ink-normal);
 
     /* Text (dark) */
     --text-high: var(--_foreground);
@@ -143,20 +168,21 @@ html {
 
     /* Accent (dark) */
     --brand: var(--_primary);
-    --brand-hover: 74.6 77.4% 63.5%; /* lime deep */
-    --brand-secondary: 74.6 77.4% 63.5%;
-    --error: 11.2 80.4% 70%;
-    --success: 145 50% 62.4%;
-    --merged: 193 39.9% 66.1%;
+    --brand-hover: var(--lime-deep);
+    --brand-secondary: var(--lime-deep);
+    --error: var(--on-ink-error);
+    --success: var(--on-ink-success);
+    --merged: var(--on-ink-merged);
 
     /* Text on accent */
     --text-on-brand: var(--_primary-foreground);
     --shadow-float: 0 20px 60px rgb(0 0 0 / 40%);
-    /* Console (dark) */
-    --_console-background: 198.2 80.5% 8%;
-    --_console-foreground: 198.5 23.6% 89.2%;
-    --_console-success: 145 50% 62.4%;
-    --_console-error: 11.2 80.4% 70%;
+    --bg-window: var(--ink-deep);
+    /* Console (dark): the ink of the page panel */
+    --_console-background: var(--ink);
+    --_console-foreground: var(--on-ink-normal);
+    --_console-success: var(--on-ink-success);
+    --_console-error: var(--on-ink-error);
 
     /* Syntax highlighting (dark) */
     --_syntax-keyword: #ff7b72;
@@ -168,6 +194,56 @@ html {
     --_syntax-tag: #7ee787;
     --_syntax-punctuation: #c9d1d9;
     --_syntax-deleted: #ffdcd7;
+  }
+
+  /* Ink chrome (Figma F11 "Console shell", "Sidebar ink"). The navbar and the
+     workspaces sidebar carry this class: it re-points the surface, text and
+     accent tokens to their on-ink values, so children keep using text-high,
+     bg-panel, bg-brand and so on. Popovers, menus and dialogs portal to <body>
+     and keep the normal tokens. */
+  .surface-ink {
+    color-scheme: dark;
+    --bg-primary: var(--bg-window);
+    --bg-secondary: var(--bg-window);
+    --bg-panel: var(--ink-nav);
+    --text-high: var(--on-ink-high);
+    --text-normal: var(--on-ink-normal);
+    --text-low: var(--on-ink-low);
+    --border: var(--ink-hairline);
+    --input: var(--ink-field);
+    --muted: var(--ink-nav);
+    --muted-foreground: var(--on-ink-low);
+    --accent: var(--ink-nav);
+    --accent-foreground: var(--on-ink-high);
+    --destructive: var(--on-ink-error);
+    --destructive-foreground: var(--ink);
+    --brand: var(--lime);
+    --brand-hover: var(--lime-deep);
+    --brand-secondary: var(--lime-deep);
+    --text-on-brand: var(--ink);
+    --attention: var(--lime);
+    --text-on-attention: var(--ink);
+    --ring: var(--lime-deep);
+    --error: var(--on-ink-error);
+    --success: var(--on-ink-success);
+    --warning: var(--on-ink-warning);
+    --info: var(--on-ink-info);
+    --merged: var(--on-ink-merged);
+    color: hsl(var(--text-normal));
+    background-color: hsl(var(--bg-window));
+  }
+
+  .dark .surface-ink {
+    --border: var(--ink-deep-hairline);
+  }
+
+  /* Page panel: the rounded surface that floats on the window ink. Dark mode
+     lifts its surfaces one step so it reads above the ink-deep window. */
+  .dark .surface-panel {
+    --bg-primary: var(--ink);
+    --bg-secondary: var(--ink-nav);
+    --bg-panel: var(--ink-field);
+    --input: var(--ink-nav);
   }
 }
 
@@ -264,7 +340,7 @@ html {
     /* Allotment */
     --separator-border: hsl(var(--border));
     --focus-border: hsl(var(--brand));
-    --agent-mark-plate: hsl(197.3 76.6% 15.1%);
+    --agent-mark-plate: hsl(var(--ink));
   }
 }
 
@@ -307,6 +383,24 @@ html {
   button * {
     @apply transition-colors duration-200;
     cursor: pointer;
+  }
+}
+
+@layer components {
+  .surface-panel {
+    @apply overflow-hidden rounded-window bg-primary;
+  }
+
+  /* Active nav row and active icon on ink (Figma "Nav row on ink", Active).
+     Content on the fill is white, #dde6ea or lime, at 4.5:1 or more. */
+  .nav-active {
+    background-color: hsl(var(--nav-active));
+    --text-low: var(--on-ink-normal);
+    --error: var(--on-ink-high);
+    --success: var(--on-ink-high);
+    --warning: var(--on-ink-high);
+    --info: var(--on-ink-high);
+    --merged: var(--on-ink-high);
   }
 }
 

@@ -5,6 +5,7 @@ import {
   PlayIcon,
   CircleIcon,
   GitPullRequestIcon,
+  GitMergeIcon,
   EllipsisIcon,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -108,7 +109,7 @@ export function WorkspaceSummary({
     <div
       className={cn(
         'group relative rounded-md transition-colors duration-100 overflow-hidden',
-        isActive && 'is-active bg-panel',
+        isActive && 'is-active nav-active',
         className
       )}
     >
@@ -204,7 +205,7 @@ export function WorkspaceSummary({
               <GitPullRequestIcon className="size-icon-xs text-success shrink-0" />
             )}
             {prStatus === 'merged' && (
-              <GitPullRequestIcon className="size-icon-xs text-merged shrink-0" />
+              <GitMergeIcon className="size-icon-xs text-merged shrink-0" />
             )}
 
             {/* Pin icon */}
@@ -235,13 +236,13 @@ export function WorkspaceSummary({
       {/* Right-side hover action - more options only */}
       {workspaceId && onOpenWorkspaceActions && (
         <div className="absolute right-0 top-0 bottom-0 flex items-center sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
-          {/* Gradient fade from transparent to the row surface (dropped on active rows, which sit on the panel fill) */}
+          {/* Gradient fade from transparent to the row surface (dropped on active rows, which sit on the nav-active fill) */}
           <div className="h-full w-6 pointer-events-none bg-gradient-to-r from-transparent to-secondary group-[.is-active]:bg-none" />
           {/* Single action button */}
           <div
             className={cn(
               'flex items-center pr-base h-full',
-              isActive ? 'bg-panel' : 'bg-secondary'
+              isActive ? 'nav-active' : 'bg-secondary'
             )}
           >
             <button

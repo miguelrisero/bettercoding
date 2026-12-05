@@ -52,6 +52,8 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
   const { hostId: routeHostId } = useParams({ strict: false });
   const { isSignedIn } = useAuth();
   const isWorkspaceContextRoute = location.pathname.includes("/workspaces");
+  const isPanelRoute =
+    isWorkspaceContextRoute || location.pathname.startsWith("/notifications");
 
   useCommandBarShortcut(() => CommandBarDialog.show(), isWorkspaceContextRoute);
   const isMobile = useIsMobile();
@@ -139,20 +141,16 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
   return (
     <div
       className={cn(
-        "flex flex-col bg-primary",
+        "flex flex-col",
         isMobile
-          ? "fixed inset-0 pb-[env(safe-area-inset-bottom)]"
-          : "h-screen",
+          ? "fixed inset-0 pb-[env(safe-area-inset-bottom)] bg-primary"
+          : // The window ink shows around the page panel.
+            "h-screen bg-window",
       )}
     >
       <div className="flex min-h-0 flex-1">
         {!isMobile && (
-          <div
-            className={cn(
-              "flex flex-col items-center h-full min-h-0 overflow-y-auto p-base gap-base",
-              "bg-secondary border-r border-border",
-            )}
-          >
+          <div className="surface-ink flex flex-col items-center h-full min-h-0 overflow-y-auto p-base gap-base">
             {/* Home */}
             <Tooltip content="Home" side="right">
               <button
@@ -215,7 +213,7 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
                 <button
                   type="button"
                   onClick={handlePairHostClick}
-                  className="flex items-center justify-center w-10 h-10 rounded-lg bg-primary text-low hover:text-normal hover:bg-tertiary cursor-pointer"
+                  className="flex items-center justify-center w-10 h-10 rounded-lg bg-primary text-low hover:text-normal hover:bg-panel cursor-pointer"
                   aria-label="Pair a remote device"
                 >
                   <LinkIcon className="size-icon-base" />
@@ -345,7 +343,11 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
             />
           )}
           {!isMobile && isWorkspaceContextRoute && <RemoteDesktopNavbar />}
-          <div className="min-h-0 flex-1">{children}</div>
+          {/* Workspace and notification pages draw their own page panel;
+              other pages keep a plain surface. */}
+          <div className={cn("min-h-0 flex-1", !isPanelRoute && "bg-primary")}>
+            {children}
+          </div>
         </div>
       </div>
     </div>

@@ -3,6 +3,8 @@ export const SIDEBAR_MIN_WIDTH = 200;
 export const SIDEBAR_DEFAULT_WIDTH = 300;
 export const SIDEBAR_MAX_WIDTH = 720;
 export const WORKSPACE_CENTER_MIN_WIDTH = 320;
+/** Ink gutter around the page panel, in px. */
+export const PANEL_GUTTER = 8;
 
 const keys: Record<SidebarId, string> = {
   left: 'bettercoding.workspace-sidebar.left.pixels',
