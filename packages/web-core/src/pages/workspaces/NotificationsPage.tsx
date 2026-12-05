@@ -12,6 +12,7 @@ import {
 import { formatRelativeTime } from '@/shared/lib/date';
 import { cn } from '@/shared/lib/utils';
 import { useIsMobile } from '@/shared/hooks/useIsMobile';
+import { PANEL_GUTTER } from './workspaceSidebarWidths';
 
 function NotificationMessage({
   segments,
@@ -59,7 +60,7 @@ export function NotificationsPage() {
   const isMobile = useIsMobile();
   if (isMobile) return <NotificationsContent />;
   return (
-    <div className="h-full px-base pb-base">
+    <div className="h-full" style={{ padding: PANEL_GUTTER, paddingTop: 0 }}>
       <div className="surface-panel h-full">
         <NotificationsContent />
       </div>

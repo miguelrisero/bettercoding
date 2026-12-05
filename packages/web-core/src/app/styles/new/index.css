@@ -15,20 +15,20 @@ html {
   :root {
     color-scheme: light;
     --_background: 72 23.8% 95.9%; /* canvas #f6f7f2 */
-    --_foreground: 197.3 76.6% 15.1%; /* ink #093344 */
-    --_primary: 197.3 76.6% 15.1%;
+    --_foreground: var(--ink);
+    --_primary: var(--ink);
     --_primary-foreground: 0 0% 100%;
     --_secondary: 72 23.8% 95.9%;
-    --_secondary-foreground: 197.3 76.6% 15.1%;
+    --_secondary-foreground: var(--ink);
     --_muted: 180 4% 95.1%; /* paper #f2f3f3 */
     --_muted-foreground: 180 2.8% 42%; /* muted #686e6e */
     --_accent: 180 5.6% 92.9%; /* soft pill #eceeee */
-    --_accent-foreground: 197.3 76.6% 15.1%;
+    --_accent-foreground: var(--ink);
     --_destructive: 9.9 58.6% 44.5%; /* error #b4452f */
     --_destructive-foreground: 0 0% 100%;
     --_border: 180 2% 90%; /* hairline #e5e6e6 */
     --_input: 180 6.7% 97.1%; /* paper 2 #f7f8f8 */
-    --_ring: 197.3 76.6% 15.1%; /* ink: lime deep fails 3:1 on white */
+    --_ring: var(--ink); /* lime deep fails 3:1 on white */
     --_radius: 0.75rem; /* radius/control 12 */
 
     /* Status (light) */
@@ -37,13 +37,13 @@ html {
     --_warning: 33.6 86.7% 32.4%; /* #9a5b0b */
     --_warning-foreground: 33.6 86.7% 20%;
     --_info: 208.1 75.7% 37.1%; /* #1763a6 */
-    --_info-foreground: 197.3 76.6% 15.1%;
+    --_info-foreground: var(--ink);
     --_neutral: 180 5.6% 92.9%;
-    --_neutral-foreground: 197.3 76.6% 15.1%;
+    --_neutral-foreground: var(--ink);
 
     /* Console (light) */
     --_console-background: 0 0% 100%;
-    --_console-foreground: 197.3 76.6% 15.1%;
+    --_console-foreground: var(--ink);
     --_console-success: 144.1 63.4% 30%;
     --_console-error: 9.9 58.6% 44.5%;
 
@@ -59,8 +59,8 @@ html {
     --_syntax-deleted: #b31d28;
 
     /* Text (light) */
-    --text-high: 198.2 80.5% 8%; /* ink deep #041b25 */
-    --text-normal: 197.3 76.6% 15.1%; /* ink #093344 */
+    --text-high: var(--ink-deep);
+    --text-normal: var(--ink);
     --text-low: 200.7 13.9% 41%; /* body #5a6d77 */
 
     /* Background (light) - with VS Code overrides */
@@ -75,9 +75,9 @@ html {
     --bg-panel: var(--vscode-input-background, var(--_bg-panel-default));
 
     /* Accent (light): ink is the main action colour */
-    --brand: 197.3 76.6% 15.1%; /* ink */
-    --brand-hover: 198.2 80.5% 8%; /* ink deep */
-    --brand-secondary: 195.4 71.4% 19.2%; /* nav active #0e4254 */
+    --brand: var(--ink);
+    --brand-hover: var(--ink-deep);
+    --brand-secondary: var(--ink-nav);
     --error: 9.9 58.6% 44.5%;
     --success: 144.1 63.4% 30%;
     --merged: 193.6 45% 33%; /* chart 2 hue, darkened for 4.5:1 text */
@@ -85,8 +85,8 @@ html {
     --app-sans: 'Onest', 'Noto Emoji', sans-serif;
     --app-mono: 'IBM Plex Mono', monospace;
     --app-heading: 'Bricolage Grotesque', 'Onest', sans-serif;
-    --attention: 74.9 100% 75.5%; /* lime #e0ff82 */
-    --text-on-attention: 197.3 76.6% 15.1%;
+    --attention: var(--lime);
+    --text-on-attention: var(--ink);
     /* Text on accent */
     --text-on-brand: 0 0% 100%;
     --shadow-float: 0 20px 60px rgb(9 51 68 / 12%);
@@ -109,11 +109,12 @@ html {
     --on-ink-high: 0 0% 100%;
     --on-ink-normal: 198.5 23.6% 89.2%; /* #dde6ea */
     --on-ink-low: 198.5 19.1% 73.3%; /* #aec0c8 */
-    --on-ink-error: 11.2 80.4% 70%;
-    --on-ink-success: 145 50% 62.4%;
-    --on-ink-warning: 34.4 83.3% 64.7%;
-    --on-ink-info: 208.9 74.7% 70.6%;
-    --on-ink-merged: 193 39.9% 66.1%;
+    /* Status text: 4.5:1 or more on every ink surface, up to the field #215162 */
+    --on-ink-error: 11.2 80.4% 78%; /* #f4ab9a */
+    --on-ink-success: 145 50% 62.4%; /* #6fcf97 */
+    --on-ink-warning: 34.4 83.3% 64.7%; /* #f0b05a */
+    --on-ink-info: 208.9 74.7% 75%; /* #90c1ef */
+    --on-ink-merged: 193 39.9% 70%; /* #94c4d1 */
   }
 
   /* Dark: the ink surfaces of the design, lime as the main action */
@@ -241,6 +242,7 @@ html {
   .dark .surface-panel {
     --bg-primary: var(--ink);
     --bg-secondary: var(--ink-nav);
+    --bg-panel: var(--ink-field);
     --input: var(--ink-nav);
   }
 }
@@ -338,7 +340,7 @@ html {
     /* Allotment */
     --separator-border: hsl(var(--border));
     --focus-border: hsl(var(--brand));
-    --agent-mark-plate: hsl(197.3 76.6% 15.1%);
+    --agent-mark-plate: hsl(var(--ink));
   }
 }
 

@@ -52,6 +52,8 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
   const { hostId: routeHostId } = useParams({ strict: false });
   const { isSignedIn } = useAuth();
   const isWorkspaceContextRoute = location.pathname.includes("/workspaces");
+  const isPanelRoute =
+    isWorkspaceContextRoute || location.pathname.startsWith("/notifications");
 
   useCommandBarShortcut(() => CommandBarDialog.show(), isWorkspaceContextRoute);
   const isMobile = useIsMobile();
@@ -341,14 +343,9 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
             />
           )}
           {!isMobile && isWorkspaceContextRoute && <RemoteDesktopNavbar />}
-          {/* Workspace pages draw their own page panel; other pages keep a
-              plain surface. */}
-          <div
-            className={cn(
-              "min-h-0 flex-1",
-              !isWorkspaceContextRoute && "bg-primary",
-            )}
-          >
+          {/* Workspace and notification pages draw their own page panel;
+              other pages keep a plain surface. */}
+          <div className={cn("min-h-0 flex-1", !isPanelRoute && "bg-primary")}>
             {children}
           </div>
         </div>
