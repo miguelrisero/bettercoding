@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -25,6 +25,7 @@ import {
 } from '@bettercoding/ui/components/Dropdown';
 import {
   Popover,
+  PopoverClose,
   PopoverContent,
   PopoverTrigger,
 } from '@bettercoding/ui/components/Popover';
@@ -76,6 +77,8 @@ import { fromUtcControl, toUtcControl } from './inputSchedule';
 
 const focusRing = 'focus:outline-none focus-visible:ring';
 const iconButton = `inline-flex items-center justify-center size-9 shrink-0 rounded-md text-low hover:text-high hover:bg-secondary disabled:opacity-40 disabled:pointer-events-none touch-target ${focusRing}`;
+// Keep editable controls at or above Safari's focus zoom threshold.
+const editableText = '[font-size:max(16px,1rem)]';
 const selectControl = `min-h-9 rounded-lg border px-half ${focusRing}`;
 const quietButton = `text-sm text-low hover:text-high underline-offset-2 hover:underline disabled:opacity-50 touch-target ${focusRing}`;
 // Transient browser activation can last about five seconds.
@@ -513,7 +516,6 @@ function InputViewer({
 }) {
   const host = useHostId();
   const queryClient = useQueryClient();
-  const isMobile = useIsMobile();
   const [priorityBusy, setPriorityBusy] = useState(false);
   const [priorityError, setPriorityError] = useState<string | null>(null);
   const [reviewMessage, setReviewMessage] = useState<string | null>(null);
@@ -528,13 +530,8 @@ function InputViewer({
   };
   return (
     <div
-      // Phones scroll the header, page and answer form as one column. The
-      // bottom scroll padding (about the pinned submit bar's height) keeps a
-      // focused field above that bar.
-      className={cn(
-        'flex min-h-0 flex-1 flex-col',
-        isMobile && 'overflow-y-auto overscroll-contain scroll-pb-52'
-      )}
+      // Scroll the viewer only when the header and dock need more space.
+      className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain"
       onTouchStart={(event) => {
         touchStart.current = null;
         if (
@@ -608,6 +605,7 @@ function InputViewer({
                   <select
                     className={cn(
                       selectControl,
+                      editableText,
                       priorityTone(input.priority, 'bg-primary text-high')
                     )}
                     value={input.priority}
@@ -779,6 +777,34 @@ function InputViewer({
   );
 }
 
+function InputAnswerDetails({
+  label,
+  triggerClassName = quietButton,
+  children,
+}: {
+  label: string;
+  triggerClassName?: string;
+  children: ReactNode;
+}) {
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button type="button" className={triggerClassName}>
+          {label}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        aria-label={label}
+        align="start"
+        side="top"
+        className="new-design max-w-[var(--radix-popover-content-available-width)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-half"
+      >
+        {children}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 function InputBody({
   workspaceId,
   detail,
@@ -806,7 +832,6 @@ function InputBody({
 }) {
   const host = useHostId();
   const queryClient = useQueryClient();
-  const isMobile = useIsMobile();
   const frame = useRef<HTMLIFrameElement>(null);
   const bridge = useRef<InputBridge>(
     createInputBridge(detail.input.id, detail.version.version)
@@ -1025,14 +1050,7 @@ function InputBody({
         bridge.current,
         detail.version.contract
       );
-      if (answer && !actionPending.current) {
-        const current = drafts.get(key);
-        if (!current?.choice_id && !current?.text) {
-          setDraft(answer);
-          answerRequest.current = null;
-        }
-        setProposal(answer);
-      }
+      if (answer && !actionPending.current) setProposal(answer);
     };
     window.addEventListener('message', listener);
     return () => {
@@ -1042,8 +1060,6 @@ function InputBody({
   }, [
     actionPending,
     detail.version.contract,
-    drafts,
-    key,
     lastParentInteraction,
     workspaceId,
     host,
@@ -1214,21 +1230,10 @@ function InputBody({
     drafts,
     busy
   );
-  // Phones: the page and the answer form flow in the viewer's scroll column,
-  // and `contents` makes the whole body the sticky submit bar's containing
-  // block, so the bar stays pinned from the top of the page. The sandboxed
-  // page cannot report its height, so its frame keeps a fixed tall height.
+  const choiceControlId = `input-choice-${detail.input.id}`;
   return (
-    <div
-      className={isMobile ? 'flex shrink-0 flex-col' : 'flex-1 min-h-0 flex'}
-    >
-      <div
-        className={
-          isMobile
-            ? 'relative h-[70dvh] shrink-0 bg-white'
-            : 'relative flex-1 min-h-24 bg-white'
-        }
-      >
+    <div className="flex flex-1 flex-col">
+      <div className="relative min-h-24 flex-1 bg-white">
         {navigated ? (
           <p role="alert" className="p-double text-black">
             Page navigated away. Use Reload page in Input actions to load it
@@ -1248,20 +1253,11 @@ function InputBody({
           )
         )}
       </div>
-      <aside
+      <section
         aria-label="Your answer"
-        className={
-          isMobile
-            ? 'contents'
-            : 'w-96 shrink-0 flex flex-col overflow-y-auto border-l bg-primary'
-        }
+        className="space-y-half border-t bg-primary p-base md:px-double pb-[max(12px,env(safe-area-inset-bottom))]"
       >
-        <div
-          className={cn(
-            'flex-1 p-base md:p-double space-y-double',
-            isMobile && 'border-t bg-primary'
-          )}
-        >
+        <div className="flex flex-wrap items-center gap-x-base gap-y-half empty:hidden">
           {!navigated && fileLinkFallback && (
             <a
               className={cn(
@@ -1276,7 +1272,7 @@ function InputBody({
             </a>
           )}
           {isOpen && availablePriorDraft && (
-            <div className="rounded-md border p-base space-y-half text-sm">
+            <InputAnswerDetails label="Saved draft">
               <p className="text-high">
                 A saved draft from an earlier version is available. Read this
                 version before you use it.
@@ -1311,138 +1307,41 @@ function InputBody({
               >
                 Use saved draft
               </button>
-            </div>
+            </InputAnswerDetails>
           )}
-          {isOpen && (
-            <>
-              {proposal && (
-                <div className="rounded-md border border-brand p-base space-y-half text-sm">
-                  <p className="font-medium text-high">
-                    Proposed by the page. Review before you submit.
-                  </p>
-                  <p className="whitespace-pre-wrap break-words">
-                    {detail.version.contract.choices.find(
-                      (c) => c.id === proposal.choice_id
-                    )?.label ?? ''}
-                    {proposal.text ? `\n${proposal.text}` : ''}
-                  </p>
-                  {proposal !== draft && (
-                    <button
-                      className={quietButton}
-                      disabled={busy}
-                      onClick={() => {
-                        setDraft(proposal);
-                        answerRequest.current = null;
-                      }}
-                    >
-                      Use proposed answer
-                    </button>
+          {isOpen && proposal && (
+            <InputAnswerDetails
+              label="Review proposed answer"
+              triggerClassName={`min-h-9 rounded-lg border bg-attention px-base text-sm font-medium text-on-attention touch-target ${focusRing}`}
+            >
+              <p className="font-medium text-high">Proposed by the page.</p>
+              <p tabIndex={0} className="whitespace-pre-wrap break-words">
+                {choices.find((c) => c.id === proposal.choice_id)?.label}
+                {proposal.text ? `\n${proposal.text}` : ''}
+              </p>
+              {proposal !== draft && (
+                <>
+                  {(draft.choice_id || draft.text) && (
+                    <p className="text-sm text-low">
+                      This action replaces your draft.
+                    </p>
                   )}
-                </div>
+                  <PopoverClose
+                    className={quietButton}
+                    disabled={busy}
+                    onClick={() => {
+                      setDraft(proposal);
+                      answerRequest.current = null;
+                    }}
+                  >
+                    Use proposed answer
+                  </PopoverClose>
+                </>
               )}
-              {choices.length > 0 && (
-                <fieldset className="space-y-half" disabled={busy}>
-                  <legend className="mb-base text-sm font-medium text-high">
-                    Your choice
-                  </legend>
-                  {choices.map((choice) => {
-                    const { label, recommended } = splitRecommended(
-                      choice.label
-                    );
-                    const checked = draft.choice_id === choice.id;
-                    return (
-                      <label
-                        key={choice.id}
-                        className={cn(
-                          'flex items-start gap-base rounded-md border p-base cursor-pointer transition-colors has-[:focus-visible]:ring',
-                          checked ? 'border-brand bg-panel' : 'hover:bg-panel'
-                        )}
-                      >
-                        <input
-                          type="radio"
-                          name={`input-choice-${detail.input.id}`}
-                          value={choice.id}
-                          checked={checked}
-                          className="mt-1 size-4 shrink-0 accent-brand focus:outline-none"
-                          onChange={() => {
-                            setDraft({ ...draft, choice_id: choice.id });
-                            setProposal(null);
-                            answerRequest.current = null;
-                          }}
-                        />
-                        <span className="min-w-0 flex-1 text-high leading-snug">
-                          {label}
-                          {recommended && (
-                            <span className="mt-1 flex w-fit items-center gap-1 rounded-full bg-brand px-2 py-px text-xs font-medium text-on-brand">
-                              Recommended
-                            </span>
-                          )}
-                        </span>
-                      </label>
-                    );
-                  })}
-                  {draft.choice_id && (
-                    <button
-                      className={quietButton}
-                      onClick={() => {
-                        setDraft({ ...draft, choice_id: null });
-                        setProposal(null);
-                        answerRequest.current = null;
-                      }}
-                    >
-                      Clear choice
-                    </button>
-                  )}
-                </fieldset>
-              )}
-              <label className="block space-y-half">
-                <span className="block text-sm font-medium text-high">
-                  Reply
-                </span>
-                <textarea
-                  className={`block w-full min-h-28 rounded-lg border bg-secondary p-base text-base text-high resize-y ${focusRing}`}
-                  disabled={busy}
-                  value={draft.text ?? ''}
-                  onChange={(e) => {
-                    setDraft({ ...draft, text: e.target.value });
-                    setProposal(null);
-                    answerRequest.current = null;
-                  }}
-                  onKeyDown={(e) => {
-                    if (
-                      e.key === 'Enter' &&
-                      (e.metaKey || e.ctrlKey) &&
-                      !e.nativeEvent.isComposing &&
-                      canSubmit
-                    ) {
-                      e.preventDefault();
-                      void submit('close');
-                    }
-                  }}
-                />
-              </label>
-            </>
-          )}
-          {detail.input.status === 'answered' && (
-            <p className="text-high">
-              Answer recorded. Close this Input when the work is complete.
-            </p>
-          )}
-          {detail.input.status === 'expired' && (
-            <p className="text-high">
-              This Input expired. Its deadline has passed. The page remains
-              available to read.
-            </p>
-          )}
-          {['closed', 'cancelled'].includes(detail.input.status) && (
-            <p className="text-high">
-              This Input is {detail.input.status}. Your answer stays in the
-              ledger.
-            </p>
+            </InputAnswerDetails>
           )}
           {detail.answers.length > 0 && (
-            <section aria-label="Answer history" className="space-y-half">
-              <h3 className="text-sm font-medium text-high">Answer history</h3>
+            <InputAnswerDetails label="Answer history">
               <ol className="space-y-half">
                 {detail.answers.map((event) => {
                   const payload = event.payload as {
@@ -1477,11 +1376,10 @@ function InputBody({
                   );
                 })}
               </ol>
-            </section>
+            </InputAnswerDetails>
           )}
           {detail.thread.length > 0 && (
-            <section aria-label="Follow-ups" className="space-y-half">
-              <h3 className="text-sm font-medium text-high">Follow-ups</h3>
+            <InputAnswerDetails label="Follow-ups">
               <ol className="space-y-half">
                 {detail.thread.map((event) => {
                   const text =
@@ -1515,10 +1413,91 @@ function InputBody({
                   );
                 })}
               </ol>
-            </section>
+            </InputAnswerDetails>
           )}
         </div>
-        <div className="sticky bottom-0 bg-primary border-t p-base md:px-double space-y-base pb-[max(12px,env(safe-area-inset-bottom))]">
+        {detail.input.status === 'answered' && (
+          <p className="text-high">
+            Answer recorded. Close this Input when the work is complete.
+          </p>
+        )}
+        {detail.input.status === 'expired' && (
+          <p className="text-high">
+            This Input expired. Its deadline has passed. The page remains
+            available to read.
+          </p>
+        )}
+        {['closed', 'cancelled'].includes(detail.input.status) && (
+          <p className="text-high">
+            This Input is {detail.input.status}. Your answer stays in the
+            ledger.
+          </p>
+        )}
+        {isOpen && (
+          <div className="flex flex-wrap gap-half md:gap-base">
+            {choices.length > 0 && (
+              <div className="min-w-0 flex-[1_1_12rem] space-y-half md:flex-none md:w-1/3">
+                <label
+                  htmlFor={choiceControlId}
+                  className="block text-sm font-medium text-high"
+                >
+                  Your choice
+                </label>
+                <select
+                  id={choiceControlId}
+                  className={cn(
+                    selectControl,
+                    editableText,
+                    'block min-h-[44px] w-full truncate bg-secondary text-high'
+                  )}
+                  value={draft.choice_id ?? ''}
+                  disabled={busy}
+                  onChange={(e) => {
+                    setDraft({ ...draft, choice_id: e.target.value || null });
+                    answerRequest.current = null;
+                  }}
+                >
+                  <option value="">No choice</option>
+                  {choices.map((choice) => {
+                    const { label, recommended } = splitRecommended(
+                      choice.label
+                    );
+                    return (
+                      <option key={choice.id} value={choice.id}>
+                        {recommended ? `Recommended: ${label}` : label}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            )}
+            <label className="min-w-0 flex-[1_1_16rem] space-y-half">
+              <span className="block text-sm font-medium text-high">Reply</span>
+              <textarea
+                rows={2}
+                className={`block w-full rounded-lg border bg-secondary px-base py-half text-high resize-y ${editableText} ${focusRing}`}
+                disabled={busy}
+                value={draft.text ?? ''}
+                onChange={(e) => {
+                  setDraft({ ...draft, text: e.target.value });
+                  answerRequest.current = null;
+                }}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === 'Enter' &&
+                    (e.metaKey || e.ctrlKey) &&
+                    !e.nativeEvent.isComposing &&
+                    canSubmit
+                  ) {
+                    e.preventDefault();
+                    void submit('close');
+                  }
+                }}
+              />
+            </label>
+          </div>
+        )}
+        <div className="space-y-half">
           {error && (
             <p role="alert" className="text-sm text-error break-words">
               {error}
@@ -1530,21 +1509,21 @@ function InputBody({
             </p>
           )}
           {isOpen && (
-            <div className="space-y-half">
+            <div className="flex flex-wrap gap-half">
               {!draft.choice_id &&
                 !draft.text?.trim() &&
                 detail.version.contract.allow_no_answer_yet && (
-                  <p className="text-sm text-low">No answer yet</p>
+                  <p className="self-center text-sm text-low">No answer yet</p>
                 )}
               <button
-                className={`w-full min-h-11 rounded-lg bg-brand enabled:hover:bg-brand-hover text-on-brand font-medium disabled:opacity-40 ${focusRing} focus-visible:ring-on-brand focus-visible:ring-offset-2`}
+                className={`min-h-11 grow rounded-lg bg-brand px-base enabled:hover:bg-brand-hover text-on-brand font-medium disabled:opacity-40 ${focusRing} focus-visible:ring-on-brand focus-visible:ring-offset-2`}
                 disabled={!canSubmit}
                 onClick={() => void submit('close')}
               >
                 Submit and close
               </button>
               <button
-                className={`w-full min-h-11 rounded-lg border bg-primary text-high enabled:hover:bg-secondary disabled:opacity-40 ${focusRing}`}
+                className={`min-h-11 grow rounded-lg border bg-primary px-base text-high enabled:hover:bg-secondary disabled:opacity-40 ${focusRing}`}
                 disabled={!canSubmit}
                 onClick={() => void submit('keep_open')}
               >
@@ -1552,7 +1531,7 @@ function InputBody({
               </button>
             </div>
           )}
-          <div className="flex items-center gap-base">
+          <div className="flex flex-wrap items-center gap-x-base gap-y-half">
             {isOpen && (
               <Popover open={scheduleOpen} onOpenChange={setScheduleOpen}>
                 <PopoverTrigger asChild>
@@ -1580,7 +1559,7 @@ function InputBody({
                       step="60"
                       value={scheduleTime}
                       disabled={busy}
-                      className={`block w-full min-h-11 rounded-md border bg-secondary px-base text-high ${focusRing}`}
+                      className={`block w-full min-h-11 rounded-lg border bg-secondary px-base text-high ${editableText} ${focusRing}`}
                       onChange={(event) => {
                         setScheduleTime(event.target.value);
                         scheduleRequest.current = null;
@@ -1646,7 +1625,7 @@ function InputBody({
             </div>
           </div>
         </div>
-      </aside>
+      </section>
     </div>
   );
 }
