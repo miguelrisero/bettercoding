@@ -640,16 +640,27 @@ export function WorkspacesLayout() {
             ) : null
           }
         >
-          {isCreateMode ? (
-            <CreateModeProvider
-              key={createModeProviderKey}
-              initialState={createModeSeed.state}
-            >
-              {mainContent}
-            </CreateModeProvider>
-          ) : (
-            mainContent
-          )}
+          {/* The page panel floats on the window ink with an 8px gutter; the
+              left resize handle is the gutter beside the sidebar. */}
+          <div
+            className={cn(
+              'h-full pr-base pb-base',
+              !isLeftSidebarVisible && 'pl-base'
+            )}
+          >
+            <div className="surface-panel h-full">
+              {isCreateMode ? (
+                <CreateModeProvider
+                  key={createModeProviderKey}
+                  initialState={createModeSeed.state}
+                >
+                  {mainContent}
+                </CreateModeProvider>
+              ) : (
+                mainContent
+              )}
+            </div>
+          </div>
         </WorkspaceSidebarGroup>
       </div>
     </div>

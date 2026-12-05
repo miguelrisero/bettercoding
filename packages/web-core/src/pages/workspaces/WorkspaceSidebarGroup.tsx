@@ -12,6 +12,7 @@ import {
   Separator,
   type PanelImperativeHandle,
 } from 'react-resizable-panels';
+import { cn } from '@/shared/lib/utils';
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MIN_WIDTH,
@@ -137,7 +138,11 @@ export function WorkspaceSidebarGroup({
       id={`${side}-sidebar-separator`}
       elementRef={separatorRef}
       aria-label={`Resize ${side} sidebar`}
-      className="w-1 bg-transparent hover:bg-brand/50 focus-visible:bg-brand/50 focus-visible:outline-none transition-colors cursor-col-resize"
+      className={cn(
+        'w-1 bg-transparent hover:bg-brand/50 focus-visible:bg-brand/50 focus-visible:outline-none transition-colors cursor-col-resize',
+        // The left handle sits on the window ink, beside the sidebar
+        side === 'left' && 'surface-ink'
+      )}
       style={{ width: SIDEBAR_SEPARATOR_WIDTH }}
       onKeyDown={(event) => {
         if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {

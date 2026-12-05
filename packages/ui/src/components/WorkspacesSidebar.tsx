@@ -380,7 +380,7 @@ export function WorkspacesSidebar({
   ];
 
   return (
-    <div className="w-full h-full bg-secondary flex flex-col">
+    <div className="surface-ink w-full h-full flex flex-col">
       {/* Header + Search */}
       <div className="flex flex-col gap-base">
         <CollapsibleSectionHeader

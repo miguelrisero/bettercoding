@@ -90,6 +90,10 @@ html {
     /* Text on accent */
     --text-on-brand: 0 0% 100%;
     --shadow-float: 0 20px 60px rgb(9 51 68 / 12%);
+
+    /* App shell: the ink window behind the chrome and the page panel */
+    --bg-window: 197.3 76.6% 15.1%; /* ink */
+    --radius-window: 20px;
   }
 
   /* Dark: the ink surfaces of the design, lime as the main action */
@@ -152,8 +156,9 @@ html {
     /* Text on accent */
     --text-on-brand: var(--_primary-foreground);
     --shadow-float: 0 20px 60px rgb(0 0 0 / 40%);
-    /* Console (dark) */
-    --_console-background: 198.2 80.5% 8%;
+    --bg-window: 198.2 80.5% 8%; /* ink deep */
+    /* Console (dark): the ink of the page panel */
+    --_console-background: 197.3 76.6% 15.1%;
     --_console-foreground: 198.5 23.6% 89.2%;
     --_console-success: 145 50% 62.4%;
     --_console-error: 11.2 80.4% 70%;
@@ -168,6 +173,48 @@ html {
     --_syntax-tag: #7ee787;
     --_syntax-punctuation: #c9d1d9;
     --_syntax-deleted: #ffdcd7;
+  }
+
+  /* Ink chrome (Figma F11 "Console shell", "Sidebar ink"). The navbar and the
+     workspaces sidebar carry this class: it re-points the surface, text and
+     accent tokens to their on-ink values, so children keep using text-high,
+     bg-panel, bg-brand and so on. Popovers, menus and dialogs portal to <body>
+     and keep the normal tokens. */
+  .surface-ink {
+    --bg-primary: var(--bg-window);
+    --bg-secondary: var(--bg-window);
+    --bg-panel: 195.4 71.4% 19.2%; /* nav active #0e4254 */
+    --text-high: 0 0% 100%;
+    --text-normal: 0 0% 100%;
+    --text-low: 198.5 19.1% 73.3%; /* on ink #aec0c8 */
+    --border: 197.3 40.6% 25.1%; /* white 12% on ink, opaque */
+    /* #2c6a7e: 2.21:1 on ink, 2.92:1 on ink deep (see .nav-active) */
+    --nav-active: 194.6 48.2% 33.3%;
+    --error: 11.2 80.4% 70%;
+    --success: 145 50% 62.4%;
+    --warning: 34.4 83.3% 64.7%;
+    --info: 208.9 74.7% 70.6%;
+    --merged: 193 39.9% 66.1%;
+    --brand: 74.9 100% 75.5%; /* lime */
+    --brand-hover: 74.6 77.4% 63.5%; /* lime deep */
+    --text-on-brand: 197.3 76.6% 15.1%; /* ink */
+    --attention: 74.9 100% 75.5%;
+    --text-on-attention: 197.3 76.6% 15.1%;
+    --ring: 74.6 77.4% 63.5%;
+    color: hsl(var(--text-normal));
+    background-color: hsl(var(--bg-window));
+  }
+
+  .dark .surface-ink {
+    --border: 198.6 29.9% 19%; /* white 12% on ink deep, opaque */
+  }
+
+  /* Page panel: the rounded surface that floats on the window ink. Dark mode
+     lifts its surfaces one step so it reads above the ink-deep window. */
+  .dark .surface-panel {
+    --bg-primary: 197.3 76.6% 15.1%; /* ink */
+    --bg-secondary: 195.4 71.4% 19.2%; /* nav active */
+    --bg-panel: 195.7 49.6% 25.7%; /* nav active + white 8% */
   }
 }
 
@@ -307,6 +354,24 @@ html {
   button * {
     @apply transition-colors duration-200;
     cursor: pointer;
+  }
+}
+
+@layer components {
+  .surface-panel {
+    @apply overflow-hidden rounded-window bg-primary;
+  }
+
+  /* Active nav row and active icon on ink (Figma "Nav row on ink", Active).
+     Content on the fill is white, #dde6ea or lime, at 4.5:1 or more. */
+  .nav-active {
+    background-color: hsl(var(--nav-active));
+    --text-low: 198.5 23.6% 89.2%; /* #dde6ea */
+    --error: 0 0% 100%;
+    --success: 0 0% 100%;
+    --warning: 0 0% 100%;
+    --info: 0 0% 100%;
+    --merged: 0 0% 100%;
   }
 }
 

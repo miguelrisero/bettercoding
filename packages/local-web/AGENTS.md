@@ -31,6 +31,7 @@ Do not add `dark:` variants for colour or shape. Each token carries its light an
 | `bg-primary` | white | ink deep `#041b25` | Panels, dialogs, popovers, menus |
 | `bg-secondary` | canvas `#f6f7f2` | ink `#093344` | Page, sidebars, fields, quiet buttons |
 | `bg-panel` | soft pill `#eceeee` | nav active `#0e4254` | Active row, quiet hover |
+| `bg-window` | ink `#093344` | ink deep `#041b25` | The app window behind the chrome and the page panel |
 | `border` | hairline `#e5e6e6` | `#264b5a` | 1px lines |
 
 **Accent colors**:
@@ -40,7 +41,7 @@ Do not add `dark:` variants for colour or shape. Each token carries its light an
 - `error`, `success`, `warning`, `info` - Status text and icons. Status backgrounds use the same token at 10% (`bg-error/10`, `bg-warning/10`).
 - `merged` - Merged state.
 
-**Console colors**: `--console-background` and `--console-foreground` (white and ink in light, ink deep and `#dde6ea` in dark). The xterm terminal reads them in `../web-core/src/shared/lib/terminalTheme.ts` and follows the theme class on `<html>`.
+**Console colors**: `--console-background` and `--console-foreground` (white and ink in light, ink and `#dde6ea` in dark). They match the fill of the page panel. The xterm terminal reads them in `../web-core/src/shared/lib/terminalTheme.ts` and follows the theme class on `<html>`.
 
 ### Typography
 
@@ -70,6 +71,7 @@ Custom spacing tokens:
 - `rounded-md` - 10px. Small buttons and icon tiles.
 - `rounded-lg` - 12px. Buttons and fields at normal size.
 - `rounded-xl` - 16px. Cards, popovers, menus, toasts.
+- `rounded-window` - 20px (`--radius-window`). The page panel of the app shell.
 - `rounded-2xl` - 24px. Dialogs.
 - `rounded-full` - Chips and status dots only.
 
@@ -96,7 +98,37 @@ The `ring` utility draws a 3px ring at full opacity in the `ring` colour: ink (`
 
 ### Logo
 
-`BrandLogo` (`@bettercoding/ui/components/BrandLogo`) shows the Patricia mark and the "Patricia Coding" wordmark. It takes its size from the font size, for example `<BrandLogo className="text-xl" />`. The head image is `packages/public/patricia-head.svg`.
+`BrandLogo` (`@bettercoding/ui/components/BrandLogo`) shows the Patricia mark and the "Patricia Coding" wordmark. It takes its size from the font size, for example `<BrandLogo className="text-xl" />`. The head image is `packages/public/patricia-head.svg`. Inside `.surface-ink` the wordmark is white and the lime chip keeps the ink head, through the scoped tokens.
+
+### App Shell
+
+The shell follows Figma F11 "Console shell". The window is ink. The navbar and the workspaces sidebar sit on it with no line. The page is one rounded panel that floats on the ink.
+
+- **Window**: the desktop root of `SharedAppLayout` uses `bg-window`.
+- **Ink chrome**: the navbar (`Navbar.tsx`, desktop and phone top bar), the workspaces sidebar (`WorkspacesSidebar.tsx`) and the left resize handle carry the `.surface-ink` class. The class paints the window ink, sets the text colour and re-points the tokens below. Children keep using the normal utilities (`text-high`, `bg-panel`, `bg-brand`, `border`, `ring`) and get the on-ink colours.
+- **Page panel**: the `.surface-panel` class gives `bg-primary`, `rounded-window` and `overflow-hidden`. `WorkspacesLayout` wraps everything right of the left sidebar (centre content and right sidebar) in it, with an 8px ink gutter on the right and bottom, and on the left when the sidebar is hidden. `NotificationsPage` uses the same panel. In dark mode the panel lifts its surfaces one step, so it reads above the ink-deep window.
+- **Portals**: popovers, menus, tooltips and dialogs portal to `<body>`, so they keep the normal tokens. A floating surface that renders inside the chrome must portal too.
+- **Phones** (below 768px): there is no panel and no gutter. The top bar and the Workspaces tab use `.surface-ink`. The bottom tab bar keeps the normal tokens.
+
+| Token in `.surface-ink` | Light | Dark |
+|---|---|---|
+| `bg-primary`, `bg-secondary` | ink `#093344` | ink deep `#041b25` |
+| `bg-panel` | nav active `#0e4254` | nav active `#0e4254` |
+| `text-high`, `text-normal` | white | white |
+| `text-low` | on ink `#aec0c8` | on ink `#aec0c8` |
+| `border` | white 12% on ink `#264b5a` | white 12% on ink deep `#22363f` |
+| `brand`, `attention` | lime `#e0ff82`, with ink text | lime `#e0ff82`, with ink text |
+| `brand-hover`, `ring` | lime deep `#c7ea5a` | lime deep `#c7ea5a` |
+| `--nav-active` | `#2c6a7e`, 2.21:1 on ink | `#2c6a7e`, 2.92:1 on ink deep |
+| `error`, `success`, `warning`, `info`, `merged` | the dark-theme values, 5.5:1 or more on ink | the dark-theme values |
+
+**Active nav row**: the `.nav-active` class paints the `--nav-active` fill. Use it inside `.surface-ink` for the active `WorkspaceSummary` row, its action strip and the active navbar icons. Content on the fill is white (6.05:1), `#dde6ea` for `text-low` (4.78:1) or lime (5.42:1). The status tokens are white on the fill. The fill and these ratios are the same in light and dark mode.
+
+| Token in `.surface-panel` (dark only) | Value |
+|---|---|
+| `bg-primary` | ink `#093344` |
+| `bg-secondary` | nav active `#0e4254` |
+| `bg-panel` | nav active with white 8% `#215162` |
 
 ### Example Component Styling
 
@@ -110,8 +142,8 @@ className="flex items-center justify-center rounded-md text-low hover:text-norma
 // Popover
 className="bg-primary border border-border rounded-xl p-base shadow-float"
 
-// Sidebar container
-className="w-64 bg-secondary shrink-0 p-base"
+// Sidebar container on the window ink
+className="surface-ink w-64 shrink-0 p-base"
 ```
 
 ### Architecture Rules

@@ -11,6 +11,7 @@ import {
 } from '@/shared/lib/notificationMessage';
 import { formatRelativeTime } from '@/shared/lib/date';
 import { cn } from '@/shared/lib/utils';
+import { useIsMobile } from '@/shared/hooks/useIsMobile';
 
 function NotificationMessage({
   segments,
@@ -53,7 +54,20 @@ function NotificationMessage({
   );
 }
 
+// Desktop: the page panel on the window ink. Phones keep the full-bleed page.
 export function NotificationsPage() {
+  const isMobile = useIsMobile();
+  if (isMobile) return <NotificationsContent />;
+  return (
+    <div className="h-full px-base pb-base">
+      <div className="surface-panel h-full">
+        <NotificationsContent />
+      </div>
+    </div>
+  );
+}
+
+function NotificationsContent() {
   const router = useRouter();
   const { data, updateMany, enabled, unseenCount, groupedNotifications } =
     useNotifications();

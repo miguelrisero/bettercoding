@@ -70,7 +70,7 @@ function NavbarIconButton({
       className={cn(
         'flex items-center justify-center rounded-sm',
         'text-low hover:text-normal',
-        isActive && 'bg-panel text-high',
+        isActive && 'nav-active text-high',
         className
       )}
       {...props}
@@ -250,7 +250,7 @@ export function Navbar({
         <nav
           aria-label="App bar"
           className={cn(
-            'flex items-center gap-half px-half bg-secondary border-b shrink-0',
+            'surface-ink flex items-center gap-half px-half shrink-0',
             className
           )}
         >
@@ -365,7 +365,7 @@ export function Navbar({
     <nav
       data-tauri-drag-region
       className={cn(
-        'flex items-center justify-between px-base py-half bg-secondary border-b shrink-0',
+        'surface-ink flex items-center justify-between px-base py-half shrink-0',
         className
       )}
     >
