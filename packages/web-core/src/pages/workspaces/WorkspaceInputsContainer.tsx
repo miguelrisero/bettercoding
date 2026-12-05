@@ -1537,7 +1537,7 @@ function InputBody({
                   <p className="text-sm text-low">No answer yet</p>
                 )}
               <button
-                className={`w-full min-h-11 rounded-lg bg-brand enabled:hover:bg-brand-hover text-on-brand font-medium disabled:opacity-40 ${focusRing} focus-visible:ring-offset-2`}
+                className={`w-full min-h-11 rounded-lg bg-brand enabled:hover:bg-brand-hover text-on-brand font-medium disabled:opacity-40 ${focusRing} focus-visible:ring-on-brand focus-visible:ring-offset-2`}
                 disabled={!canSubmit}
                 onClick={() => void submit('close')}
               >
