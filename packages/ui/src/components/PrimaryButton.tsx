@@ -20,18 +20,18 @@ export function PrimaryButton({
   children,
   className,
 }: PrimaryButtonProps) {
-  const variantStyles = disabled
-    ? 'cursor-not-allowed bg-panel'
-    : variant === 'default'
-      ? 'bg-brand hover:bg-brand-hover text-on-brand'
+  const variantStyles =
+    variant === 'default'
+      ? 'bg-brand enabled:hover:bg-brand-hover text-on-brand'
       : variant === 'secondary'
-        ? 'bg-brand-secondary hover:bg-brand-hover text-on-brand'
-        : 'bg-panel hover:bg-secondary text-normal';
+        ? 'bg-primary border border-border enabled:hover:bg-secondary text-normal'
+        : 'bg-secondary enabled:hover:bg-panel text-normal';
 
   return (
     <button
       className={cn(
-        'rounded-sm px-base py-half text-cta min-h-cta flex gap-half items-center dark:rounded-full',
+        'rounded-lg px-base py-half text-cta min-h-cta flex gap-half items-center',
+        'focus-visible:outline-none focus-visible:ring disabled:cursor-not-allowed disabled:opacity-40',
         variantStyles,
         className
       )}

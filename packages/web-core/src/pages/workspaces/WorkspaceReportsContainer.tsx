@@ -262,7 +262,7 @@ function Reports({
                       </Dialog.Trigger>
                       <Dialog.Portal>
                         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/60" />
-                        <Dialog.Content className="new-design fixed inset-3 z-50 flex min-h-0 flex-col gap-base overflow-hidden rounded-lg border bg-primary p-base text-normal shadow-xl md:inset-12 md:p-double">
+                        <Dialog.Content className="new-design fixed inset-3 z-50 flex min-h-0 flex-col gap-base overflow-hidden rounded-2xl border bg-primary p-base text-normal shadow-xl md:inset-12 md:p-double">
                           <div className="flex shrink-0 items-start justify-between gap-base">
                             <Dialog.Title className="min-w-0 text-xl font-semibold text-high [overflow-wrap:anywhere]">
                               {item.title}

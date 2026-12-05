@@ -1,44 +1,82 @@
-import type { ITheme } from '@xterm/xterm';
+import type { ITheme, Terminal } from '@xterm/xterm';
+
+/** Terminal surface color; follows the console tokens in light and dark. */
+export const TERMINAL_BACKGROUND = 'hsl(var(--console-background))';
 
 /**
- * Terminal background, exported so containers can paint their padding ring
- * the same color as the xterm canvas.
+ * TUI programs (claude, tmux) often pick colors that assume a dark terminal.
+ * xterm lifts any foreground below this contrast against its cell background,
+ * so ANSI and truecolor text stays readable on the light console too.
  */
-export const TERMINAL_BACKGROUND = '#0d0d0d';
+export const TERMINAL_MINIMUM_CONTRAST_RATIO = 4.5;
+
+const LIGHT_ANSI: ITheme = {
+  black: '#093344',
+  red: '#b4452f',
+  green: '#1c7d43',
+  yellow: '#9a5b0b',
+  blue: '#1763a6',
+  magenta: '#8250df',
+  cyan: '#1b7c83',
+  white: '#5a6d77',
+  brightBlack: '#686e6e',
+  brightRed: '#a40e26',
+  brightGreen: '#1a7f37',
+  brightYellow: '#633c01',
+  brightBlue: '#0969da',
+  brightMagenta: '#a475f9',
+  brightCyan: '#3192aa',
+  brightWhite: '#aec0c8',
+};
+
+const DARK_ANSI: ITheme = {
+  black: '#1a1a1a',
+  red: '#f7768e',
+  green: '#9ece6a',
+  yellow: '#e0af68',
+  blue: '#7aa2f7',
+  magenta: '#bb9af7',
+  cyan: '#7dcfff',
+  white: '#c0caf5',
+  brightBlack: '#545c7e',
+  brightRed: '#ff899d',
+  brightGreen: '#b9f27c',
+  brightYellow: '#f0c674',
+  brightBlue: '#8db0ff',
+  brightMagenta: '#c9a8fa',
+  brightCyan: '#a4daff',
+  brightWhite: '#ffffff',
+};
 
 /**
- * Fixed dark terminal palette, independent of the app theme.
- *
- * Terminals used to follow the app's light/dark mode, but TUI programs
- * (claude, tmux, anything colored) pick their colors assuming a dark
- * terminal — on the light theme that produced white-on-white text and
- * washed-out panels. One always-dark palette keeps every embedded terminal
- * readable in both app themes; near-black (not pure black) so ANSI black
- * panels drawn by TUIs still read as surfaces.
+ * xterm paints on a canvas, so it needs resolved colors: read the console
+ * tokens for the theme currently on <html>.
  */
 export function getTerminalTheme(): ITheme {
+  const root = document.documentElement;
+  const style = getComputedStyle(root);
+  const token = (name: string) => `hsl(${style.getPropertyValue(name).trim()})`;
+  const background = token('--console-background');
+  const foreground = token('--console-foreground');
   return {
-    background: TERMINAL_BACKGROUND,
-    foreground: '#e6e6e6',
-    cursor: '#e6e6e6',
-    cursorAccent: TERMINAL_BACKGROUND,
-    selectionBackground: '#3d4966',
-    selectionForeground: '#e6e6e6',
-    black: '#1a1a1a',
-    red: '#f7768e',
-    green: '#9ece6a',
-    yellow: '#e0af68',
-    blue: '#7aa2f7',
-    magenta: '#bb9af7',
-    cyan: '#7dcfff',
-    white: '#c0caf5',
-    brightBlack: '#545c7e',
-    brightRed: '#ff899d',
-    brightGreen: '#b9f27c',
-    brightYellow: '#f0c674',
-    brightBlue: '#8db0ff',
-    brightMagenta: '#c9a8fa',
-    brightCyan: '#a4daff',
-    brightWhite: '#ffffff',
+    ...(root.classList.contains('dark') ? DARK_ANSI : LIGHT_ANSI),
+    background,
+    foreground,
+    cursor: foreground,
+    cursorAccent: background,
+    selectionBackground: token('--attention'),
+    selectionForeground: token('--text-on-attention'),
   };
+}
+
+/** Repaints the terminal whenever the light/dark class on <html> changes. */
+export function followAppTheme(terminal: Terminal): () => void {
+  const observer = new MutationObserver(() => {
+    terminal.options.theme = getTerminalTheme();
+  });
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['class'],
+  });
+  return () => observer.disconnect();
 }

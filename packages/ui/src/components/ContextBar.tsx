@@ -27,7 +27,6 @@ const ContextBarButton = forwardRef<HTMLButtonElement, ContextBarButtonProps>(
         type="button"
         className={cn(
           'flex items-center justify-center transition-colors',
-          'drop-shadow-[2px_2px_4px_rgba(121,121,121,0.25)]',
           'text-low group-hover:text-normal',
           disabled && 'opacity-40'
         )}
@@ -147,7 +146,7 @@ export function ContextBar({
       )}
       style={style}
     >
-      <div className="group bg-secondary/50 backdrop-blur-sm border border-secondary rounded shadow-[inset_2px_2px_5px_rgba(255,255,255,0.03),_0_0_10px_rgba(0,0,0,0.2)] hover:shadow-[inset_2px_2px_5px_rgba(255,255,255,0.06),_0_0_10px_rgba(0,0,0,0.4)] transition-shadow px-base">
+      <div className="group bg-secondary/50 backdrop-blur-sm border border-secondary rounded shadow-float px-base">
         <DragHandle
           onMouseDown={onDragHandleMouseDown}
           isDragging={isDragging}

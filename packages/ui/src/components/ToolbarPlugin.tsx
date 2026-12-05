@@ -184,7 +184,7 @@ export function ToolbarPlugin() {
   return createPortal(
     <div
       data-floating-toolbar
-      className="fixed z-[10000] flex items-center gap-0.5 px-1.5 py-1 bg-popover bg-panel/20 backdrop-blur-sm  text-popover-foreground border border-border rounded-lg shadow-lg animate-in fade-in-0 duration-100"
+      className="fixed z-[10000] flex items-center gap-0.5 px-1.5 py-1 bg-primary/80 backdrop-blur-sm text-normal border border-border rounded-xl shadow-float animate-in fade-in-0 duration-100"
       style={{
         top: position.top,
         left: position.left,

@@ -65,7 +65,7 @@ export function BulkActionBar({
 
   return (
     <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50">
-      <div className="flex items-center gap-half bg-primary border border-secondary rounded-lg shadow-[0_4px_24px_rgba(0,0,0,0.3)] px-base py-half">
+      <div className="flex items-center gap-half bg-primary border border-secondary rounded-xl shadow-float px-base py-half">
         <span className="text-sm font-medium text-high whitespace-nowrap px-half">
           {t('kanban.bulkSelectedCount', {
             count: selectedCount,

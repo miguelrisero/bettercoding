@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 
-const BASE_TITLE = 'BetterCoding';
+const BASE_TITLE = 'Patricia Coding';
 
 /**
  * Sets the document title based on the given parts.

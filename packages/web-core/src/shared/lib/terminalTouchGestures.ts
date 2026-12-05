@@ -560,8 +560,8 @@ export function installTerminalTouchGestures(
   overlay.style.cssText =
     'position:absolute;top:0;left:0;z-index:20;display:none;' +
     'box-sizing:border-box;max-width:100%;max-height:100%;padding:6px 10px;' +
-    'border-radius:9999px;background:rgba(0,0,0,0.72);color:#fff;' +
-    'box-shadow:0 1px 3px rgba(0,0,0,0.35);font-size:16px;' +
+    'border-radius:9999px;background:hsl(var(--brand));' +
+    'color:hsl(var(--text-on-brand));box-shadow:var(--shadow-float);font-size:16px;' +
     'font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;' +
     'line-height:1;white-space:nowrap;overflow:hidden;pointer-events:none;' +
     'user-select:none;';

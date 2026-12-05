@@ -296,8 +296,7 @@ export function ModelList({
                     <span
                       className={cn(
                         'inline-flex items-center justify-center',
-                        'size-5 rounded-sm bg-border/80 text-normal',
-                        'dark:bg-secondary/70'
+                        'size-5 rounded-sm bg-border/80 text-normal'
                       )}
                       title="Reasoning supported"
                     >

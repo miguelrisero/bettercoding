@@ -28,6 +28,7 @@ import { cn, playSound } from '@/shared/lib/utils';
 import { isTauriApp } from '@/shared/lib/platform';
 import { useAppNavigation } from '@/shared/hooks/useAppNavigation';
 import { PrimaryButton } from '@bettercoding/ui/components/PrimaryButton';
+import { BrandLogo } from '@bettercoding/ui/components/BrandLogo';
 
 type SoundOption = {
   value: SoundFile;
@@ -283,9 +284,7 @@ export function LandingPage() {
         {/* Header */}
         <header className="shrink-0 space-y-base p-double pb-base">
           <div className="flex items-center justify-between">
-            <span className="font-app-mono text-xl font-semibold tracking-tight text-high select-none">
-              Better<span className="text-brand">Coding</span>
-            </span>
+            <BrandLogo className="text-xl" />
             <div className="flex flex-wrap items-center gap-2">
               {SOCIAL_LINKS.map((link) => (
                 <PrimaryButton

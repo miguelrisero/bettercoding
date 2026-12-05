@@ -48,7 +48,7 @@ export function Toast({
       role={isError ? 'alert' : 'status'}
       aria-live={isError ? 'assertive' : 'polite'}
       className={cn(
-        'flex min-h-10 w-max max-w-[min(32rem,calc(100vw-2rem))] items-center gap-base rounded-md border border-border bg-panel px-base py-half text-sm text-pretty shadow-lg',
+        'flex min-h-10 w-max max-w-[min(32rem,calc(100vw-2rem))] items-center gap-base rounded-xl border border-border bg-primary px-base py-half text-sm text-pretty shadow-float',
         'animate-in fade-in-0 slide-in-from-bottom-1 duration-150 motion-reduce:animate-none',
         toneStyles[tone],
         className
@@ -61,7 +61,7 @@ export function Toast({
           type="button"
           onClick={onDismiss}
           aria-label={dismissLabel}
-          className="-my-half -mr-half flex size-10 shrink-0 items-center justify-center rounded-sm text-low transition-colors hover:bg-secondary hover:text-normal focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand"
+          className="-my-half -mr-half flex size-10 shrink-0 items-center justify-center rounded-md text-low transition-colors hover:bg-panel hover:text-normal focus-visible:outline-none focus-visible:ring focus-visible:ring-inset"
         >
           <XIcon className="size-icon-sm" weight="bold" aria-hidden="true" />
         </button>

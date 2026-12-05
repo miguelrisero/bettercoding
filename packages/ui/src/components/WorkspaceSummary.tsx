@@ -108,10 +108,7 @@ export function WorkspaceSummary({
     <div
       className={cn(
         'group relative rounded-sm transition-colors duration-100 overflow-hidden',
-        isActive && 'is-active bg-brand/10 dark:bg-panel',
-        needsAttention &&
-          'dark:ring-1 dark:ring-inset dark:ring-on-attention/35',
-        needsAttention && !isActive && 'dark:bg-secondary',
+        isActive && 'is-active bg-panel',
         className
       )}
     >
@@ -119,7 +116,7 @@ export function WorkspaceSummary({
       <div
         className={cn(
           'absolute left-0 top-0 bottom-0 w-1 rounded-r-sm transition-colors duration-100',
-          isActive ? 'bg-brand dark:bg-normal' : 'bg-transparent'
+          isActive ? 'bg-brand' : 'bg-transparent'
         )}
       />
       <button
@@ -263,7 +260,7 @@ export function WorkspaceSummary({
           <div
             className={cn(
               'flex items-center pr-base h-full',
-              isActive ? 'bg-brand/10 dark:bg-panel' : 'bg-secondary'
+              isActive ? 'bg-panel' : 'bg-secondary'
             )}
           >
             <button

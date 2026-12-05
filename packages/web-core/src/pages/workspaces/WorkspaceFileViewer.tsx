@@ -151,7 +151,7 @@ export function WorkspaceFileViewer({
         <Dialog.Overlay className="fixed inset-0 bg-black/60 z-50" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="new-design fixed inset-0 md:inset-6 z-50 bg-primary text-normal flex flex-col min-h-0 md:rounded-lg md:border shadow-xl overflow-hidden focus:outline-none"
+          className="new-design fixed inset-0 md:inset-6 z-50 bg-primary text-normal flex flex-col min-h-0 md:rounded-2xl md:border shadow-float overflow-hidden focus:outline-none"
         >
           <header className="flex items-center gap-half px-half md:px-base py-half border-b shrink-0">
             <Dialog.Close aria-label="Close file preview" className={action}>

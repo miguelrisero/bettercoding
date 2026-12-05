@@ -116,7 +116,7 @@ function buildSpecialItem(
         <Tooltip content={tooltip} shortcut={shortcut} side="left">
           <button
             type="button"
-            className="flex items-center justify-center transition-colors drop-shadow-[2px_2px_4px_rgba(121,121,121,0.25)]"
+            className="flex items-center justify-center transition-colors"
             aria-label={tooltip}
             onClick={onExecuteAction}
             disabled={!enabled}

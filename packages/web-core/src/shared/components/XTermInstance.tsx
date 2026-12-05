@@ -13,6 +13,8 @@ import '@xterm/xterm/css/xterm.css';
 
 import {
   TERMINAL_BACKGROUND,
+  TERMINAL_MINIMUM_CONTRAST_RATIO,
+  followAppTheme,
   getTerminalTheme,
 } from '@/shared/lib/terminalTheme';
 import { syncTerminalFitState } from '@/shared/lib/terminalPresence';
@@ -109,6 +111,13 @@ export function XTermInstance({
       }
     };
   }, [liveTerminal, fileViewer, workspaceId]);
+
+  // A reattached terminal may have missed a theme switch while detached.
+  useEffect(() => {
+    if (!liveTerminal) return;
+    liveTerminal.options.theme = getTerminalTheme();
+    return followAppTheme(liveTerminal);
+  }, [liveTerminal]);
 
   const {
     registerTerminalInstance,
@@ -290,6 +299,7 @@ export function XTermInstance({
           : TERMINAL_DEFAULT_FONT_SIZE,
         fontFamily: '"IBM Plex Mono", monospace',
         theme: getTerminalTheme(),
+        minimumContrastRatio: TERMINAL_MINIMUM_CONTRAST_RATIO,
       });
 
       fitAddon = new FitAddon();
@@ -501,9 +511,7 @@ export function XTermInstance({
   );
 
   return (
-    // The padding ring is painted terminal-black (not the app surface color)
-    // so the always-dark terminal doesn't sit in a light frame on the light
-    // theme.
+    // The padding ring uses the console color so the canvas has no frame.
     <div
       ref={resizeRef}
       className="w-full h-full flex flex-col px-2 py-1 overscroll-contain"

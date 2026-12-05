@@ -41,7 +41,7 @@ export function EmojiPicker({ onSelect, children }: EmojiPickerProps) {
       <PopoverContent
         sideOffset={4}
         className={cn(
-          'w-auto bg-panel border border-border rounded-sm p-base shadow-md',
+          'w-auto bg-primary border border-border rounded-xl p-base shadow-float',
           'data-[state=open]:animate-in',
           'data-[state=open]:fade-in-0',
           'data-[state=open]:zoom-in-95',

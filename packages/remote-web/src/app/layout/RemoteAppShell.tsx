@@ -184,7 +184,7 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
                             ? "bg-success"
                             : host.status === "offline"
                               ? "bg-low"
-                              : "bg-white border-warning",
+                              : "bg-primary border-warning",
                         )}
                         aria-hidden="true"
                       />
@@ -307,7 +307,7 @@ export function RemoteAppShell({ children }: RemoteAppShellProps) {
                             isOnline
                               ? "bg-success"
                               : isUnpaired
-                                ? "border border-warning bg-white"
+                                ? "border border-warning bg-primary"
                                 : "bg-low",
                           )}
                         />

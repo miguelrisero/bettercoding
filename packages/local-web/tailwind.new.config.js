@@ -123,6 +123,8 @@ module.exports = {
         'brand-secondary': "hsl(var(--brand-secondary))",
         error: "hsl(var(--error))",
         success: "hsl(var(--success))",
+        warning: "hsl(var(--warning))",
+        info: "hsl(var(--info))",
         merged: "hsl(var(--merged))",
         attention: "hsl(var(--attention))",
         "on-attention": "hsl(var(--text-on-attention))",

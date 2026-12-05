@@ -231,7 +231,7 @@ const KeyboardShortcutsDialogImpl = create<NoProps>(() => {
         <div
           className={cn(
             'w-[700px] max-h-[80vh]',
-            'bg-panel/95 backdrop-blur-sm rounded-sm border border-border/50 shadow-lg',
+            'bg-primary/95 backdrop-blur-sm rounded-2xl border border-border/50 shadow-float',
             'animate-in fade-in-0 slide-in-from-bottom-4 duration-200',
             'flex flex-col overflow-hidden'
           )}

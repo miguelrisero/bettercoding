@@ -46,7 +46,6 @@ export function CopyButton({
     <button
       className={cn(
         'flex items-center justify-center transition-colors',
-        'drop-shadow-[2px_2px_4px_rgba(121,121,121,0.25)]',
         'text-low group-hover:text-normal'
       )}
       aria-label={tooltip}

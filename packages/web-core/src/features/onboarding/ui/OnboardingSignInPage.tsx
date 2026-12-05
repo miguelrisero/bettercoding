@@ -10,6 +10,7 @@ import { usePostHog } from 'posthog-js/react';
 import { useUserSystem } from '@/shared/hooks/useUserSystem';
 import { OAuthSignInButton } from '@bettercoding/ui/components/OAuthButtons';
 import { PrimaryButton } from '@bettercoding/ui/components/PrimaryButton';
+import { BrandLogo } from '@bettercoding/ui/components/BrandLogo';
 import { oauthApi, type AuthMethodsResponse } from '@/shared/lib/api';
 import { isTauriApp } from '@/shared/lib/platform';
 import { useAppNavigation } from '@/shared/hooks/useAppNavigation';
@@ -232,9 +233,7 @@ export function OnboardingSignInPage() {
         <div className="rounded-sm border border-border bg-secondary p-double space-y-double">
           <header className="space-y-double text-center">
             <div className="flex justify-center">
-              <span className="font-app-mono text-xl font-semibold tracking-tight text-high select-none">
-                Better<span className="text-brand">Coding</span>
-              </span>
+              <BrandLogo className="text-xl" />
             </div>
             {!isLoggedIn && (
               <p className="text-sm text-low">

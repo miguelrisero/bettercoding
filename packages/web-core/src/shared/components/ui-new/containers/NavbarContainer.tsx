@@ -12,6 +12,7 @@ import {
   type NavbarSectionItem,
 } from '@bettercoding/ui/components/Navbar';
 import { Tooltip } from '@bettercoding/ui/components/Tooltip';
+import { BrandLogo } from '@bettercoding/ui/components/BrandLogo';
 import { AppBarUserPopoverContainer } from './AppBarUserPopoverContainer';
 import { AppBarNotificationBellContainer } from '@/pages/workspaces/AppBarNotificationBellContainer';
 import { useUserSystem } from '@/shared/hooks/useUserSystem';
@@ -224,10 +225,10 @@ export function NavbarContainer({
       <button
         type="button"
         onClick={() => appNavigation.goToWorkspaces()}
-        className="font-app-mono text-sm font-semibold tracking-tight text-high hover:opacity-80 transition-opacity cursor-pointer select-none whitespace-nowrap"
-        aria-label="BetterCoding — home"
+        className="flex items-center text-lg cursor-pointer transition-opacity hover:opacity-80"
+        aria-label="Patricia Coding — home"
       >
-        Better<span className="text-brand">Coding</span>
+        <BrandLogo />
       </button>
     ),
     [appNavigation]

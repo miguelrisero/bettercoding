@@ -25,14 +25,14 @@ export function IconButton({
   const variantStyles = disabled
     ? 'opacity-40 cursor-not-allowed'
     : variant === 'default'
-      ? 'text-low hover:text-normal hover:bg-secondary/50'
-      : 'bg-panel hover:bg-secondary text-normal';
+      ? 'text-low hover:text-normal hover:bg-panel'
+      : 'bg-secondary hover:bg-panel text-normal';
 
   return (
     <button
       type="button"
       className={cn(
-        'flex items-center justify-center p-half rounded-sm transition-colors',
+        'flex items-center justify-center p-half rounded-md transition-colors focus-visible:outline-none focus-visible:ring',
         variantStyles,
         className
       )}

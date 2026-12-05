@@ -101,7 +101,7 @@ export function InputField({
   return (
     <div
       className={cn(
-        'bg-secondary border rounded-sm px-base py-half flex items-center gap-base transition-colors',
+        'bg-secondary border rounded-lg px-base py-half flex items-center gap-base transition-colors',
         getBorderClass(),
         className
       )}

@@ -177,7 +177,7 @@ export function PreviewBrowser({
     >
       {/* Floating Toolbar */}
       <div className="p-double">
-        <div className="backdrop-blur-sm bg-primary/80 border border-brand/20 flex items-center gap-base p-base rounded-md shadow-md shrink-0">
+        <div className="backdrop-blur-sm bg-primary/80 border border-brand/20 flex items-center gap-base p-base rounded-md shrink-0">
           {/* Mobile: URL expanded mode — full-width URL input with submit/close */}
           {isMobile && mobileUrlExpanded ? (
             <>
